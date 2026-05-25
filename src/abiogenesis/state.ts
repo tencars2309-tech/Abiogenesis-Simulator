@@ -1,0 +1,559 @@
+export type FoodKind = "floaty" | "dense";
+export type FoodCloudKind = "plumeCloud" | "sedimentCloud" | "mixedCloud" | "bloomCloud";
+export type FoodEmitterKind = "mainVent" | "sidePore" | "baseCrack" | "diffuseSeep" | "microStack";
+export type BottomSeepKind = "crackSeep" | "diffuseSeepBand" | "microSeep";
+export type UpgradeType = "movement" | "rhythmicBeating" | "carnivorous" | "cellWall" | "lyticBreach" | "parasitism";
+export type MovementPulseMode = "synchronous" | "pattern";
+export type CellFeatureKind = "movement" | "carnivorous" | "rhythmicBeating" | "parasitism";
+export type SpeciesId = string;
+export type HabitatZoneKind = "ventCore" | "plumeEdge" | "basin" | "shelter" | "channel" | "eddy" | "openWater";
+export type EnvironmentVariantId = "classic" | "deepSeaVentVisuals" | "imageBackground" | "basinVentMap";
+
+export type HabitatZone = {
+  id: string;
+  kind: HabitatZoneKind;
+  x: number;
+  y: number;
+  radius: number;
+  flowMultiplier?: number;
+  foodRetention?: number;
+  depositBias?: number;
+  turbulence?: number;
+  stress?: number;
+  swirlStrength?: number;
+  channelDirection?: number;
+  channelStrength?: number;
+};
+
+export type TraitVector = {
+  size: number;
+  buoyancy: number;
+  roughness: number;
+  compactness: number;
+  elongation: number;
+  asymmetry?: number;
+  spikiness?: number;
+  surfaceArea?: number;
+  flatness?: number;
+  sinkRate: number;
+  flowCoupling: number;
+  captureEfficiency: number;
+  hasMovement: number;
+  hasCarnivory: number;
+  carnivoryLevel?: number;
+  parasiteLevel?: number;
+  parasiteResistance?: number;
+  hasRhythmicBeating?: number;
+  movementForce?: number;
+  movementInterval?: number;
+};
+
+export type SpeciesRelationships = {
+  preyConsumed: Record<SpeciesId, number>;
+  eatenBy: Record<SpeciesId, number>;
+  descendants: SpeciesId[];
+};
+
+export type SpeciesRecord = {
+  id: SpeciesId;
+  parentSpeciesId?: SpeciesId;
+  rootCladeId?: string;
+  name: string;
+  color: string;
+  createdAtTimeYears: number;
+  createdAtGeneration: number;
+  originReason: "founder" | "innovation" | "traitDivergence";
+  originCellId?: string | number;
+  originLineageId?: string | number;
+  prototypeTraits: TraitVector;
+  features: string[];
+  population: number;
+  peakPopulation: number;
+  currentFraction: number;
+  firstSeenTimeYears: number;
+  lastSeenTimeYears: number;
+  extinct: boolean;
+  extinctAtTimeYears?: number;
+  stats: {
+    avgEnergy: number;
+    avgSize: number;
+    avgGeneration: number;
+    avgComplexity: number;
+  };
+  relationships: SpeciesRelationships;
+};
+
+export type TankHistoryEvent = {
+  id: string;
+  timeYears: number;
+  type:
+    | "species_origin"
+    | "innovation_acquired"
+    | "species_dominant"
+    | "species_extinct"
+    | "population_boom"
+    | "population_crash"
+    | "first_predation"
+    | "predation_milestone"
+    | "mass_extinction";
+  speciesId?: SpeciesId;
+  relatedSpeciesId?: SpeciesId;
+  title: string;
+  description: string;
+  data?: Record<string, number | string | boolean>;
+};
+
+export type AbiogenesisSettings = {
+  environmentVariant: EnvironmentVariantId;
+  backgroundImagePath: string;
+  backgroundImageScale: number;
+  worldWidth: number;
+  worldHeight: number;
+  flowFieldWidth: number;
+  flowFieldHeight: number;
+  paused: boolean;
+  simulationSpeedMultiplier: number;
+  maxSimStepsPerFrame: number;
+  ventOutput: number;
+  offscreenFoodInflow: number;
+  denseFoodFraction: number;
+  oceanSwell: number;
+  bottomCurrentStrength: number;
+  eddyStrength: number;
+  foodFlowCoupling: number;
+  cellFlowCoupling: number;
+  evolutionaryJumpRate: number;
+  baseMutationRate: number;
+  replicationFoodTarget: number;
+  founderProtocellEnergy: number;
+  maxProtocellEnergy: number;
+  passiveEnergyDecay: number;
+  carnivoreEnergyDecayMultiplier: number;
+  startingProtocellEnergy: number;
+  baseMetabolicRate: number;
+  foodEnergyValue: number;
+  foodToDivide: number;
+  minEnergyToDivide: number;
+  divisionEnergyCost: number;
+  flagellumMaintenanceCost: number;
+  movementImpulseCostMultiplier: number;
+  movementMinImpulseCost: number;
+  predatorMetabolicMultiplier: number;
+  predatorFixedMaintenanceCost: number;
+  predatorAttackCost: number;
+  predatorDigestionEfficiency: number;
+  predatorMinEnergyGain: number;
+  predatorDivisionCostMultiplier: number;
+  maxPredatorLevel: number;
+  predatorLevelEnergyCostIncrease: number;
+  predatorMinCostMultiplier: number;
+  predatorCostEfficiencyMutationStep: number;
+  predatorLevelUpChance: number;
+  predatorLevelDownChance: number;
+  maxCellWallLevel: number;
+  maxLyticBreachLevel: number;
+  cellWallDivisionCostPerLevel: number;
+  lyticBreachDivisionCostPerLevel: number;
+  cellWallMaintenanceCostPerLevel: number;
+  lyticBreachMaintenanceCostPerLevel: number;
+  armsRaceMinCostMultiplier: number;
+  armsRaceCostEfficiencyMutationStep: number;
+  cellWallInitialMutationChance: number;
+  cellWallLevelUpChance: number;
+  cellWallLevelDownChance: number;
+  lyticBreachInitialMutationChance: number;
+  lyticBreachLevelUpChance: number;
+  lyticBreachLevelDownChance: number;
+  failedPredationEnergyCost: number;
+  maxParasiteLevel: number;
+  maxParasiteResistance: number;
+  parasiteMaintenanceCostPerLevel: number;
+  parasiteResistanceMaintenanceCostPerLevel: number;
+  parasiteDivisionCostPerLevel: number;
+  parasiteResistanceDivisionCostPerLevel: number;
+  parasiteSiphonRate: number;
+  parasiteSiphonEfficiency: number;
+  parasiteMinHostEnergy: number;
+  parasiteLevelUpChance: number;
+  parasiteLevelDownChance: number;
+  parasiteResistanceInitialMutationChance: number;
+  parasiteResistanceLevelUpChance: number;
+  parasiteResistanceLevelDownChance: number;
+  foodCloudsEnabled: boolean;
+  foodCloudActivationParticleCount: number;
+  foodCloudMergeThreshold: number;
+  foodCloudMaxRadius: number;
+  foodCloudAbsorptionRate: number;
+  foodCloudFlowCoupling: number;
+  foodCloudDamping: number;
+  foodCloudDiffusionRate: number;
+  foodCloudMinEnergy: number;
+  foodCloudVisualSpeckles: number;
+  visibleFoodParticleBudget: number;
+  secondaryEmittersEnabled: boolean;
+  secondaryEmitterOutputMultiplier: number;
+  bottomSeepsEnabled: boolean;
+  bottomSeepOutput: number;
+  chemicalHazeEnabled: boolean;
+  chemicalHazeAbsorptionRate: number;
+  chemicalHazeDecayRate: number;
+  chemicalHazeDiffusionRate: number;
+  chemicalHazeRenderOpacity: number;
+  chemicalHazeVentFraction: number;
+  chemicalHazeSeepFraction: number;
+  speciesDivergenceThreshold: number;
+  speciesExtinctionGraceTicks: number;
+  speciesStatsUpdateInterval: number;
+  maxHistoryEvents: number;
+};
+
+export type AbiogenesisStats = {
+  protocellCount: number;
+  foodParticleCount: number;
+  floatyFoodCount: number;
+  denseFoodCount: number;
+  settledFoodCount: number;
+  visibleRenderedFoodParticles: number;
+  foodCloudCount: number;
+  totalFoodCloudEnergy: number;
+  foodCloudModeActive: boolean;
+  foodEmitterCount: number;
+  bottomSeepCount: number;
+  chemicalHazeEnergy: number;
+  depositedFoodAmount: number;
+  upgradeParticleCount: number;
+  births: number;
+  deaths: number;
+  predationEvents: number;
+  evolutionaryJumpEvents: number;
+  featureGainEvents: number;
+  featureLossEvents: number;
+  movementCellCount: number;
+  movementCellPercent: number;
+  rhythmicMovementCellCount: number;
+  averageFlagellaCount: number;
+  averageMovementForce: number;
+  averageMovementInterval: number;
+  carnivorousCellCount: number;
+  carnivorousCellPercent: number;
+  parasiteCellCount: number;
+  parasiteCellPercent: number;
+  averageParasiteLevel: number;
+  parasiteResistantCellCount: number;
+  averageParasiteResistance: number;
+  averageBuoyancy: number;
+  minBuoyancy: number;
+  maxBuoyancy: number;
+  averageVentActivity: number;
+  averageEnergy: number;
+  averageFoodEatenSinceDivision: number;
+  starvingCellCount: number;
+  averagePredatorEnergy: number;
+  averageMovementEnergyCost: number;
+  activeSpeciesCount: number;
+  extinctSpeciesCount: number;
+  dominantSpeciesId?: SpeciesId;
+  dominantSpeciesName: string;
+  habitatZoneCount: number;
+};
+
+export type FlowField = {
+  width: number;
+  height: number;
+  vx: number[];
+  vy: number[];
+};
+
+export type Vent = {
+  id: number;
+  x: number;
+  y: number;
+  radius: number;
+  activity: number;
+  targetActivity: number;
+  pulseTimer: number;
+  pulseStrength: number;
+  phase: number;
+  direction: number;
+  spread: number;
+  jet: number;
+};
+
+export type ChemicalParticle = {
+  id: number;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  age: number;
+  energy: number;
+  size: number;
+  kind: FoodKind;
+  buoyancy: number;
+  settlingSpeed: number;
+  flowCoupling: number;
+  settled: boolean;
+};
+
+export type DepositCell = {
+  amount: number;
+};
+
+export type FoodCloud = {
+  id: number;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  radius: number;
+  energy: number;
+  density: number;
+  age: number;
+  kind: FoodCloudKind;
+};
+
+export type FoodEmitter = {
+  id: string;
+  kind: FoodEmitterKind;
+  x: number;
+  y: number;
+  parentVentId?: string;
+  output: number;
+  flowStrength: number;
+  direction: number;
+  spread: number;
+  denseFraction: number;
+  floatyFraction: number;
+  activity: number;
+  pulseCoupling: number;
+};
+
+export type BottomSeepEmitter = {
+  id: string;
+  kind: BottomSeepKind;
+  x: number;
+  y: number;
+  x2?: number;
+  y2?: number;
+  output: number;
+  spread: number;
+  flowStrength: number;
+  denseFraction: number;
+  floatyFraction: number;
+  hazeFraction: number;
+  activity: number;
+  pulsePhase: number;
+};
+
+export type ChemicalHazeField = {
+  width: number;
+  height: number;
+  energy: number[];
+};
+
+export type Flagellum = {
+  // Body-relative attachment angle around the membrane.
+  angle: number;
+  force: number;
+};
+
+export type MovementTrait = {
+  flagella: Flagellum[];
+  interval: number;
+  cooldown: number;
+  mutationRate: number;
+  impulseFlash: number;
+  rhythmicBeating?: {
+    enabled: true;
+  };
+  pulseMode: MovementPulseMode;
+  pulsePattern: number[];
+  patternIndex: number;
+  headingOffset: number;
+  headingDrift: number;
+  pulseJitter: number;
+  tumbleChance: number;
+  tumbleStrength: number;
+};
+
+export type CarnivorousTrait = {
+  enabled: true;
+  level: number;
+  costMultiplier: number;
+};
+
+export type CellWallTrait = {
+  level: number;
+  costMultiplier: number;
+};
+
+export type LyticBreachTrait = {
+  level: number;
+  costMultiplier: number;
+};
+
+export type ColorGenome = {
+  r: number;
+  g: number;
+  b: number;
+};
+
+export type CellFeatures = {
+  movement?: MovementTrait;
+  carnivorous?: CarnivorousTrait;
+  cellWall?: CellWallTrait;
+  lyticBreach?: LyticBreachTrait;
+};
+
+export type ProtocellMorphology = {
+  roughness: number;
+  compactness: number;
+  elongation: number;
+  asymmetry: number;
+  spikiness: number;
+  surfaceArea: number;
+  drag: number;
+  stability: number;
+  captureRadius: number;
+  sinkRate: number;
+  flowCoupling: number;
+  feedingEfficiency: number;
+  divisionCostMultiplier: number;
+  maintenanceMultiplier: number;
+  swimmingEfficiency: number;
+  turningEfficiency: number;
+  contactFactor: number;
+};
+
+export type Protocell = {
+  id: number;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  orientation: number;
+  angularVelocity: number;
+  size: number;
+  baseSize: number;
+  buoyancy: number;
+  energy: number;
+  maxEnergy: number;
+  energyUnitsConsumed: number;
+  foodCount: number;
+  foodEatenSinceDivision: number;
+  generation: number;
+  lineageId: number;
+  speciesId: SpeciesId;
+  colorGenome: ColorGenome;
+  parasiteLevel: number;
+  parasiteResistance: number;
+  membrane: number[];
+  morphology: ProtocellMorphology;
+  features: CellFeatures;
+};
+
+export type UpgradeParticle = {
+  id: number;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  type: UpgradeType;
+  color: string;
+  radius: number;
+  claimed: boolean;
+};
+
+export type AbiogenesisCounters = {
+  nextProtocellId: number;
+  nextProtocellLineageId: number;
+  nextChemicalParticleId: number;
+  nextFoodCloudId: number;
+  nextUpgradeParticleId: number;
+  nextSpeciesIndex: number;
+  nextHistoryEventId: number;
+  births: number;
+  deaths: number;
+  predationEvents: number;
+  evolutionaryJumpEvents: number;
+  featureGainEvents: number;
+  featureLossEvents: number;
+};
+
+export type AbiogenesisState = {
+  version: 1;
+  elapsedTicks: number;
+  settings: AbiogenesisSettings;
+  stats: AbiogenesisStats;
+  counters: AbiogenesisCounters;
+  vents: Vent[];
+  foodEmitters: FoodEmitter[];
+  bottomSeeps: BottomSeepEmitter[];
+  flowField: FlowField;
+  chemicalHaze: ChemicalHazeField;
+  chemicalParticles: ChemicalParticle[];
+  foodClouds: FoodCloud[];
+  depositCells: DepositCell[];
+  protocells: Protocell[];
+  upgradeParticles: UpgradeParticle[];
+  habitatZones: HabitatZone[];
+  species: Record<SpeciesId, SpeciesRecord>;
+  historyEvents: TankHistoryEvent[];
+  dominantSpeciesId?: SpeciesId;
+};
+
+export type AbiogenesisRenderSnapshot = {
+  vents: Vent[];
+  foodEmitters: FoodEmitter[];
+  bottomSeeps: BottomSeepEmitter[];
+  foodParticles: ChemicalParticle[];
+  foodClouds: FoodCloud[];
+  deposits: DepositCell[];
+  protocells: Protocell[];
+  upgradeParticles: UpgradeParticle[];
+  habitatZones?: HabitatZone[];
+  chemicalHaze?: ChemicalHazeField;
+  flowField?: FlowField;
+  stats?: AbiogenesisStats;
+  settings?: AbiogenesisSettings;
+  time?: number;
+  species?: Record<SpeciesId, SpeciesRecord>;
+  historyEvents?: TankHistoryEvent[];
+  dominantSpeciesId?: SpeciesId;
+};
+
+export type AbiogenesisCommand =
+  | { type: "setEnvironmentVariant"; value: EnvironmentVariantId }
+  | { type: "setBackgroundImagePath"; value: string }
+  | { type: "setBackgroundImageScale"; value: number }
+  | { type: "seedProtocells"; count: number; x?: number; y?: number }
+  | { type: "clearProtocells" }
+  | { type: "clearFood" }
+  | { type: "dropUpgrade"; upgradeType: UpgradeType; x: number; y: number }
+  | { type: "pulseVents" }
+  | { type: "triggerVolcanicEvent" }
+  | { type: "seedCarnivory" }
+  | { type: "seedRhythmicMovement" }
+  | { type: "seedCellWall" }
+  | { type: "seedLyticBreach" }
+  | { type: "seedParasitism" }
+  | { type: "setVentOutput"; value: number }
+  | { type: "setOceanSwell"; value: number }
+  | { type: "setBottomCurrentStrength"; value: number }
+  | { type: "setEddyStrength"; value: number }
+  | { type: "setFoodFlowCoupling"; value: number }
+  | { type: "setCellFlowCoupling"; value: number }
+  | { type: "setOffscreenFoodInflow"; value: number }
+  | { type: "setDenseFoodFraction"; value: number }
+  | { type: "setFoodCloudsEnabled"; value: boolean }
+  | { type: "setFoodCloudActivationParticleCount"; value: number }
+  | { type: "setVisibleFoodParticleBudget"; value: number }
+  | { type: "setBottomSeepsEnabled"; value: boolean }
+  | { type: "setBottomSeepOutput"; value: number }
+  | { type: "setChemicalHazeEnabled"; value: boolean }
+  | { type: "setChemicalHazeOpacity"; value: number }
+  | { type: "setInnovationRate"; value: number }
+  | { type: "setMutationRate"; value: number }
+  | { type: "setPaused"; value: boolean }
+  | { type: "setSimulationSpeed"; value: number }
+  | { type: "setWorldSize"; width: number; height: number };

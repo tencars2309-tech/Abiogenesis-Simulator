@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Abiogenesis</title>
+    <script type="module" src="/src/main.ts"></script>
+  </head>
+  <body>
+    <canvas id="world" aria-label="Abiogenesis hydrothermal observation tank"></canvas>
+
+    <button id="cornerToggle" class="corner-toggle" type="button" aria-label="Show interface">+</button>
+
+    <aside id="labPanel" class="lab-panel" aria-label="Abiogenesis lab controls">
+      <header class="panel-header">
+        <div>
+          <p class="eyebrow">Abiogenesis</p>
+          <h1>Vent observation tank</h1>
+        </div>
+        <button id="collapsePanel" class="small-button" type="button" aria-label="Collapse panel">-</button>
+      </header>
+
+      <section class="stats" aria-label="Simulation stats">
+        <div>
+          <span>Protocells</span>
+          <strong id="population">0</strong>
+        </div>
+        <div>
+          <span>Active food</span>
+          <strong id="lineages">0</strong>
+        </div>
+        <div>
+          <span>Settled food</span>
+          <strong id="generation">0</strong>
+        </div>
+        <div>
+          <span>Deposit</span>
+          <strong id="births">0</strong>
+        </div>
+        <div>
+          <span>Splits</span>
+          <strong id="deaths">0</strong>
+        </div>
+        <div>
+          <span>Total food</span>
+          <strong id="dominant">none</strong>
+        </div>
+        <div>
+          <span>Cell deaths</span>
+          <strong id="cellDeaths">0</strong>
+        </div>
+        <div>
+          <span>Cell energy</span>
+          <strong id="cellEnergy">0 avg</strong>
+        </div>
+        <div>
+          <span>Mut rates</span>
+          <strong id="mutationRates">J 0.8% / B 18%</strong>
+        </div>
+        <div>
+          <span>Buoyancy</span>
+          <strong id="buoyancyStat">-</strong>
+        </div>
+        <div>
+          <span>Sink rate</span>
+          <strong id="sinkRateStat">-</strong>
+        </div>
+        <div>
+          <span>Movement</span>
+          <strong id="movementStat">0 (0%)</strong>
+        </div>
+        <div>
+          <span>Move force</span>
+          <strong id="movementForce">-</strong>
+        </div>
+        <div>
+          <span>Move interval</span>
+          <strong id="movementInterval">-</strong>
+        </div>
+        <div>
+          <span>Floaty food</span>
+          <strong id="floatyFoodStat">0</strong>
+        </div>
+        <div>
+          <span>Dense food</span>
+          <strong id="denseFoodStat">0</strong>
+        </div>
+        <div>
+          <span>Flagella</span>
+          <strong id="flagellaStat">-</strong>
+        </div>
+        <div>
+          <span>Carnivory</span>
+          <strong id="carnivoryStat">0 (0%)</strong>
+        </div>
+        <div>
+          <span>Predation</span>
+          <strong id="predationStat">0</strong>
+        </div>
+        <div>
+          <span>Jumps</span>
+          <strong id="jumpStat">0 / +0 -0</strong>
+        </div>
+        <div class="event-stat">
+          <span>Chemistry</span>
+          <strong id="eventName">calm</strong>
+        </div>
+      </section>
+
+      <section class="genome-panel" aria-label="Creature tendency sliders">
+        <div class="section-title">
+          <h2>Creature tendencies</h2>
+          <span id="genomeSummary">balanced</span>
+        </div>
+        <div id="genomeControls" class="genome-controls"></div>
+      </section>
+
+      <section class="actions" aria-label="Simulation actions">
+        <button id="releaseOne" type="button">Seed 1 Protocell</button>
+        <button id="releaseHundred" type="button">Seed 5 Protocells</button>
+        <button id="feedTank" type="button">Pulse Vents</button>
+        <button id="seedCarnivory" type="button">Seed Carnivory</button>
+        <button id="volcanicEvent" type="button">Volcanic Event</button>
+        <button id="saveSimulation" type="button">Save Snapshot</button>
+        <button id="loadSimulation" type="button">Load Snapshot</button>
+        <button id="resetSimulation" type="button">Reset Simulation</button>
+        <button id="randomizeGenome" type="button">Show Flow Debug</button>
+        <button id="mutatePopulation" type="button">Hide Chemical Particles</button>
+        <button id="clearWorld" type="button">Clear Protocells</button>
+        <button id="resetWorld" type="button">Clear Food</button>
+        <button id="toggleUi" type="button">Toggle UI</button>
+        <button id="pausePlay" type="button">Pause</button>
+        <button id="wallpaperMode" class="primary-action" type="button">Launch Wallpaper Mode</button>
+      </section>
+    </aside>
+
+    <button id="showPanel" class="show-panel" type="button">Lab</button>
+
+    <div id="ambientHud" class="ambient-hud" aria-hidden="true">
+      <span id="ambientPopulation">0 protocells</span>
+      <span id="ambientEvent">0 food units</span>
+    </div>
+
+    <div id="deepTimeClock" class="deep-time-clock" aria-label="Deep time clock">
+      <span>EARLY LIFE SIMULATION</span>
+      <strong id="deepTimeValue">3.50 Ga before present</strong>
+      <em id="deepTimeRate">+1.0 Myr / min</em>
+    </div>
+
+    <div id="wallpaperHud" class="wallpaper-hud" aria-hidden="true">
+      <span id="wallpaperHudTicks">tick 0</span>
+      <span id="wallpaperHudPopulation">0 cells</span>
+      <span id="wallpaperHudSpecies">0 species</span>
+      <span id="wallpaperHudRuntime">00:00:00</span>
+    </div>
+  </body>
+</html>

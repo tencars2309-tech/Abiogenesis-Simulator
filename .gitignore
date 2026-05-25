@@ -1,0 +1,23 @@
+node_modules/
+dist/
+server-dist/
+
+# Local runtime data
+cloud-data-test/
+abiogenesis-cloud-state/
+
+# Logs and local dev output
+*.log
+*.err
+*.out
+
+# Environment/local machine settings
+.env
+.env.*
+!.env.example
+
+# OS/editor metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
