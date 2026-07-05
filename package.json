@@ -5,10 +5,17 @@
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1",
+    "dev:lan": "vite --host 0.0.0.0",
     "build": "tsc && vite build",
     "preview": "vite preview --host 127.0.0.1",
     "build:cloud": "npm run build && node scripts/build-cloud-runner.mjs",
-    "start:cloud": "node server-dist/cloud-runner.mjs"
+    "start:cloud": "node server-dist/cloud-runner.mjs",
+    "build:local-save": "node scripts/build-local-save-bridge.mjs",
+    "start:local-save": "node server-dist/local-save-bridge.mjs",
+    "build:live-control": "node scripts/build-live-control.mjs",
+    "start:live-control": "node server-dist/live-control-bridge.mjs",
+    "sim:command": "node scripts/sim-command.mjs",
+    "sim:record": "node scripts/record-live-replay.mjs"
   },
   "devDependencies": {
     "typescript": "^5.8.3",

@@ -5,16 +5,23 @@ server-dist/
 # Local runtime data
 cloud-data-test/
 abiogenesis-cloud-state/
+.codex-live-chrome-*/
+tmp/
+cloudflared.exe
 
 # Logs and local dev output
 *.log
 *.err
 *.out
+perf-bottleneck.html
+perf-bottleneck-*.png
+current-root-after-blank.png
 
 # Environment/local machine settings
 .env
 .env.*
 !.env.example
+.claude/
 
 # OS/editor metadata
 .DS_Store

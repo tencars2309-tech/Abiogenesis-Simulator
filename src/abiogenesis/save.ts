@@ -67,8 +67,7 @@ export function HasSave(): boolean {
 
 export function SaveSimulation(sim: AbiogenesisSim, simName = "Abiogenesis"): SaveResult {
   try {
-    const save = createSaveFile(sim, simName);
-    const json = JSON.stringify(save);
+    const json = CreateSaveJson(sim, simName);
     writeStorageAtomically(LATEST_SAVE_KEY, json);
     return {
       ok: true,
@@ -89,14 +88,7 @@ export function LoadSimulation(sim: AbiogenesisSim): SaveResult {
       return { ok: false, message: "No Abiogenesis save found; starting a fresh simulation." };
     }
 
-    const save = parseSaveFile(json);
-    RebuildSimulationFromState(sim, save.worldState);
-    return {
-      ok: true,
-      key: LATEST_SAVE_KEY,
-      bytes: json.length,
-      message: `Loaded simulation snapshot from ${LATEST_SAVE_KEY}.`
-    };
+    return LoadSimulationFromJson(sim, json, LATEST_SAVE_KEY);
   } catch (error) {
     console.error("[Abiogenesis save] Failed to load simulation. Starting fresh.", error);
     return { ok: false, error, message: "Save could not be loaded; starting a fresh simulation." };
@@ -105,8 +97,7 @@ export function LoadSimulation(sim: AbiogenesisSim): SaveResult {
 
 export function Autosave(sim: AbiogenesisSim, simName = "Abiogenesis"): SaveResult {
   try {
-    const save = createSaveFile(sim, simName);
-    const json = JSON.stringify(save);
+    const json = CreateSaveJson(sim, simName);
     writeStorageAtomically(LATEST_SAVE_KEY, json);
     const autosaveKey = nextAutosaveKey();
     writeStorageAtomically(autosaveKey, json);
@@ -147,6 +138,26 @@ export function RebuildSimulationFromState(sim: AbiogenesisSim, state: Partial<A
   sim.RebuildSimulationFromState(state);
 }
 
+export function CreateSaveJson(sim: AbiogenesisSim, simName = "Abiogenesis"): string {
+  return JSON.stringify(CreateSaveFile(sim, simName));
+}
+
+export function LoadSimulationFromJson(sim: AbiogenesisSim, json: string, source = "simulation snapshot"): SaveResult {
+  try {
+    const save = ParseSaveFile(json);
+    RebuildSimulationFromState(sim, save.worldState);
+    return {
+      ok: true,
+      key: source,
+      bytes: json.length,
+      message: `Loaded simulation snapshot from ${source}.`
+    };
+  } catch (error) {
+    console.error("[Abiogenesis save] Failed to load simulation JSON.", error);
+    return { ok: false, error, message: "Save JSON could not be loaded; keeping the current simulation." };
+  }
+}
+
 export function AppendWallpaperStatsLog(entry: WallpaperStatsLogEntry, maxEntries = 1440): SaveResult {
   try {
     const existing = readWallpaperStatsLog();
@@ -169,7 +180,7 @@ export function ReadWallpaperStatsLog(): WallpaperStatsLogEntry[] {
   return readWallpaperStatsLog();
 }
 
-function createSaveFile(sim: AbiogenesisSim, simName: string): AbiogenesisSaveFile {
+export function CreateSaveFile(sim: AbiogenesisSim, simName: string): AbiogenesisSaveFile {
   const worldState = sim.getSerializableSnapshot();
   const species = Object.values(worldState.species);
   const now = new Date().toISOString();
@@ -209,7 +220,7 @@ function createSaveFile(sim: AbiogenesisSim, simName: string): AbiogenesisSaveFi
   };
 }
 
-function parseSaveFile(json: string): AbiogenesisSaveFile {
+export function ParseSaveFile(json: string): AbiogenesisSaveFile {
   const parsed = JSON.parse(json) as Partial<AbiogenesisSaveFile> & { state?: AbiogenesisState };
   if (!parsed || typeof parsed !== "object") throw new Error("Save JSON did not contain an object.");
   if (parsed.saveVersion !== SAVE_VERSION) {

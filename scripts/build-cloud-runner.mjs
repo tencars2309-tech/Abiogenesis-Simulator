@@ -1,8 +1,12 @@
 import { build } from "esbuild";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const projectRoot = fileURLToPath(new URL("..", import.meta.url));
 
 await build({
-  entryPoints: ["server/cloud-runner.ts"],
-  outfile: "server-dist/cloud-runner.mjs",
+  entryPoints: [resolve(projectRoot, "server/cloud-runner.ts")],
+  outfile: resolve(projectRoot, "server-dist/cloud-runner.mjs"),
   bundle: true,
   platform: "node",
   format: "esm",

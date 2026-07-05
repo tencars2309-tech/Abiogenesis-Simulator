@@ -22,7 +22,10 @@ import {
 } from "../variants/deepSeaVentVisuals/environment";
 import {
   BASIN_VENT_MAP_ENVIRONMENT,
+  CAVERN_VENT_MAP_ENVIRONMENT,
+  ECOLOGY_VENT_MAP_ENVIRONMENT,
   IMAGE_BACKGROUND_ENVIRONMENT,
+  STRATA_VENT_MAP_ENVIRONMENT,
   type ImageBackgroundEnvironmentDefinition
 } from "../variants/imageBackgroundEnvironment/environment";
 import {
@@ -350,6 +353,7 @@ const DEFAULT_BOTTOM_SEEP_SPECS: EnvironmentBottomSeepSpec[] = [
 
 const DEPOSIT_CELL_COUNT = 160;
 const SETTLED_PARTICLE_COMPACTION_START = 700;
+const FLOW_FIELD_UPDATE_INTERVAL_TICKS = 3;
 const DEPOSIT_UPTAKE_RATE = 0.022;
 const FRESH_FOOD_TICKS = 240;
 const FOOD_WEIGHT_TRANSITION_TICKS = 420;
@@ -397,11 +401,26 @@ type FoodEmitterSpec = EnvironmentFoodEmitterSpec;
 type BottomSeepSpec = EnvironmentBottomSeepSpec;
 
 function usesImageMappedEnvironment(settings: AbiogenesisSettings): boolean {
-  return settings.environmentVariant === "imageBackground" || settings.environmentVariant === "deepSeaVentVisuals" || settings.environmentVariant === "basinVentMap";
+  return (
+    settings.environmentVariant === "imageBackground" ||
+    settings.environmentVariant === "deepSeaVentVisuals" ||
+    settings.environmentVariant === "basinVentMap" ||
+    settings.environmentVariant === "ecologyVentMap" ||
+    settings.environmentVariant === "cavernVentMap" ||
+    settings.environmentVariant === "strataVentMap"
+  );
+}
+
+function isStrataVentMap(settings: AbiogenesisSettings): boolean {
+  return settings.environmentVariant === "strataVentMap";
 }
 
 function imageEnvironmentFor(settings: AbiogenesisSettings): ImageBackgroundEnvironmentDefinition {
-  return settings.environmentVariant === "basinVentMap" ? BASIN_VENT_MAP_ENVIRONMENT : IMAGE_BACKGROUND_ENVIRONMENT;
+  if (settings.environmentVariant === "basinVentMap") return BASIN_VENT_MAP_ENVIRONMENT;
+  if (settings.environmentVariant === "ecologyVentMap") return ECOLOGY_VENT_MAP_ENVIRONMENT;
+  if (settings.environmentVariant === "cavernVentMap") return CAVERN_VENT_MAP_ENVIRONMENT;
+  if (settings.environmentVariant === "strataVentMap") return STRATA_VENT_MAP_ENVIRONMENT;
+  return IMAGE_BACKGROUND_ENVIRONMENT;
 }
 
 function activeVentSpecs(settings: AbiogenesisSettings): readonly VentSpec[] {
@@ -430,6 +449,10 @@ export class AbiogenesisSim {
   private readonly foodGrid = new SpatialGrid<ChemicalParticle>(24);
   private readonly foodCloudGrid = new SpatialGrid<FoodCloud>(96);
   private readonly cellGrid = new SpatialGrid<Protocell>(34);
+  private readonly foodFlowScratch: FlowSample = { vx: 0, vy: 0 };
+  private readonly foodCloudMergeBuckets = new Map<number, ChemicalParticle[]>();
+  private readonly foodCloudMergeBucketPool: ChemicalParticle[][] = [];
+  private readonly foodCloudMergeScratch: ChemicalParticle[] = [];
   private ventSpecs: readonly VentSpec[] = DEFAULT_VENTS;
   private foodEmitBudgets: number[] = [];
   private secondaryEmitterBudgets: number[] = [];
@@ -440,6 +463,8 @@ export class AbiogenesisSim {
   private volcanicEventTimer = 0;
   private foodCloudMergeTimer = 0;
   private statsRefreshTimer = 0;
+  private flowFieldUpdateAccumulator = 0;
+  private flowFieldNeedsRefresh = true;
   private loggedImageSourceMapping = false;
 
   constructor(options: Partial<AbiogenesisSettings> = {}) {
@@ -460,7 +485,7 @@ export class AbiogenesisSim {
     this.state.elapsedTicks += dt;
     if (this.volcanicEventTimer > 0) this.volcanicEventTimer = Math.max(0, this.volcanicEventTimer - dt);
     this.updateVents(dt);
-    this.updateFlowField(dt);
+    this.maybeUpdateFlowField(dt);
     this.spawnFood(dt);
     this.mergeDenseFoodIntoClouds(dt);
     this.updateFood(dt);
@@ -647,7 +672,7 @@ export class AbiogenesisSim {
       visibleRenderedFoodParticles: visibleFoodParticleCount(this.state.chemicalParticles.length, this.settings.visibleFoodParticleBudget),
       foodCloudCount: this.state.foodClouds.length,
       totalFoodCloudEnergy,
-      foodCloudModeActive: this.settings.foodCloudsEnabled && activeFoodCount > this.settings.foodCloudActivationParticleCount,
+      foodCloudModeActive: this.settings.foodCloudsEnabled && activeFoodCount > this.foodCloudActivationThreshold(),
       foodEmitterCount: this.settings.secondaryEmittersEnabled ? this.state.foodEmitters.length : 0,
       bottomSeepCount: this.settings.bottomSeepsEnabled ? this.state.bottomSeeps.length : 0,
       chemicalHazeEnergy,
@@ -695,7 +720,7 @@ export class AbiogenesisSim {
         this.resetEnvironmentForVariant(command.value);
         break;
       case "setBackgroundImagePath":
-        this.settings.backgroundImagePath = command.value.trim() || IMAGE_BACKGROUND_ENVIRONMENT.backgroundImagePath;
+        this.settings.backgroundImagePath = command.value.trim() || (usesImageMappedEnvironment(this.settings) ? imageEnvironmentFor(this.settings).backgroundImagePath : IMAGE_BACKGROUND_ENVIRONMENT.backgroundImagePath);
         this.state.settings.backgroundImagePath = this.settings.backgroundImagePath;
         break;
       case "setBackgroundImageScale":
@@ -834,6 +859,7 @@ export class AbiogenesisSim {
 
   private rebuildRuntimeFromState(reason: string): void {
     this.resetVentRuntimeState();
+    this.remapLoadedImageEnvironmentStateIfStale();
     this.secondaryEmitterBudgets = this.state.foodEmitters.map(() => 0);
     this.bottomSeepBudgets = this.state.bottomSeeps.map(() => 0);
     this.chemicalHazeScratch = Array.from(
@@ -844,10 +870,95 @@ export class AbiogenesisSim {
     this.offscreenFoodBudget = 0;
     this.statsRefreshTimer = 0;
     this.volcanicEventTimer = 0;
+    this.markFlowFieldDirty();
     this.rebuildSpatialGrids();
     this.state.stats = this.getStats();
     this.loggedImageSourceMapping = false;
     this.logImageSourceMappingOnce(reason);
+  }
+
+  private remapLoadedImageEnvironmentStateIfStale(): void {
+    if (this.settings.environmentVariant !== "strataVentMap") return;
+
+    const imageEnvironment = imageEnvironmentFor(this.settings);
+    const expectedVents = createDefaultVents(this.settings);
+    const expectedEmitters = createDefaultFoodEmitters(this.settings, expectedVents);
+    const expectedBottomSeeps = createDefaultBottomSeeps(this.settings);
+    const expectedHabitatZones = createDefaultHabitatZones(this.settings);
+    const stale =
+      this.settings.backgroundImagePath !== imageEnvironment.backgroundImagePath ||
+      this.state.settings.backgroundImagePath !== imageEnvironment.backgroundImagePath ||
+      this.state.vents.length !== expectedVents.length ||
+      this.state.foodEmitters.length !== expectedEmitters.length ||
+      this.state.bottomSeeps.length !== expectedBottomSeeps.length ||
+      this.state.habitatZones.length !== expectedHabitatZones.length ||
+      this.state.vents.some((vent, index) => {
+        const expected = expectedVents[index];
+        return (
+          !expected ||
+          Math.abs(vent.x - expected.x) > 0.5 ||
+          Math.abs(vent.y - expected.y) > 0.5 ||
+          Math.abs(vent.radius - expected.radius) > 0.5 ||
+          Math.abs(vent.direction - expected.direction) > 0.0001 ||
+          Math.abs(vent.spread - expected.spread) > 0.0001 ||
+          Math.abs(vent.jet - expected.jet) > 0.0001
+        );
+      }) ||
+      this.state.foodEmitters.some((emitter, index) => {
+        const expected = expectedEmitters[index];
+        return (
+          !expected ||
+          emitter.id !== expected.id ||
+          Math.abs(emitter.x - expected.x) > 0.5 ||
+          Math.abs(emitter.y - expected.y) > 0.5 ||
+          Math.abs(emitter.output - expected.output) > 0.0001 ||
+          Math.abs(emitter.flowStrength - expected.flowStrength) > 0.0001 ||
+          Math.abs(emitter.activity - expected.activity) > 0.0001 ||
+          Math.abs(emitter.spread - expected.spread) > 0.5 ||
+          Math.abs(emitter.denseFraction - expected.denseFraction) > 0.0001
+        );
+      }) ||
+      this.state.bottomSeeps.some((seep, index) => {
+        const expected = expectedBottomSeeps[index];
+        return (
+          !expected ||
+          seep.id !== expected.id ||
+          Math.abs(seep.x - expected.x) > 0.5 ||
+          Math.abs(seep.y - expected.y) > 0.5 ||
+          Math.abs((seep.x2 ?? seep.x) - (expected.x2 ?? expected.x)) > 0.5 ||
+          Math.abs((seep.y2 ?? seep.y) - (expected.y2 ?? expected.y)) > 0.5 ||
+          Math.abs(seep.output - expected.output) > 0.0001 ||
+          Math.abs(seep.flowStrength - expected.flowStrength) > 0.0001 ||
+          Math.abs(seep.activity - expected.activity) > 0.0001
+        );
+      }) ||
+      this.state.habitatZones.some((zone, index) => {
+        const expected = expectedHabitatZones[index];
+        return (
+          !expected ||
+          zone.id !== expected.id ||
+          zone.kind !== expected.kind ||
+          Math.abs(zone.x - expected.x) > 0.0001 ||
+          Math.abs(zone.y - expected.y) > 0.0001 ||
+          Math.abs(zone.radius - expected.radius) > 0.0001 ||
+          Math.abs((zone.flowMultiplier ?? 1) - (expected.flowMultiplier ?? 1)) > 0.0001 ||
+          Math.abs((zone.foodRetention ?? 0) - (expected.foodRetention ?? 0)) > 0.0001 ||
+          Math.abs((zone.depositBias ?? 1) - (expected.depositBias ?? 1)) > 0.0001 ||
+          Math.abs((zone.turbulence ?? 0) - (expected.turbulence ?? 0)) > 0.0001 ||
+          Math.abs((zone.swirlStrength ?? 0) - (expected.swirlStrength ?? 0)) > 0.0001 ||
+          Math.abs((zone.channelDirection ?? 0) - (expected.channelDirection ?? 0)) > 0.0001 ||
+          Math.abs((zone.channelStrength ?? 0) - (expected.channelStrength ?? 0)) > 0.0001
+        );
+      });
+
+    if (!stale) return;
+
+    this.resetEnvironmentForVariant("strataVentMap", true);
+    this.state.chemicalParticles = [];
+    this.state.foodClouds = [];
+    this.state.chemicalHaze = createChemicalHazeField(this.settings);
+    this.state.depositCells = createDepositCells();
+    this.state.stats = this.getStats();
   }
 
   private resetEnvironmentForVariant(variant: AbiogenesisSettings["environmentVariant"], force = false): void {
@@ -860,7 +971,7 @@ export class AbiogenesisSim {
       usesImageMappedEnvironment(this.settings)
         ? imageEnvironment.hazeOpacity
         : DEFAULT_SETTINGS.chemicalHazeRenderOpacity;
-    if (variant === "deepSeaVentVisuals" || variant === "basinVentMap") {
+    if (variant === "deepSeaVentVisuals" || variant === "basinVentMap" || variant === "ecologyVentMap" || variant === "cavernVentMap" || variant === "strataVentMap") {
       this.settings.backgroundImagePath = imageEnvironment.backgroundImagePath;
     } else if (variant === "imageBackground" && !this.settings.backgroundImagePath) {
       this.settings.backgroundImagePath = IMAGE_BACKGROUND_ENVIRONMENT.backgroundImagePath;
@@ -876,6 +987,7 @@ export class AbiogenesisSim {
     this.state.bottomSeeps = createDefaultBottomSeeps(this.settings);
     this.state.habitatZones = createDefaultHabitatZones(this.settings);
     this.state.flowField = createFlowField(this.settings);
+    this.markFlowFieldDirty();
     if (!remappingCurrentVariant) {
       this.state.chemicalHaze = createChemicalHazeField(this.settings);
       this.state.chemicalParticles = [];
@@ -970,11 +1082,32 @@ export class AbiogenesisSim {
     }
   }
 
+  private maybeUpdateFlowField(dt: number): void {
+    this.flowFieldUpdateAccumulator += dt;
+    const interval = this.volcanicEventTimer > 0 ? 1 : FLOW_FIELD_UPDATE_INTERVAL_TICKS;
+    if (!this.flowFieldNeedsRefresh && this.flowFieldUpdateAccumulator < interval) return;
+
+    const elapsed = this.flowFieldUpdateAccumulator;
+    this.flowFieldUpdateAccumulator = 0;
+    this.flowFieldNeedsRefresh = false;
+    this.updateFlowField(Math.max(dt, elapsed));
+  }
+
+  private markFlowFieldDirty(): void {
+    this.flowFieldNeedsRefresh = true;
+    this.flowFieldUpdateAccumulator = 0;
+  }
+
   private updateFlowField(dt: number): void {
     const field = this.state.flowField;
     const width = this.settings.worldWidth;
     const height = this.settings.worldHeight;
     const frame = this.state.elapsedTicks;
+    const strataMap = isStrataVentMap(this.settings);
+    const openWaterFlowScale = strataMap ? 1.05 : 1;
+    const bottomFlowScale = strataMap ? 0.92 : 1;
+    const plumeFlowScale = strataMap ? 0.58 : 1;
+    const plumeSwirlScale = strataMap ? 0.78 : 1;
     const time = frame * 0.004;
     const emitterInfluences = this.createEmitterFlowInfluences();
 
@@ -993,14 +1126,14 @@ export class AbiogenesisSim {
 
         let vx = field.vx[index] * 0.96;
         let vy = field.vy[index] * 0.96;
-        vx += Math.sin(frame * 0.009 + y * 0.012) * 0.0018;
-        vx += ny < 0.32 ? 0.004 : ny > 0.72 ? (0.5 - nx) * 0.015 * this.settings.bottomCurrentStrength : 0;
-        vx += crossCurrent;
-        vx += Math.sin(frame * 0.001 + swellPhase * 0.7) * this.settings.oceanSwell * this.settings.bottomCurrentStrength * 0.034 * bottomFactor;
-        vx += ambient.vx;
-        vy += Math.cos(swellPhase * 0.8 + frame * 0.0017 + nx * 5.2) * this.settings.oceanSwell * (0.004 + bottomFactor * 0.006);
-        vy += ambient.vy;
-        vy += (Math.max(0, 0.09 - nx) / 0.09 + Math.max(0, nx - 0.91) / 0.09) * 0.011;
+        vx += Math.sin(frame * 0.009 + y * 0.012) * 0.0018 * openWaterFlowScale;
+        vx += ny < 0.32 ? 0.004 * openWaterFlowScale : ny > 0.72 ? (0.5 - nx) * 0.015 * this.settings.bottomCurrentStrength * bottomFlowScale : 0;
+        vx += crossCurrent * openWaterFlowScale;
+        vx += Math.sin(frame * 0.001 + swellPhase * 0.7) * this.settings.oceanSwell * this.settings.bottomCurrentStrength * 0.034 * bottomFactor * bottomFlowScale;
+        vx += ambient.vx * openWaterFlowScale;
+        vy += Math.cos(swellPhase * 0.8 + frame * 0.0017 + nx * 5.2) * this.settings.oceanSwell * (0.004 + bottomFactor * 0.006) * openWaterFlowScale;
+        vy += ambient.vy * openWaterFlowScale;
+        vy += (Math.max(0, 0.09 - nx) / 0.09 + Math.max(0, nx - 0.91) / 0.09) * 0.011 * openWaterFlowScale;
 
         for (const vent of this.state.vents) {
           const visual = this.ventSpec(vent.id - 1);
@@ -1009,21 +1142,22 @@ export class AbiogenesisSim {
           const mouthX = ventMouthX(vent, this.settings.worldWidth, this.ventSpecs, this.settings);
           const mouthY = vent.y;
           const rise = mouthY - y;
-          if (rise < -height * 0.025 || rise > height * 0.62) continue;
+          const plumeRiseFraction = strataMap ? 0.36 : 0.62;
+          if (rise < -height * 0.025 || rise > height * plumeRiseFraction) continue;
 
-          const t = clamp(rise / (height * 0.62), 0, 1);
+          const t = clamp(rise / (height * plumeRiseFraction), 0, 1);
           const axisX = mouthX + visual.direction * width * t * 0.23 + Math.sin(frame * 0.012 + vent.phase + t * 4) * width * 0.012 * t;
           const spread = width * (visual.radius * visual.spread * 1.45 + t * 0.1 * visual.spread);
           const dx = x - axisX;
           const falloff = Math.exp(-(dx * dx) / Math.max(1, spread * spread)) * (1 - t) ** (1.1 + visual.spread * 0.22);
           const plumeEdge = Math.abs(dx) / Math.max(1, spread);
-          const swirl = Math.sin(frame * 0.018 + vent.phase + t * 7 + dx * 0.015) * 0.015 * activity * falloff * (0.3 + plumeEdge);
-          vx += visual.direction * 0.016 * activity * outputFlow * falloff + swirl * outputFlow + (dx / Math.max(1, spread)) * 0.006 * activity * outputFlow * falloff;
-          vy -= 0.024 * visual.jet * activity * outputFlow * falloff;
+          const swirl = Math.sin(frame * 0.018 + vent.phase + t * 7 + dx * 0.015) * 0.015 * activity * falloff * (0.3 + plumeEdge) * plumeSwirlScale;
+          vx += (visual.direction * 0.016 * activity * outputFlow * falloff + swirl * outputFlow + (dx / Math.max(1, spread)) * 0.006 * activity * outputFlow * falloff) * plumeFlowScale;
+          vy -= (strataMap ? 0.014 : 0.024) * visual.jet * activity * outputFlow * falloff * plumeFlowScale;
 
           if (plumeEdge > 0.55 && plumeEdge < 1.4) {
-            vx += Math.sign(dx) * (0.0055 + this.settings.ventOutput * 0.0009) * activity * falloff;
-            vy += 0.003 * activity * falloff;
+            vx += Math.sign(dx) * (0.0055 + this.settings.ventOutput * 0.0009) * activity * falloff * plumeSwirlScale;
+            vy += 0.003 * activity * falloff * plumeSwirlScale;
           }
         }
 
@@ -1056,14 +1190,15 @@ export class AbiogenesisSim {
           const terrain = applyTerrainFlow(x, y, vx, vy, width, height, frame, this.settings.oceanSwell);
           shaped = applyEddyZones(terrain.vx, terrain.vy, x, y, width, height, frame, this.settings.oceanSwell, this.settings.eddyStrength);
         }
-        field.vx[index] = clamp(shaped.vx, -0.42, 0.42);
-        field.vy[index] = clamp(shaped.vy, -0.72, 0.18);
+        field.vx[index] = clamp(shaped.vx, strataMap ? -0.5 : -0.42, strataMap ? 0.5 : 0.42);
+        field.vy[index] = clamp(shaped.vy, strataMap ? -0.28 : -0.72, strataMap ? 0.24 : 0.18);
       }
     }
   }
 
   private createEmitterFlowInfluences(): EmitterFlowInfluence[] {
     const influences: EmitterFlowInfluence[] = [];
+    const strataMap = isStrataVentMap(this.settings);
 
     if (this.settings.secondaryEmittersEnabled && this.state.foodEmitters.length > 0) {
       const outputScale = this.settings.secondaryEmitterOutputMultiplier * ventFlowScale(this.settings.ventOutput);
@@ -1075,11 +1210,13 @@ export class AbiogenesisSim {
           if (emitter.kind === "sidePore") continue;
 
           const activity = this.effectiveEmitterActivity(emitter);
-          const strengthBase = emitter.flowStrength * activity * outputScale;
+          const strataScale =
+            !strataMap ? 1 : emitter.kind === "microStack" ? 0.82 : emitter.kind === "diffuseSeep" || emitter.kind === "baseCrack" ? 0.74 : 0.62;
+          const strengthBase = emitter.flowStrength * activity * outputScale * strataScale;
           if (strengthBase < 0.002) continue;
 
           const spread = Math.max(6, emitter.spread);
-          const range = spread * 3;
+          const range = spread * (strataMap ? 2.65 : 3);
           influences.push({
             kind: emitter.kind,
             x: emitter.x,
@@ -1096,7 +1233,7 @@ export class AbiogenesisSim {
     }
 
     if (this.settings.bottomSeepsEnabled && this.state.bottomSeeps.length > 0 && this.settings.bottomSeepOutput > 0) {
-      const seepScale = this.settings.bottomSeepOutput * 0.68;
+      const seepScale = this.settings.bottomSeepOutput * (strataMap ? 0.52 : 0.68);
       for (const seep of this.state.bottomSeeps) {
         const activity = this.effectiveBottomSeepActivity(seep);
         const strengthBase = seep.flowStrength * activity * seepScale;
@@ -1105,7 +1242,7 @@ export class AbiogenesisSim {
         const origin = this.bottomSeepPoint(seep, hashStringToUnit(seep.id));
         const direction = -Math.PI / 2 + Math.sin(this.state.elapsedTicks * 0.006 + seep.pulsePhase) * 0.16;
         const spread = Math.max(8, seep.spread);
-        const range = seep.kind === "diffuseSeepBand" ? spread * 2.4 : spread * 2.8;
+        const range = seep.kind === "diffuseSeepBand" ? spread * (strataMap ? 2.1 : 2.4) : spread * (strataMap ? 2.35 : 2.8);
         influences.push({
           kind: seep.kind,
           x: origin.x,
@@ -1191,10 +1328,21 @@ export class AbiogenesisSim {
   private sourceCloudFraction(): number {
     if (!this.settings.foodCloudsEnabled) return 0;
     const active = this.activeFoodParticleCount();
-    const threshold = Math.max(1, this.settings.foodCloudActivationParticleCount);
+    const threshold = this.foodCloudActivationThreshold();
     if (active <= threshold) return 0;
     const overload = active / threshold;
-    return clamp(0.32 + (overload - 1) * 0.28, 0.32, 0.9);
+    return isStrataVentMap(this.settings)
+      ? clamp(0.16 + (overload - 1) * 0.12, 0.16, 0.58)
+      : clamp(0.32 + (overload - 1) * 0.28, 0.32, 0.9);
+  }
+
+  private foodCloudActivationThreshold(): number {
+    return Math.max(
+      1,
+      isStrataVentMap(this.settings)
+        ? Math.max(this.settings.foodCloudActivationParticleCount, 9000)
+        : this.settings.foodCloudActivationParticleCount
+    );
   }
 
   private activeFoodParticleCount(): number {
@@ -1296,6 +1444,7 @@ export class AbiogenesisSim {
 
   private addBottomSeepSourceCloud(seep: BottomSeepEmitter, count: number, activity: number): void {
     if (count <= 0) return;
+    const strataMap = isStrataVentMap(this.settings);
     const origin = this.bottomSeepPoint(seep, Math.random());
     const energy = count * (0.3 + activity * 0.11 + seep.output * 0.16);
     const radius = clamp(8 + Math.sqrt(energy) * 2.2 + seep.spread * 0.14, 10, this.settings.foodCloudMaxRadius * 0.56);
@@ -1303,8 +1452,8 @@ export class AbiogenesisSim {
       id: this.state.counters.nextFoodCloudId++,
       x: origin.x + randomBetween(-0.5, 0.5) * seep.spread * 0.22,
       y: origin.y - randomBetween(0, 1) * seep.spread * 0.12,
-      vx: randomBetween(-0.014, 0.014),
-      vy: seep.kind === "crackSeep" ? 0.016 : seep.kind === "microSeep" ? -0.006 : 0.008,
+      vx: randomBetween(-0.014, 0.014) * (strataMap ? 0.9 : 1),
+      vy: strataMap ? (seep.kind === "diffuseSeepBand" ? 0.002 : -0.004) : seep.kind === "crackSeep" ? 0.016 : seep.kind === "microSeep" ? -0.006 : 0.008,
       radius,
       energy,
       density: 0,
@@ -1316,6 +1465,7 @@ export class AbiogenesisSim {
   }
 
   private createBottomSeepFoodParticle(seep: BottomSeepEmitter, activity: number): ChemicalParticle {
+    const strataMap = isStrataVentMap(this.settings);
     const particleShare = Math.max(0.001, seep.denseFraction + seep.floatyFraction);
     const kind = Math.random() < seep.denseFraction / particleShare ? "dense" : "floaty";
     const profile = foodProfile(kind);
@@ -1332,19 +1482,19 @@ export class AbiogenesisSim {
       id: this.state.counters.nextChemicalParticleId++,
       x: origin.x + nx * lateral,
       y: origin.y + ny * lateral * 0.14,
-      vx: dirX * seep.flowStrength * (0.12 + activity * 0.05) + randomBetween(-0.5, 0.5) * 0.035,
+      vx: dirX * seep.flowStrength * (strataMap ? 0.11 + activity * 0.035 : 0.12 + activity * 0.05) + randomBetween(-0.5, 0.5) * (strataMap ? 0.032 : 0.035),
       vy:
-        dirY * seep.flowStrength * (0.12 + activity * 0.05) +
+        dirY * seep.flowStrength * (strataMap ? 0.1 + activity * 0.035 : 0.12 + activity * 0.05) +
         profile.initialVy * (kind === "dense" ? 0.7 : 0.55) +
-        (kind === "dense" ? profile.settlingSpeed * 0.55 : 0.004) +
-        randomBetween(-0.01, 0.012),
+        (kind === "dense" ? profile.settlingSpeed * (strataMap ? 0.34 : 0.55) : strataMap ? -0.006 : 0.004) +
+        randomBetween(strataMap ? -0.012 : -0.01, strataMap ? 0.01 : 0.012),
       age: FRESH_FOOD_TICKS * (0.4 + Math.random() * 0.8),
       energy: clamp(0.3 + activity * 0.12 + Math.random() * 0.2, 0.24, 0.7),
       size: profile.size * (0.78 + Math.random() * 0.48),
       kind,
-      buoyancy: kind === "dense" ? clamp(profile.buoyancy * 0.8, 0.02, 0.18) : clamp(profile.buoyancy * 0.72, 0.38, 0.86),
-      settlingSpeed: profile.settlingSpeed * (kind === "dense" ? 1.18 : 1.02),
-      flowCoupling: profile.flowCoupling * (kind === "dense" ? 0.72 : 0.86),
+      buoyancy: kind === "dense" ? clamp(profile.buoyancy * (strataMap ? 0.78 : 0.8), 0.02, 0.24) : clamp(profile.buoyancy * (strataMap ? 0.92 : 0.72), 0.48, 0.94),
+      settlingSpeed: profile.settlingSpeed * (kind === "dense" ? (strataMap ? 0.9 : 1.18) : strataMap ? 0.58 : 1.02),
+      flowCoupling: profile.flowCoupling * (kind === "dense" ? (strataMap ? 0.78 : 0.72) : strataMap ? 0.96 : 0.86),
       settled: false
     };
   }
@@ -1367,6 +1517,7 @@ export class AbiogenesisSim {
 
   private addVentSourceCloud(vent: Vent, activity: number, volcanicBoost: number, count: number): void {
     if (count <= 0) return;
+    const strataMap = isStrataVentMap(this.settings);
     const visual = this.ventSpec(vent.id - 1);
     const denseShare = clamp(this.settings.denseFoodFraction * 0.82 + (visual.jet < 0.7 ? 0.08 : 0), 0, 0.8);
     const energy = count * (0.58 + activity * 0.14 + volcanicBoost * 0.16);
@@ -1376,8 +1527,8 @@ export class AbiogenesisSim {
       id: this.state.counters.nextFoodCloudId++,
       x: mouthX + randomBetween(-0.5, 0.5) * radius * 0.25,
       y: vent.y + randomBetween(0, 8),
-      vx: visual.direction * (0.09 + activity * 0.04) + visual.lean * 0.42 + randomBetween(-0.035, 0.035),
-      vy: -0.055 - activity * visual.jet * 0.035 - volcanicBoost * 0.08,
+      vx: visual.direction * (strataMap ? 0.095 + activity * 0.04 : 0.09 + activity * 0.04) + visual.lean * (strataMap ? 0.48 : 0.42) + randomBetween(-0.035, 0.035) * (strataMap ? 1.2 : 1),
+      vy: strataMap ? -0.02 - activity * visual.jet * 0.014 - volcanicBoost * 0.032 : -0.055 - activity * visual.jet * 0.035 - volcanicBoost * 0.08,
       radius,
       energy,
       density: 0,
@@ -1413,14 +1564,15 @@ export class AbiogenesisSim {
   }
 
   private addEmitterSourceCloud(emitter: FoodEmitter, count: number, activity: number): void {
+    const strataMap = isStrataVentMap(this.settings);
     const energy = count * (0.36 + activity * 0.14 + emitter.output * 0.08);
     const radius = clamp(8 + Math.sqrt(energy) * 2.35 + emitter.spread * 0.16, 10, this.settings.foodCloudMaxRadius * 0.62);
     const cloud: FoodCloud = {
       id: this.state.counters.nextFoodCloudId++,
       x: emitter.x + randomBetween(-0.5, 0.5) * emitter.spread * 0.4,
       y: emitter.y + randomBetween(-0.5, 0.5) * emitter.spread * 0.2,
-      vx: Math.cos(emitter.direction) * emitter.flowStrength * 0.12 + randomBetween(-0.015, 0.015),
-      vy: Math.sin(emitter.direction) * emitter.flowStrength * 0.12 + (emitter.kind === "baseCrack" || emitter.kind === "diffuseSeep" ? 0.016 : -0.02),
+      vx: Math.cos(emitter.direction) * emitter.flowStrength * (strataMap ? 0.16 : 0.12) + randomBetween(-0.015, 0.015) * (strataMap ? 1.25 : 1),
+      vy: Math.sin(emitter.direction) * emitter.flowStrength * (strataMap ? 0.055 : 0.12) + (strataMap ? (emitter.kind === "microStack" || emitter.kind === "sidePore" ? -0.008 : 0.002) : emitter.kind === "baseCrack" || emitter.kind === "diffuseSeep" ? 0.016 : -0.02),
       radius,
       energy,
       density: 0,
@@ -1432,6 +1584,7 @@ export class AbiogenesisSim {
   }
 
   private createEmitterFoodParticle(emitter: FoodEmitter, activity: number): ChemicalParticle {
+    const strataMap = isStrataVentMap(this.settings);
     const kind = Math.random() < emitter.denseFraction ? "dense" : "floaty";
     const profile = foodProfile(kind);
     const spread = Math.max(4, emitter.spread);
@@ -1447,19 +1600,19 @@ export class AbiogenesisSim {
       id: this.state.counters.nextChemicalParticleId++,
       x: emitter.x + lateral - dirY * along,
       y: emitter.y + randomBetween(-0.5, 0.5) * spread * 0.12 + dirY * along,
-      vx: dirX * emitter.flowStrength * (0.18 + activity * 0.08) + randomBetween(-0.5, 0.5) * 0.08,
+      vx: dirX * emitter.flowStrength * (strataMap ? 0.2 + activity * 0.07 : 0.18 + activity * 0.08) + randomBetween(-0.5, 0.5) * (strataMap ? 0.082 : 0.08),
       vy:
-        dirY * emitter.flowStrength * (0.18 + activity * 0.08) +
+        dirY * emitter.flowStrength * (strataMap ? 0.065 + activity * 0.025 : 0.18 + activity * 0.08) +
         profile.initialVy +
-        (kind === "dense" ? profile.settlingSpeed * 0.6 : 0) +
-        randomBetween(-0.015, 0.015),
+        (kind === "dense" ? profile.settlingSpeed * (strataMap ? 0.38 : 0.6) : strataMap ? -0.002 : 0) +
+        randomBetween(strataMap ? -0.008 : -0.015, strataMap ? 0.014 : 0.015),
       age: emitter.kind === "diffuseSeep" || emitter.kind === "baseCrack" ? FRESH_FOOD_TICKS * Math.random() * 0.5 : 0,
       energy: clamp(0.38 + activity * 0.12 + Math.random() * 0.24, 0.28, 0.8),
       size: profile.size * (0.82 + Math.random() * 0.56),
       kind,
-      buoyancy: clamp(profile.buoyancy + activity * profile.activityBuoyancy * emitter.pulseCoupling, 0, 1),
-      settlingSpeed: profile.settlingSpeed * (emitter.kind === "baseCrack" || emitter.kind === "diffuseSeep" ? 1.12 : 1),
-      flowCoupling: profile.flowCoupling * (emitter.kind === "baseCrack" || emitter.kind === "diffuseSeep" ? 0.82 : 1),
+      buoyancy: clamp((profile.buoyancy + activity * profile.activityBuoyancy * emitter.pulseCoupling) * (strataMap ? (kind === "dense" ? 0.94 : 1.04) : 1), 0, 1),
+      settlingSpeed: profile.settlingSpeed * (emitter.kind === "baseCrack" || emitter.kind === "diffuseSeep" ? (strataMap ? 0.78 : 1.12) : strataMap ? 0.68 : 1),
+      flowCoupling: profile.flowCoupling * (emitter.kind === "baseCrack" || emitter.kind === "diffuseSeep" ? (strataMap ? 0.86 : 0.82) : strataMap ? 1.05 : 1),
       settled: false
     };
   }
@@ -1487,6 +1640,7 @@ export class AbiogenesisSim {
   }
 
   private createVentFoodParticle(vent: Vent, activity: number, volcanicBoost = 0): ChemicalParticle {
+    const strataMap = isStrataVentMap(this.settings);
     const visual = this.ventSpec(vent.id - 1);
     const kind = pickFoodKind(this.settings.denseFoodFraction);
     const profile = foodProfile(kind);
@@ -1499,30 +1653,30 @@ export class AbiogenesisSim {
       x: mouthX + openingOffset + randomBetween(-0.5, 0.5) * mouthRadius * visual.spread * 0.5,
       y: vent.y + Math.random() * 7,
       vx:
-        visual.direction * (0.13 + activity * 0.07 + this.settings.ventOutput * 0.012) +
-        visual.lean * 0.55 +
-        volcanicBoost * 0.12 +
-        randomBetween(-0.5, 0.5) * (0.14 + volcanicBoost * 0.12 + this.settings.ventOutput * 0.01),
+        visual.direction * (strataMap ? 0.105 + activity * 0.05 : 0.13 + activity * 0.07 + this.settings.ventOutput * 0.012) +
+        visual.lean * (strataMap ? 0.46 : 0.55) +
+        volcanicBoost * (strataMap ? 0.06 : 0.12) +
+        randomBetween(-0.5, 0.5) * (strataMap ? 0.07 + volcanicBoost * 0.05 : 0.14 + volcanicBoost * 0.12 + this.settings.ventOutput * 0.01),
       vy:
-        -0.1 -
-        activity * visual.jet * (0.08 + this.settings.ventOutput * 0.012) * (kind === "dense" ? 0.38 : 1) +
-        -volcanicBoost * (0.11 + visual.jet * 0.12) * (kind === "dense" ? 0.45 : 1) +
+        (strataMap ? -0.004 : -0.1) -
+        activity * visual.jet * (strataMap ? 0.006 + this.settings.ventOutput * 0.0015 : 0.08 + this.settings.ventOutput * 0.012) * (kind === "dense" ? 0.38 : 1) +
+        -volcanicBoost * (strataMap ? 0.018 + visual.jet * 0.018 : 0.11 + visual.jet * 0.12) * (kind === "dense" ? 0.45 : 1) +
         profile.initialVy +
-        randomBetween(-0.02, 0.02),
+        randomBetween(strataMap ? -0.004 : -0.02, strataMap ? 0.014 : 0.02),
       age: 0,
       energy: clamp(0.58 + activity * 0.17 + volcanicBoost * 0.12 + Math.random() * 0.28, 0.42, 1),
       size: profile.size * (0.9 + Math.random() * (0.7 + visual.spread * 0.14)),
       kind,
       buoyancy: clamp(
         profile.buoyancy +
-          activity * profile.activityBuoyancy +
+          activity * profile.activityBuoyancy * (strataMap ? 0.55 : 1) +
           volcanicBoost * profile.eventBuoyancy +
-          Math.min(profile.outputBuoyancy, this.settings.ventOutput * 0.006),
+          Math.min(profile.outputBuoyancy, this.settings.ventOutput * (strataMap ? 0.003 : 0.006)),
         0,
         1
       ),
-      settlingSpeed: profile.settlingSpeed,
-      flowCoupling: profile.flowCoupling,
+      settlingSpeed: profile.settlingSpeed * (strataMap ? (kind === "dense" ? 0.78 : 0.62) : 1),
+      flowCoupling: profile.flowCoupling * (strataMap ? 1.08 : 1),
       settled: false
     };
   }
@@ -1560,44 +1714,63 @@ export class AbiogenesisSim {
   private updateFood(dt: number): void {
     const width = this.settings.worldWidth;
     const height = this.settings.worldHeight;
-    const compactSettledParticles = this.state.chemicalParticles.length > SETTLED_PARTICLE_COMPACTION_START;
+    const strataMap = isStrataVentMap(this.settings);
+    const particleCount = this.state.chemicalParticles.length;
+    const compactionStart = strataMap ? Math.max(SETTLED_PARTICLE_COMPACTION_START, 950) : SETTLED_PARTICLE_COMPACTION_START;
+    const compactSettledParticles = particleCount > compactionStart;
+    const settledCompactionPressure = clamp(
+      (particleCount - compactionStart) / compactionStart,
+      0,
+      12
+    );
     const nextParticles: ChemicalParticle[] = [];
 
     for (const particle of this.state.chemicalParticles) {
       if (particle.energy <= 0) continue;
       particle.age += dt;
       const bottomY = substrateSurfaceY(particle.x, width, height, this.settings) - particle.size * 0.6;
-      const ventLift = this.estimateVentLift(particle.x, particle.y);
       const weight = foodWeightFactor(particle);
+      if (shouldPrecompactSettledParticle(particle, compactSettledParticles, settledCompactionPressure, weight, bottomY)) {
+        this.addFoodDeposit(particle.x, particle.energy);
+        continue;
+      }
+
+      const ventLift = this.estimateVentLift(particle.x, particle.y);
       const habitat = sampleHabitatZones(this.state.habitatZones, particle.x, particle.y, width, height, this.state.elapsedTicks);
       const retention = habitat.foodRetention;
       const depositBias = habitat.depositBias;
+      const inVentCore = habitat.kind === "ventCore";
       const denseFactor = particle.kind === "dense" ? 1 : 0;
       let flowVx = 0;
       let flowVy = 0;
       let flowStrength = 0;
       let upwardFlow = false;
 
-      if (!particle.settled || particle.kind === "dense" || ventLift > 0.08) {
-        const flow = this.sampleFlow(particle.x, particle.y);
+      if (!particle.settled || particle.kind === "dense" || ventLift > 0.08 || strataMap) {
+        const flow = this.sampleFlowWithHabitat(particle.x, particle.y, habitat, this.foodFlowScratch);
         flowVx = flow.vx;
         flowVy = flow.vy;
         flowStrength = Math.hypot(flowVx, flowVy);
-        upwardFlow = flowVy < (particle.kind === "dense" ? -0.09 : -0.045) && flowStrength > (particle.kind === "dense" ? 0.17 : 0.075);
+        upwardFlow = strataMap
+          ? (inVentCore || habitat.kind === "channel" || habitat.kind === "eddy") &&
+            (ventLift > 0.05 || habitat.kind !== "basin") &&
+            flowVy < (particle.kind === "dense" ? -0.08 : -0.04) &&
+            flowStrength > (particle.kind === "dense" ? 0.1 : 0.06)
+          : flowVy < (particle.kind === "dense" ? -0.09 : -0.045) && flowStrength > (particle.kind === "dense" ? 0.17 : 0.075);
       }
 
-      if (particle.settled && upwardFlow) {
+      if (particle.settled && upwardFlow && (!strataMap || inVentCore || habitat.kind === "channel" || particle.buoyancy > 0.5)) {
         particle.settled = false;
         particle.buoyancy = Math.max(particle.buoyancy, (0.18 + flowStrength * 0.7) * (1 - weight * 0.46) * (1 - denseFactor * 0.38));
         particle.vy -= flowStrength * (1.6 - weight * 0.68) * (1 - denseFactor * 0.48);
       }
 
       if (particle.settled) {
-        const creepCoupling = (particle.kind === "dense" ? 0.18 : 0.08) * clamp(1 - retention * 0.52, 0.48, 1.34);
+        const creepCoupling = (particle.kind === "dense" ? 0.18 : 0.08) * clamp(1 - retention * 0.52, 0.48, 1.34) * (strataMap ? 0.78 : 1);
         particle.vx += flowVx * creepCoupling * particle.flowCoupling + randomBetween(-0.5, 0.5) * (0.0012 - weight * 0.0005);
         particle.vy +=
-          Math.max(0, flowVy) * 0.018 +
-          particle.settlingSpeed * (0.18 + Math.max(0, depositBias - 1) * 0.035) +
+          Math.max(0, flowVy) * (strataMap ? 0.012 : 0.018) +
+          particle.settlingSpeed * (strataMap ? 0.1 : 0.18 + Math.max(0, depositBias - 1) * 0.035) +
           weight * 0.0025;
         particle.x += particle.vx * dt;
         particle.y = Math.min(bottomY, particle.y + particle.vy * dt);
@@ -1606,14 +1779,35 @@ export class AbiogenesisSim {
         particle.vx *= Math.pow(settledXDrag, dt);
         particle.vy *= Math.pow(settledYDrag, dt);
 
-        if (shouldDepositParticle(particle, compactSettledParticles, ventLift, depositBias)) {
+        if (shouldDepositParticle(particle, compactSettledParticles, ventLift, depositBias, settledCompactionPressure, weight, strataMap ? 2.4 : 1)) {
           this.addFoodDeposit(particle.x, particle.energy);
           continue;
         }
       } else {
-        particle.buoyancy = clamp(particle.buoyancy - (particle.kind === "dense" ? 0.0042 + weight * 0.0046 : 0.00062 + weight * 0.0024) * dt, 0, 1);
+        particle.buoyancy = clamp(
+          particle.buoyancy -
+            (particle.kind === "dense"
+              ? (strataMap ? 0.0022 + weight * 0.0026 : 0.0042 + weight * 0.0046)
+              : (strataMap ? 0.00018 + weight * 0.0012 : 0.00062 + weight * 0.0024)) *
+              dt,
+          0,
+          1
+        );
         const habitatFlowPull = clamp(1 - Math.max(0, retention) * 0.2 + Math.max(0, -retention) * 0.16, 0.72, 1.22);
         const habitatSettling = clamp(1 + Math.max(0, depositBias - 1) * 0.2 - Math.max(0, 1 - depositBias) * 0.18, 0.78, 1.34);
+        const distanceToFloor = bottomY - particle.y;
+        const strataWaterColumn = strataMap ? clamp(distanceToFloor / Math.max(1, height * 0.38), 0, 1) : 0;
+        if (strataMap) {
+          const particlePhase = this.state.elapsedTicks * 0.011 + particle.id * 0.173;
+          const layerShear =
+            (Math.sin(particlePhase * 0.47 + particle.y * 0.013) * 0.018 +
+              Math.sin(particlePhase * 0.31 + particle.x * 0.008) * 0.014) *
+            (0.35 + strataWaterColumn * 0.85) *
+            this.settings.oceanSwell;
+          const smallEddy = Math.sin(particlePhase + particle.x * 0.011 + particle.y * 0.007) * (0.004 + strataWaterColumn * 0.006);
+          flowVx += layerShear;
+          flowVy = flowVy * (1 - strataWaterColumn * 0.42) + smallEddy;
+        }
         const flowPull =
           (0.36 + particle.buoyancy * 0.82) *
           (1 - weight * 0.22) *
@@ -1621,13 +1815,34 @@ export class AbiogenesisSim {
           particle.flowCoupling *
           habitatFlowPull;
         const settling =
-          (particle.settlingSpeed + (1 - particle.buoyancy) * (particle.kind === "dense" ? 0.12 : 0.044) + weight * (particle.kind === "dense" ? 0.12 : 0.052)) *
+          (particle.settlingSpeed * (strataMap && particle.kind === "floaty" ? 0.55 : 1) +
+            (1 - particle.buoyancy) * (particle.kind === "dense" ? (strataMap ? 0.075 : 0.12) : (strataMap ? 0.024 : 0.044)) +
+            weight * (particle.kind === "dense" ? (strataMap ? 0.075 : 0.12) : (strataMap ? 0.025 : 0.052))) *
           habitatSettling;
-        const jitter = (0.008 + particle.buoyancy * 0.012) * (1 - weight * 0.34) * (particle.kind === "dense" ? 0.64 : 1) * (1 + habitat.turbulence * 1.8);
-        particle.vx += flowVx * flowPull * dt + randomBetween(-0.5, 0.5) * jitter * dt;
-        particle.vy += (flowVy * (flowPull + 0.12 - weight * 0.035) - particle.buoyancy * (particle.kind === "dense" ? 0.004 : 0.015 - weight * 0.006) + settling) * dt + randomBetween(-0.004, 0.004) * dt;
+        const jitter =
+          (0.008 + particle.buoyancy * 0.012) *
+          (1 - weight * 0.34) *
+          (particle.kind === "dense" ? 0.64 : 1) *
+          (1 + habitat.turbulence * 1.8) *
+          (strataMap ? 1.35 + strataWaterColumn * 0.9 : 1);
+        const landingInfluence = strataMap && (particle.kind === "dense" || weight > 0.68)
+          ? smoothstep(height * 0.045, Math.max(5, particle.size * 2.2), distanceToFloor)
+          : 0;
+        const landingBrake = landingInfluence * clamp(0.46 + retention * 0.42 + Math.max(0, depositBias - 1) * 0.2, 0.26, 0.78);
+        particle.vx += flowVx * flowPull * (strataMap ? 1.2 : 1) * dt + randomBetween(-0.5, 0.5) * jitter * (strataMap ? 1.15 : 1) * dt;
+        particle.vy +=
+          (flowVy * (flowPull + 0.12 - weight * 0.035) * (strataMap ? 0.78 : 1) -
+            particle.buoyancy * (particle.kind === "dense" ? (strataMap ? 0.008 : 0.004) : (strataMap ? 0.022 : 0.015) - weight * 0.006) +
+            settling +
+            landingInfluence * (strataMap ? 0.004 + Math.max(0, depositBias - 1) * 0.006 : 0.012 + Math.max(0, depositBias - 1) * 0.01)) *
+            dt +
+          randomBetween(-0.004, 0.004) * (strataMap ? 1.15 : 1) * dt;
         particle.x += particle.vx * dt;
         particle.y += particle.vy * dt;
+        if (landingBrake > 0) {
+          particle.vx *= Math.pow(clamp(1 - landingBrake, 0.2, 0.96), dt);
+          particle.vy = Math.max(particle.vy, 0);
+        }
         const activeXDrag = clamp((particle.kind === "dense" ? 0.86 - weight * 0.05 : 0.9 - weight * 0.06) - retention * 0.045, 0.72, 0.96);
         const activeYDrag = clamp((particle.kind === "dense" ? 0.88 - weight * 0.035 : 0.9 - weight * 0.04) - retention * 0.035, 0.72, 0.96);
         particle.vx *= Math.pow(activeXDrag, dt);
@@ -1636,10 +1851,14 @@ export class AbiogenesisSim {
         if (particle.y >= bottomY) {
           particle.y = bottomY;
           particle.vy = Math.min(0, particle.vy) * 0.18;
-          const sweptChannel = depositBias < 0.75 && Math.abs(flowVx) > 0.025 && Math.random() < 0.45;
-          if ((particle.kind === "dense" || !upwardFlow || particle.buoyancy < 0.36 || weight > 0.62) && !sweptChannel) {
+          const sweptChannel = !strataMap && depositBias < 0.75 && Math.abs(flowVx) > 0.025 && Math.random() < 0.45;
+          const strongVentLift = strataMap && (inVentCore || habitat.kind === "channel") && ventLift > 0.1 && particle.buoyancy > 0.5;
+          if ((particle.kind === "dense" || !upwardFlow || particle.buoyancy < 0.3 || weight > 0.72) && !sweptChannel && !strongVentLift) {
             particle.settled = true;
-            particle.vx *= particle.kind === "dense" ? 0.62 : 0.4;
+            particle.vx *= strataMap ? (particle.kind === "dense" ? 0.58 : 0.46) : particle.kind === "dense" ? 0.62 : 0.4;
+          } else if (strataMap) {
+            particle.vy -= (0.014 + Math.max(0, -flowVy) * 0.22) * (particle.kind === "floaty" ? 1 : 0.45);
+            particle.vx += flowVx * 0.16;
           }
         }
       }
@@ -1683,14 +1902,16 @@ export class AbiogenesisSim {
     if (this.state.foodClouds.length === 0) return;
 
     const nextClouds: FoodCloud[] = [];
+    const strataMap = isStrataVentMap(this.settings);
     for (const cloud of this.state.foodClouds) {
       cloud.age += dt;
       const flow = this.sampleFlow(cloud.x, cloud.y);
       const kindFlow = foodCloudKindFlowMultiplier(cloud.kind);
       const settling = foodCloudKindSettling(cloud.kind);
 
-      cloud.vx += flow.vx * this.settings.foodCloudFlowCoupling * kindFlow * dt;
-      cloud.vy += (flow.vy * this.settings.foodCloudFlowCoupling * kindFlow + settling) * dt;
+      const strataFlowScale = strataMap ? 0.94 : 1;
+      cloud.vx += flow.vx * this.settings.foodCloudFlowCoupling * kindFlow * strataFlowScale * dt;
+      cloud.vy += (flow.vy * this.settings.foodCloudFlowCoupling * kindFlow * strataFlowScale + settling * (strataMap ? 0.72 : 1)) * dt;
       cloud.x += cloud.vx * dt;
       cloud.y += cloud.vy * dt;
       cloud.vx *= Math.pow(this.settings.foodCloudDamping, dt);
@@ -1706,7 +1927,7 @@ export class AbiogenesisSim {
         cloud.y = Math.min(cloud.y, bottomY - cloud.radius * 0.32);
         cloud.vx *= Math.pow(cloud.kind === "sedimentCloud" ? 0.84 : 0.9, dt);
         cloud.vy *= Math.pow(0.52, dt);
-        const conversionRate = (cloud.kind === "sedimentCloud" ? 0.0018 : 0.0007) * (1 + cloud.density * 0.16);
+        const conversionRate = (cloud.kind === "sedimentCloud" ? 0.0018 : 0.0007) * (1 + cloud.density * 0.16) * (strataMap ? 0.8 : 1);
         const converted = Math.min(cloud.energy, cloud.energy * conversionRate * dt);
         if (converted > 0) {
           this.addFoodDeposit(cloud.x, converted);
@@ -1823,34 +2044,64 @@ export class AbiogenesisSim {
     if (this.foodCloudMergeTimer > 0) return;
     if (!this.settings.foodCloudsEnabled) return;
 
-    const activeFoodCount = this.activeFoodParticleCount();
-    if (activeFoodCount <= this.settings.foodCloudActivationParticleCount) return;
-    const overload = activeFoodCount / Math.max(1, this.settings.foodCloudActivationParticleCount);
-    this.foodCloudMergeTimer = overload > 2 ? 1 : overload > 1.3 ? 2 : 4;
-
     const cellSize = clamp(this.settings.foodCloudMaxRadius * 0.62, 38, 62);
-    const mergeThreshold = Math.max(6, Math.round(this.settings.foodCloudMergeThreshold / clamp(overload, 1, 4)));
-    const buckets = new Map<string, ChemicalParticle[]>();
+    this.clearFoodCloudMergeBuckets();
+    let activeFoodCount = 0;
     for (const particle of this.state.chemicalParticles) {
       if (particle.settled || particle.energy <= 0) continue;
-      const key = `${Math.floor(particle.x / cellSize)},${Math.floor(particle.y / cellSize)}`;
-      const bucket = buckets.get(key);
-      if (bucket) bucket.push(particle);
-      else buckets.set(key, [particle]);
+      activeFoodCount += 1;
+      const key = Math.floor(particle.x / cellSize) * 1_000_000 + Math.floor(particle.y / cellSize);
+      let bucket = this.foodCloudMergeBuckets.get(key);
+      if (!bucket) {
+        bucket = this.foodCloudMergeBucketPool.pop() ?? [];
+        this.foodCloudMergeBuckets.set(key, bucket);
+      }
+      bucket.push(particle);
     }
 
+    const activationThreshold = this.foodCloudActivationThreshold();
+    if (activeFoodCount <= activationThreshold) {
+      this.clearFoodCloudMergeBuckets();
+      return;
+    }
+    const overload = activeFoodCount / Math.max(1, activationThreshold);
+    this.foodCloudMergeTimer = overload > 2 ? 1 : overload > 1.3 ? 2 : 4;
+
+    const mergeThreshold = Math.max(6, Math.round(this.settings.foodCloudMergeThreshold / clamp(overload, 1, 4)));
+
     const mergedIds = new Set<number>();
-    for (const bucket of buckets.values()) {
-      const particles = bucket.filter((particle) => !mergedIds.has(particle.id));
+    for (const bucket of this.foodCloudMergeBuckets.values()) {
+      const particles = this.foodCloudMergeScratch;
+      particles.length = 0;
+      for (const particle of bucket) {
+        if (!mergedIds.has(particle.id)) particles.push(particle);
+      }
       if (particles.length < mergeThreshold) continue;
       const cloud = this.createFoodCloudFromParticles(particles);
       this.addOrMergeFoodCloud(cloud);
       for (const particle of particles) mergedIds.add(particle.id);
     }
+    this.foodCloudMergeScratch.length = 0;
 
     if (mergedIds.size > 0) {
-      this.state.chemicalParticles = this.state.chemicalParticles.filter((particle) => !mergedIds.has(particle.id));
+      let write = 0;
+      for (let read = 0; read < this.state.chemicalParticles.length; read += 1) {
+        const particle = this.state.chemicalParticles[read];
+        if (mergedIds.has(particle.id)) continue;
+        this.state.chemicalParticles[write] = particle;
+        write += 1;
+      }
+      this.state.chemicalParticles.length = write;
     }
+    this.clearFoodCloudMergeBuckets();
+  }
+
+  private clearFoodCloudMergeBuckets(): void {
+    for (const bucket of this.foodCloudMergeBuckets.values()) {
+      bucket.length = 0;
+      this.foodCloudMergeBucketPool.push(bucket);
+    }
+    this.foodCloudMergeBuckets.clear();
   }
 
   private createFoodCloudFromParticles(particles: ChemicalParticle[]): FoodCloud {
@@ -1967,17 +2218,17 @@ export class AbiogenesisSim {
         upgrade.vy = Math.min(0, upgrade.vy) * 0.16;
       }
 
-      const nearby = this.cellGrid.queryRadius(upgrade.x, upgrade.y, upgrade.radius + 12);
-      for (const cell of nearby) {
+      this.cellGrid.forEachRadius(upgrade.x, upgrade.y, upgrade.radius + 12, (cell) => {
         const dx = cell.x - upgrade.x;
         const dy = cell.y - upgrade.y;
         if (dx * dx + dy * dy <= (cell.size + upgrade.radius) ** 2) {
           if (this.applyDirectedUpgradeToCell(cell, upgrade.type)) {
             upgrade.claimed = true;
-            break;
+            return false;
           }
         }
-      }
+        return undefined;
+      });
     }
 
     this.state.upgradeParticles = this.state.upgradeParticles.filter(
@@ -2114,62 +2365,62 @@ export class AbiogenesisSim {
 
   private tryPredation(predator: Protocell, deadIds: Set<number>): void {
     const captureRadius = predator.morphology.captureRadius * (predator.morphology.contactFactor ?? 1) + predator.size * 0.72;
-    const nearby = this.cellGrid.queryRadius(predator.x, predator.y, captureRadius + MAX_PROTOCELL_SIZE);
     let bestPrey: Protocell | null = null;
     let bestDistanceSq = Number.POSITIVE_INFINITY;
-    for (const prey of nearby) {
-      if (deadIds.has(prey.id) || !canPredatorEat(predator, prey)) continue;
+    this.cellGrid.forEachRadius(predator.x, predator.y, captureRadius + MAX_PROTOCELL_SIZE, (prey) => {
+      if (deadIds.has(prey.id) || !canPredatorEat(predator, prey)) return;
 
       const dx = prey.x - predator.x;
       const dy = prey.y - predator.y;
       const distanceSq = dx * dx + dy * dy;
-      if (distanceSq > captureRadius * captureRadius || distanceSq >= bestDistanceSq) continue;
+      if (distanceSq > captureRadius * captureRadius || distanceSq >= bestDistanceSq) return;
       bestPrey = prey;
       bestDistanceSq = distanceSq;
-    }
+    });
 
-    if (!bestPrey) return;
+    const prey = bestPrey as Protocell | null;
+    if (!prey) return;
 
-    ensureEnergyFields(bestPrey, this.settings);
-    if (Math.random() > predationSuccessChance(predator, bestPrey)) {
+    ensureEnergyFields(prey, this.settings);
+    if (Math.random() > predationSuccessChance(predator, prey)) {
       predator.energy -= this.settings.failedPredationEnergyCost;
-      const dx = bestPrey.x - predator.x;
-      const dy = bestPrey.y - predator.y;
+      const dx = prey.x - predator.x;
+      const dy = prey.y - predator.y;
       const distance = Math.max(0.001, Math.hypot(dx, dy));
       const nx = dx / distance;
       const ny = dy / distance;
       predator.vx -= nx * 0.06;
       predator.vy -= ny * 0.04;
-      bestPrey.vx += nx * 0.08;
-      bestPrey.vy += ny * 0.04;
+      prey.vx += nx * 0.08;
+      prey.vy += ny * 0.04;
       return;
     }
 
     predator.energy -= this.settings.predatorAttackCost;
-    recordSpeciesPredation(this.state, this.settings, predator, bestPrey);
-    const wallLevel = Math.max(0, Math.floor(bestPrey.features.cellWall?.level ?? 0));
+    recordSpeciesPredation(this.state, this.settings, predator, prey);
+    const wallLevel = Math.max(0, Math.floor(prey.features.cellWall?.level ?? 0));
     if (wallLevel > 0) {
       const breachLevel = Math.max(0, Math.floor(predator.features.lyticBreach?.level ?? 0));
       const predatorSpecies = this.state.species[predator.speciesId];
-      const preySpecies = this.state.species[bestPrey.speciesId];
+      const preySpecies = this.state.species[prey.speciesId];
       recordArmsRaceEvent(this.state, this.settings, predator, {
         type: "predation_milestone",
         title: `${predatorSpecies?.name ?? "Predators"} breached walled prey`,
         description: `${predatorSpecies?.name ?? "A predator lineage"} overcame a level ${wallLevel} cell wall in ${preySpecies?.name ?? "a prey lineage"}.`,
-        relatedSpeciesId: bestPrey.speciesId,
+        relatedSpeciesId: prey.speciesId,
         data: { wallLevel, breachLevel }
       });
     }
     const gained = Math.max(
       this.settings.predatorMinEnergyGain,
-      Math.max(0, bestPrey.energy) * this.settings.predatorDigestionEfficiency
+      Math.max(0, prey.energy) * this.settings.predatorDigestionEfficiency
     );
     predator.energy = clamp(predator.energy + gained, 0, predator.maxEnergy);
     predator.energyUnitsConsumed += gained;
     predator.foodEatenSinceDivision += 1;
     predator.foodCount = predator.foodEatenSinceDivision;
     updateVisualGrowthSize(predator, this.settings);
-    deadIds.add(bestPrey.id);
+    deadIds.add(prey.id);
     this.state.counters.predationEvents += 1;
     this.state.counters.deaths += 1;
   }
@@ -2181,27 +2432,27 @@ export class AbiogenesisSim {
     const contactRadius =
       parasite.size * (1.15 + parasiteLevel * 0.08) +
       parasite.morphology.captureRadius * 0.36 * (parasite.morphology.contactFactor ?? 1);
-    const nearby = this.cellGrid.queryRadius(parasite.x, parasite.y, contactRadius + MAX_PROTOCELL_SIZE);
     let host: Protocell | null = null;
     let bestScore = Number.POSITIVE_INFINITY;
 
-    for (const candidate of nearby) {
-      if (candidate.id === parasite.id || candidate.energy <= this.settings.parasiteMinHostEnergy) continue;
+    this.cellGrid.forEachRadius(parasite.x, parasite.y, contactRadius + MAX_PROTOCELL_SIZE, (candidate) => {
+      if (candidate.id === parasite.id || candidate.energy <= this.settings.parasiteMinHostEnergy) return;
       const dx = candidate.x - parasite.x;
       const dy = candidate.y - parasite.y;
       const distance = Math.hypot(dx, dy);
       const effectiveRadius = contactRadius + candidate.size * 0.72;
-      if (distance > effectiveRadius) continue;
+      if (distance > effectiveRadius) return;
       const score = distance - candidate.energy * 0.015;
-      if (score >= bestScore) continue;
+      if (score >= bestScore) return;
       host = candidate;
       bestScore = score;
-    }
+    });
 
-    if (!host) return;
+    const targetHost = host as Protocell | null;
+    if (!targetHost) return;
 
-    ensureEnergyFields(host, this.settings);
-    const resistance = clamp(Math.floor(host.parasiteResistance), 0, Math.max(0, Math.floor(this.settings.maxParasiteResistance)));
+    ensureEnergyFields(targetHost, this.settings);
+    const resistance = clamp(Math.floor(targetHost.parasiteResistance), 0, Math.max(0, Math.floor(this.settings.maxParasiteResistance)));
     const levelDifference = parasiteLevel - resistance;
     const resistanceFactor = levelDifference >= 0
       ? 1 + levelDifference * 0.22
@@ -2215,36 +2466,35 @@ export class AbiogenesisSim {
       (0.72 + parasiteLevel * 0.48) *
       (parasite.morphology.contactFactor ?? 1) *
       clamp(resistanceFactor, 0.05, 1.55);
-    const availableEnergy = Math.max(0, host.energy - this.settings.parasiteMinHostEnergy);
+    const availableEnergy = Math.max(0, targetHost.energy - this.settings.parasiteMinHostEnergy);
     const drained = Math.min(availableEnergy, siphonRate * dt);
     if (drained <= 0) return;
 
-    host.energy = Math.max(0, host.energy - drained);
+    targetHost.energy = Math.max(0, targetHost.energy - drained);
     parasite.energy = clamp(parasite.energy + drained * this.settings.parasiteSiphonEfficiency, 0, parasite.maxEnergy);
     parasite.energyUnitsConsumed += drained / Math.max(0.001, this.settings.foodEnergyValue);
 
-    const dx = host.x - parasite.x;
-    const dy = host.y - parasite.y;
+    const dx = targetHost.x - parasite.x;
+    const dy = targetHost.y - parasite.y;
     const distance = Math.max(0.001, Math.hypot(dx, dy));
     const tether = drained * 0.012;
     parasite.vx += (dx / distance) * tether;
     parasite.vy += (dy / distance) * tether;
-    host.vx -= (dx / distance) * tether * 0.4;
-    host.vy -= (dy / distance) * tether * 0.4;
+    targetHost.vx -= (dx / distance) * tether * 0.4;
+    targetHost.vy -= (dy / distance) * tether * 0.4;
   }
 
   private absorbFood(cell: Protocell, eatenFoodIds: Set<number>): void {
     if (cell.energy >= cell.maxEnergy) return;
     const growthBonus = Math.max(0, cell.size - cell.baseSize);
     const baseAbsorbRadius = cell.morphology.captureRadius + growthBonus * 0.7;
-    const nearbyFood = this.foodGrid.queryRadius(cell.x, cell.y, baseAbsorbRadius + 4);
-    for (const particle of nearbyFood) {
-      if (eatenFoodIds.has(particle.id)) continue;
+    this.foodGrid.forEachRadius(cell.x, cell.y, baseAbsorbRadius + 4, (particle) => {
+      if (eatenFoodIds.has(particle.id)) return;
 
       const dx = particle.x - cell.x;
       const dy = particle.y - cell.y;
       const absorbRadius = baseAbsorbRadius + Math.max(2, particle.size);
-      if (dx * dx + dy * dy > absorbRadius * absorbRadius) continue;
+      if (dx * dx + dy * dy > absorbRadius * absorbRadius) return;
 
       eatenFoodIds.add(particle.id);
       cell.foodEatenSinceDivision += 1;
@@ -2252,8 +2502,8 @@ export class AbiogenesisSim {
       cell.energyUnitsConsumed += 1;
       cell.energy = clamp(cell.energy + this.settings.foodEnergyValue * Math.max(0.5, particle.energy), 0, cell.maxEnergy);
       updateVisualGrowthSize(cell, this.settings);
-      return;
-    }
+      return false;
+    });
   }
 
   private absorbFoodClouds(cell: Protocell, dt: number): void {
@@ -2262,26 +2512,23 @@ export class AbiogenesisSim {
 
     const growthBonus = Math.max(0, cell.size - cell.baseSize);
     const captureRadius = cell.morphology.captureRadius + growthBonus * 0.7;
-    const nearbyClouds = this.foodCloudGrid.queryRadius(cell.x, cell.y, captureRadius + this.settings.foodCloudMaxRadius);
-    if (nearbyClouds.length === 0) return;
-
     const captureEfficiency =
       (cell.morphology.feedingEfficiency ?? 1) *
       (0.72 + clamp(cell.morphology.captureRadius / Math.max(1, cell.baseSize * 1.2) - 1, 0, 0.8) * 0.18);
     let absorbedAny = false;
-    for (const cloud of nearbyClouds) {
-      if (cloud.energy < this.settings.foodCloudMinEnergy) continue;
+    this.foodCloudGrid.forEachRadius(cell.x, cell.y, captureRadius + this.settings.foodCloudMaxRadius, (cloud) => {
+      if (cloud.energy < this.settings.foodCloudMinEnergy) return;
       const dx = cloud.x - cell.x;
       const dy = cloud.y - cell.y;
       const effectiveRadius = cloud.radius + captureRadius;
       const distance = Math.hypot(dx, dy);
-      if (distance >= effectiveRadius) continue;
+      if (distance >= effectiveRadius) return;
 
       const falloff = 1 - distance / Math.max(1, effectiveRadius);
       const kindAccess = cloud.kind === "sedimentCloud" ? 0.88 : cloud.kind === "mixedCloud" ? 0.96 : 1;
       const uptake = this.settings.foodCloudAbsorptionRate * captureEfficiency * cloud.density * falloff * kindAccess * dt;
       const absorbed = Math.min(cloud.energy, uptake, Math.max(0, cell.maxEnergy - cell.energy));
-      if (absorbed <= 0) continue;
+      if (absorbed <= 0) return;
 
       cloud.energy -= absorbed;
       updateFoodCloudDensity(cloud);
@@ -2291,8 +2538,9 @@ export class AbiogenesisSim {
       cell.foodCount = cell.foodEatenSinceDivision;
       cell.energyUnitsConsumed += foodEquivalent;
       absorbedAny = true;
-      if (cell.energy >= cell.maxEnergy) break;
-    }
+      if (cell.energy >= cell.maxEnergy) return false;
+      return undefined;
+    });
 
     if (absorbedAny) updateVisualGrowthSize(cell, this.settings);
   }
@@ -2485,12 +2733,35 @@ export class AbiogenesisSim {
 
   private seedProtocells(count: number, x?: number, y?: number): void {
     for (let index = 0; index < count; index += 1) {
-      const slot = count === 1 ? 0.5 : (index + 0.5) / count;
-      const spawnX = x ?? this.settings.worldWidth * (0.2 + slot * 0.6 + randomBetween(-0.02, 0.02));
-      const floorY = substrateSurfaceY(spawnX, this.settings.worldWidth, this.settings.worldHeight, this.settings);
-      const spawnY = y ?? Math.min(floorY - FOUNDER_SIZE - 8, this.settings.worldHeight * (0.42 + Math.random() * 0.12));
+      const { x: spawnX, y: spawnY } = this.protocellSpawnPoint(index, count, x, y);
       this.state.protocells.push(createFounderCell(this.state, this.settings, spawnX, spawnY));
     }
+  }
+
+  private protocellSpawnPoint(index: number, count: number, x?: number, y?: number): { x: number; y: number } {
+    if (x === undefined && y === undefined && usesImageMappedEnvironment(this.settings)) {
+      const candidates = this.state.habitatZones.filter((zone) =>
+        zone.kind === "basin" || zone.kind === "plumeEdge" || zone.kind === "ventCore" || zone.kind === "channel"
+      );
+      const zone = candidates.length ? candidates[index % candidates.length] : undefined;
+      if (zone) {
+        const width = this.settings.worldWidth;
+        const height = this.settings.worldHeight;
+        const radius = Math.max(18, zone.radius * Math.min(width, height));
+        const angle = randomBetween(-Math.PI, Math.PI);
+        const distance = Math.sqrt(Math.random()) * radius * (zone.kind === "ventCore" ? 0.24 : 0.4);
+        return {
+          x: clamp(zone.x * width + Math.cos(angle) * distance, FOUNDER_SIZE + 2, width - FOUNDER_SIZE - 2),
+          y: clamp(zone.y * height + Math.sin(angle) * distance * 0.72, FOUNDER_SIZE + 2, height - FOUNDER_SIZE - 2)
+        };
+      }
+    }
+
+    const slot = count === 1 ? 0.5 : (index + 0.5) / count;
+    const spawnX = x ?? this.settings.worldWidth * (0.2 + slot * 0.6 + randomBetween(-0.02, 0.02));
+    const floorY = substrateSurfaceY(spawnX, this.settings.worldWidth, this.settings.worldHeight, this.settings);
+    const spawnY = y ?? Math.min(floorY - FOUNDER_SIZE - 8, this.settings.worldHeight * (0.42 + Math.random() * 0.12));
+    return { x: spawnX, y: spawnY };
   }
 
   private dropUpgrade(type: UpgradeType, x: number, y: number): void {
@@ -2694,11 +2965,17 @@ export class AbiogenesisSim {
       upgrade.x *= sx;
       upgrade.y *= sy;
     }
+    this.markFlowFieldDirty();
     this.loggedImageSourceMapping = false;
     this.logImageSourceMappingOnce("resize");
   }
 
   private sampleFlow(x: number, y: number): FlowSample {
+    const habitat = sampleHabitatZones(this.state.habitatZones, x, y, this.settings.worldWidth, this.settings.worldHeight, this.state.elapsedTicks);
+    return this.sampleFlowWithHabitat(x, y, habitat);
+  }
+
+  private sampleFlowWithHabitat(x: number, y: number, habitat: HabitatSample, out: FlowSample = { vx: 0, vy: 0 }): FlowSample {
     const field = this.state.flowField;
     const gx = clamp((x / Math.max(1, this.settings.worldWidth)) * (field.width - 1), 0, field.width - 1);
     const gy = clamp((y / Math.max(1, this.settings.worldHeight)) * (field.height - 1), 0, field.height - 1);
@@ -2716,22 +2993,26 @@ export class AbiogenesisSim {
     const vx1 = lerp(field.vx[i01], field.vx[i11], tx);
     const vy0 = lerp(field.vy[i00], field.vy[i10], tx);
     const vy1 = lerp(field.vy[i01], field.vy[i11], tx);
-    const flow = { vx: lerp(vx0, vx1, ty), vy: lerp(vy0, vy1, ty) };
+    out.vx = lerp(vx0, vx1, ty);
+    out.vy = lerp(vy0, vy1, ty);
+    const strataMap = isStrataVentMap(this.settings);
+    const directFlowScale = strataMap ? 0.82 : 1;
     addDirectSwellFlow(
       x,
       y,
-      flow,
+      out,
       this.settings.worldWidth,
       this.settings.worldHeight,
       this.state.elapsedTicks,
-      this.settings.oceanSwell,
-      this.settings.bottomCurrentStrength,
-      this.settings.eddyStrength
+      this.settings.oceanSwell * directFlowScale,
+      this.settings.bottomCurrentStrength * (strataMap ? 0.82 : 1),
+      this.settings.eddyStrength * (strataMap ? 0.72 : 1)
     );
-    const habitat = sampleHabitatZones(this.state.habitatZones, x, y, this.settings.worldWidth, this.settings.worldHeight, this.state.elapsedTicks);
-    flow.vx = clamp(flow.vx * habitat.flowMultiplier + habitat.vx, -0.5, 0.5);
-    flow.vy = clamp(flow.vy * habitat.flowMultiplier + habitat.vy, -0.78, 0.22);
-    return flow;
+    const habitatScale = usesImageMappedEnvironment(this.settings) ? (strataMap ? 0.55 : 0.55) : 1;
+    const habitatFlowMultiplier = 1 + (habitat.flowMultiplier - 1) * habitatScale;
+    out.vx = clamp(out.vx * habitatFlowMultiplier + habitat.vx * habitatScale, -0.5, 0.5);
+    out.vy = clamp(out.vy * habitatFlowMultiplier + habitat.vy * habitatScale, -0.78, 0.22);
+    return out;
   }
 }
 
@@ -3428,12 +3709,14 @@ function createChemicalHazeField(settings: AbiogenesisSettings): ChemicalHazeFie
 
 function imageBackgroundFit(settings: AbiogenesisSettings): { x: number; y: number; width: number; height: number } {
   const scale = clamp(settings.backgroundImageScale || 1, 0.65, 1.65);
-  const imageRatio = imageEnvironmentFor(settings).backgroundImageAspectRatio;
+  const environment = imageEnvironmentFor(settings);
+  const imageRatio = environment.backgroundImageAspectRatio;
+  const fitMode = environment.backgroundImageFitMode ?? "contain";
   const canvasRatio = settings.worldWidth / Math.max(1, settings.worldHeight);
   let width = settings.worldWidth;
   let height = settings.worldHeight;
 
-  if (canvasRatio > imageRatio) {
+  if (fitMode === "cover" ? canvasRatio <= imageRatio : canvasRatio > imageRatio) {
     height = settings.worldHeight * scale;
     width = height * imageRatio;
   } else {
@@ -4170,10 +4453,53 @@ function visibleFoodParticleCount(totalParticles: number, budget: number): numbe
   return Math.ceil(totalParticles / stride);
 }
 
-function shouldDepositParticle(particle: ChemicalParticle, compactSettledParticles: boolean, ventLift: number, depositBias: number): boolean {
+function shouldPrecompactSettledParticle(
+  particle: ChemicalParticle,
+  compactSettledParticles: boolean,
+  compactionPressure: number,
+  weight: number,
+  bottomY: number
+): boolean {
+  if (!compactSettledParticles || !particle.settled || particle.energy <= 0) return false;
+  if (weight < 0.28 && particle.age < FRESH_FOOD_TICKS + FOOD_WEIGHT_TRANSITION_TICKS * 0.35) return false;
+
+  const floorContact = bottomY - particle.y <= Math.max(3, particle.size * 2.2);
+  if (!floorContact) return false;
+
+  const speed = Math.abs(particle.vx) + Math.abs(particle.vy);
+  const speedPenalty = speed > 0.06 ? 0.35 : 1;
+  const pressureChance =
+    compactionPressure >= 4
+      ? 1
+      : compactionPressure >= 2
+        ? 0.55
+        : 0.12 + compactionPressure * 0.16 + weight * 0.08;
+  return Math.random() < clamp(pressureChance * speedPenalty, 0.05, 1);
+}
+
+function shouldDepositParticle(
+  particle: ChemicalParticle,
+  compactSettledParticles: boolean,
+  ventLift: number,
+  depositBias: number,
+  compactionPressure: number,
+  weight: number,
+  landingBias = 1
+): boolean {
   if (!particle.settled || ventLift > 0.045) return false;
-  if (Math.abs(particle.vx) + Math.abs(particle.vy) >= 0.018) return false;
-  return Math.random() < (compactSettledParticles ? 0.16 : 0.012) * clamp(depositBias, 0.35, 2.35);
+  const speed = Math.abs(particle.vx) + Math.abs(particle.vy);
+  const maxSettledSpeed = compactSettledParticles
+    ? 0.052 + Math.min(0.05, compactionPressure * 0.006) * landingBias
+    : 0.018 * landingBias;
+  if (speed >= maxSettledSpeed) return false;
+
+  if (compactSettledParticles && compactionPressure >= 4 && weight > 0.35) return true;
+  if (landingBias > 1.5 && compactSettledParticles && weight > 0.18 && speed < maxSettledSpeed * 0.8) return true;
+
+  const baseChance = compactSettledParticles
+    ? 0.08 + compactionPressure * 0.035 + weight * 0.08
+    : 0.012;
+  return Math.random() < clamp(baseChance * landingBias, 0.012, 0.9) * clamp(depositBias, 0.35, 2.35);
 }
 
 function volcanicEventIntensity(timer: number): number {
@@ -4273,12 +4599,13 @@ function applyImageMappedTerrainFlow(
 ): FlowSample {
   const width = settings.worldWidth;
   const height = settings.worldHeight;
+  const strataMap = isStrataVentMap(settings);
   const floorY = imageMappedSubstrateSurfaceY(px, settings);
   const leftFloor = imageMappedSubstrateSurfaceY(px - width * 0.012, settings);
   const rightFloor = imageMappedSubstrateSurfaceY(px + width * 0.012, settings);
   const slope = clamp((rightFloor - leftFloor) / Math.max(1, width * 0.024), -0.9, 0.9);
   const distanceAboveFloor = floorY - py;
-  const nearFloor = smoothstep(height * 0.24, height * 0.02, Math.abs(distanceAboveFloor));
+  const nearFloor = smoothstep(strataMap ? height * 0.16 : height * 0.24, height * 0.02, Math.abs(distanceAboveFloor));
   const belowFloor = smoothstep(0, height * 0.06, py - floorY);
   const lowerWater = smoothstep(height * 0.58, height * 0.94, py);
   const fit = imageBackgroundFit(settings);
@@ -4290,9 +4617,14 @@ function applyImageMappedTerrainFlow(
   let nextVy = vy * (1 - nearFloor * 0.2 - belowFloor * 0.38);
 
   // Follow the visible hilly seafloor instead of the classic procedural rock map.
-  nextVx += -slope * (0.02 + settings.bottomCurrentStrength * 0.012) * nearFloor;
-  nextVx += Math.sin(time * 0.8 + normalizedX * 9.5) * settings.bottomCurrentStrength * 0.011 * lowerWater;
-  nextVy += Math.max(0, -distanceAboveFloor / Math.max(1, height * 0.08)) * 0.018;
+  nextVx += -slope * ((strataMap ? 0.017 : 0.02) + settings.bottomCurrentStrength * (strataMap ? 0.011 : 0.012)) * nearFloor;
+  nextVx += Math.sin(time * 0.8 + normalizedX * 9.5) * settings.bottomCurrentStrength * (strataMap ? 0.009 : 0.011) * lowerWater;
+  nextVy += Math.max(0, -distanceAboveFloor / Math.max(1, height * 0.08)) * (strataMap ? 0.012 : 0.018);
+  if (strataMap && distanceAboveFloor > height * 0.18) {
+    const openWaterDrift = smoothstep(height * 0.18, height * 0.5, distanceAboveFloor);
+    nextVx += Math.sin(time * 0.45 + normalizedX * 5.6) * settings.oceanSwell * 0.008 * openWaterDrift;
+    nextVy += Math.cos(time * 0.38 + normalizedX * 4.2) * settings.oceanSwell * 0.003 * openWaterDrift;
+  }
 
   // Image-specific habitats provide basin retention, channels, and small eddies.
   nextVx = nextVx * habitat.flowMultiplier + habitat.vx;
@@ -4461,7 +4793,15 @@ function maxId(items: Array<{ id: number }>): number {
 }
 
 function isEnvironmentVariantId(value: unknown): value is AbiogenesisSettings["environmentVariant"] {
-  return value === "classic" || value === "deepSeaVentVisuals" || value === "imageBackground" || value === "basinVentMap";
+  return (
+    value === "classic" ||
+    value === "deepSeaVentVisuals" ||
+    value === "imageBackground" ||
+    value === "basinVentMap" ||
+    value === "ecologyVentMap" ||
+    value === "cavernVentMap" ||
+    value === "strataVentMap"
+  );
 }
 
 function isFoodEmitterKind(value: unknown): value is FoodEmitterKind {

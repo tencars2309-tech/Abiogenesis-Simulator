@@ -7,7 +7,14 @@ export type MovementPulseMode = "synchronous" | "pattern";
 export type CellFeatureKind = "movement" | "carnivorous" | "rhythmicBeating" | "parasitism";
 export type SpeciesId = string;
 export type HabitatZoneKind = "ventCore" | "plumeEdge" | "basin" | "shelter" | "channel" | "eddy" | "openWater";
-export type EnvironmentVariantId = "classic" | "deepSeaVentVisuals" | "imageBackground" | "basinVentMap";
+export type EnvironmentVariantId =
+  | "classic"
+  | "deepSeaVentVisuals"
+  | "imageBackground"
+  | "basinVentMap"
+  | "ecologyVentMap"
+  | "cavernVentMap"
+  | "strataVentMap";
 
 export type HabitatZone = {
   id: string;

@@ -14,6 +14,15 @@ Open:
 http://127.0.0.1:5173/
 ```
 
+In local dev mode, **Save Snapshot**, **Load Snapshot**, and autosave write through the Vite server to a persistent PC file at:
+
+```text
+%LOCALAPPDATA%\AbiogenesisWallpaper\saves\latest_save.json
+```
+
+That save is loaded automatically the next time you start the app from `npm.cmd run dev`.
+The Lab panel also includes **Save Games**, where you can save a named file or leave the name blank for an automatic simulation name, then open any saved file from the scrollable list.
+
 ## Run Wallpaper Mode
 
 Wallpaper mode is enabled with a URL parameter:
@@ -69,6 +78,20 @@ http://127.0.0.1:5173/?wallpaper=true&fps=30&lowPower=true&hud=false
 
 The built app uses relative asset paths, so opening `dist/index.html?wallpaper=true` may work in simple local-file hosts, but the localhost preview server is more reliable for browser storage and image assets.
 
+If the wallpaper is served from Render, do not rely on clicking **Launch Wallpaper Mode** inside Lively as the permanent setup. Lively reopens the URL saved in its wallpaper settings after Windows restarts, so configure Lively with the final wallpaper URL directly:
+
+```text
+https://your-render-app.onrender.com/?wallpaper=true&cloud=true&fps=30&lowPower=true&hud=false
+```
+
+Using `cloud=true` makes Lively a viewer of the Render-hosted simulation instead of a separate browser-local simulation. Browser saves from Chrome, Codex, and Lively do not port between each other automatically.
+
+If you want the Render page to run the simulation in Lively but save the world to files on this PC, run the local save bridge below and use:
+
+```text
+https://your-render-app.onrender.com/?wallpaper=true&cloud=false&localSave=true&fps=30&lowPower=true&hud=false
+```
+
 ## Cloud Persistent Wallpaper
 
 Cloud persistent mode runs Abiogenesis in a small always-on Node server. The wallpaper page becomes a viewer that pulls live snapshots from that server, so the ecology can keep evolving when your desktop is off or Lively reloads.
@@ -102,6 +125,12 @@ Public viewer URL:
 https://your-cloud-host.example/?wallpaper=true&cloud=true&hud=false
 ```
 
+When hosted on a non-local HTTP(S) origin, the app will also accept `cloud=auto` and try the same-origin cloud snapshot endpoint before falling back to browser-local wallpaper mode:
+
+```text
+https://your-cloud-host.example/?wallpaper=true&cloud=auto&hud=false
+```
+
 Health/snapshot endpoints:
 
 ```text
@@ -118,9 +147,181 @@ docker run --name abiogenesis-cloud -p 8787:8787 -v abiogenesis-data:/data abiog
 
 For Fly.io, Railway, Render, or a VPS, deploy the included `Dockerfile` and make sure the `/data` volume/path is persistent. Without persistent storage, the cloud sim will still run, but it will restart from scratch whenever the host restarts the container.
 
+On Render, mount a persistent disk at `/data` to match the Dockerfile default. You can verify the running service sees a save file by opening `/api/health` and checking `save.exists`, `save.bytes`, and `save.modifiedAt`.
+
+## PC Local Save Bridge
+
+The browser cannot write directly to arbitrary local files, so PC-local saves use a small localhost bridge. It listens only on `127.0.0.1` by default and writes JSON saves to:
+
+```text
+%LOCALAPPDATA%\AbiogenesisWallpaper\saves\latest_save.json
+```
+
+When running from this repo with `npm.cmd run dev` or `npm.cmd run preview`, the Vite server now provides the same local-save endpoints automatically. You only need the standalone bridge for pages served from somewhere else, such as a Render-hosted URL opened in Lively.
+
+Build and run it:
+
+```powershell
+npm.cmd run build:local-save
+npm.cmd run start:local-save
+```
+
+Use this Lively URL when the wallpaper page should save and boot from the PC file:
+
+```text
+https://your-render-app.onrender.com/?wallpaper=true&cloud=false&localSave=true&fps=30&lowPower=true&hud=false
+```
+
+Useful local save options:
+
+- `localSave=true`: load from the PC save bridge on boot and autosave to it.
+- `localSaveEndpoint`: bridge base URL. Default `http://127.0.0.1:8791`.
+- `LOCAL_SAVE_DIR`: override the bridge save directory.
+- `LOCAL_SAVE_PORT`: override the bridge port. Default `8791`.
+
+Health/latest endpoints:
+
+```text
+http://127.0.0.1:8791/api/local-save/health
+http://127.0.0.1:8791/api/local-save/latest
+http://127.0.0.1:8791/api/local-save/saves
+```
+
+To make this survive Windows restarts, start the bridge at login with Task Scheduler or a startup shortcut, then let Lively open the wallpaper URL above.
+
+## Phone Live View And Codex Commands
+
+Live-control mode lets one browser tab on this PC own the simulation while your phone watches it over the same Wi-Fi network. For cellular/off-Wi-Fi viewing, the bridge can also run the authoritative simulation itself so the feed keeps moving when Chrome backgrounds or throttles a tab. Codex mobile can then send commands by running the local helper on this PC.
+
+Build and start the bridge:
+
+```powershell
+npm.cmd run build:live-control
+npm.cmd run start:live-control
+```
+
+For phone/cellular viewing, start the bridge in headless authority mode:
+
+```powershell
+$env:LIVE_CONTROL_HEADLESS="true"
+$env:LIVE_CONTROL_SEED_CELLS="90"
+$env:LIVE_CONTROL_MAX_CELLS="120"
+$env:LIVE_CONTROL_MAX_FOOD="50"
+$env:LIVE_CONTROL_SNAPSHOT_MS="2000"
+npm.cmd run start:live-control
+```
+
+In another terminal, start Vite on the LAN:
+
+```powershell
+npm.cmd run dev:lan
+```
+
+Open the authoritative simulation tab on this PC:
+
+```text
+http://127.0.0.1:5173/?liveControl=host&liveBridgeEndpoint=http://127.0.0.1:8792
+```
+
+Find this PC's Wi-Fi/LAN IPv4 address, then open this URL on your phone:
+
+```text
+http://<PC_LAN_IP>:5173/?wallpaper=true&cloud=true&cloudSnapshot=/api/live/snapshot&cloudIntervalMs=2000&cloudEntityScale=3&lowPower=true&hud=true&fps=12
+```
+
+For image-frame streaming, run the bridge in normal browser-tab mode, then open a local publisher tab on this PC:
+
+```text
+http://127.0.0.1:5173/?wallpaper=true&liveControl=host&liveBridgeEndpoint=http://127.0.0.1:8792&framePublisher=true&framePrimary=true&framePublisherId=phone-replay&frameSource=canvas&framePublishMs=83&frameWidth=960&frameHeight=540&frameQuality=0.72&frameMime=webp&timerLoop=true&fps=24&lowPower=false&hud=false&seedCells=90
+```
+
+Then open the image-only phone viewer:
+
+```text
+http://<PC_LAN_IP>:5173/?wallpaper=true&frameViewer=true&frameEndpoint=/api/live/frame&frameIntervalMs=250&phoneLandscape=true&hud=false
+```
+
+To make a short downloadable replay from the PC-rendered frames instead of streaming or running the simulation on the phone:
+
+```powershell
+npm.cmd run sim:command -- record 60
+```
+
+When the recording finishes, open the latest replay on the phone:
+
+```text
+http://<PC_LAN_IP>:5173/api/live/clip
+```
+
+For the most faithful replay, launch the publisher Chrome window with remote debugging and use the screenshot recorder helper:
+
+```powershell
+$url = "http://127.0.0.1:5173/?wallpaper=true&liveControl=host&liveBridgeEndpoint=http://127.0.0.1:8792&timerLoop=true&fps=30&lowPower=false&hud=false&seedCells=120"
+& "C:\Program Files\Google\Chrome\Application\chrome.exe" --user-data-dir="$PWD\.codex-live-chrome-smooth-profile" --remote-debugging-port=9226 --remote-allow-origins=* --no-first-run --no-default-browser-check --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --window-size=1280,720 --new-window $url
+```
+
+```powershell
+npm.cmd run sim:record -- 60 30 --port 9226 --bitrate 8000000
+```
+
+Useful command helper examples:
+
+```powershell
+npm.cmd run sim:command -- pulse-vents
+npm.cmd run sim:command -- volcanic-event
+npm.cmd run sim:command -- seed 5
+npm.cmd run sim:command -- pause
+npm.cmd run sim:command -- resume
+npm.cmd run sim:command -- speed 5
+npm.cmd run sim:command -- record 60
+npm.cmd run sim:command -- record 30 12
+npm.cmd run sim:record -- 60 30 --port 9226 --bitrate 8000000
+npm.cmd run sim:command -- predator
+npm.cmd run sim:command -- parasite
+npm.cmd run sim:command -- raw "{\"type\":\"setVentOutput\",\"value\":3}"
+```
+
+Useful live-control options:
+
+- `LIVE_CONTROL_PORT`: bridge port. Default `8792`.
+- `LIVE_CONTROL_HOST`: bridge host. Default `0.0.0.0` so phones on the LAN can read snapshots.
+- `LIVE_CONTROL_HEADLESS`: run the authoritative simulation inside the bridge instead of relying on a foreground browser tab. Default `false`.
+- `LIVE_CONTROL_SEED_CELLS`: starter cells for headless mode. Default `64`.
+- `LIVE_CONTROL_MAX_CELLS`: max protocells included in each headless phone snapshot. Default `220`.
+- `LIVE_CONTROL_MAX_FOOD`: max food particles included in each headless phone snapshot. Default `120`.
+- `LIVE_CONTROL_SNAPSHOT_MS`: headless snapshot publish interval. Default `1000`.
+- `liveSnapshotMs`: host-tab snapshot publish interval. Default `1000`.
+- `liveCommandMs`: host-tab command poll interval. Default `350`.
+- `liveMaxCells`: max protocells included in each phone snapshot. Default `220`.
+- `liveMaxFood`: max food particles included in each phone snapshot. Default `120`.
+- `liveCompact`: compact the phone snapshot by stripping detailed membrane data and rounding coordinates. Default `true`.
+- `liveEmitters`: include detailed food emitter and bottom seep metadata in phone snapshots. Default `false`.
+- `cloudEntityScale`: draw streamed cells and food larger in the phone viewer. Default `2.75` in wallpaper cloud mode.
+- `cloudIntervalMs`: phone snapshot fetch interval. Use `2000` for public tunnel/cellular viewing; lower it only if the phone is handling the stream smoothly.
+- `framePublisher=true`: render a fixed-size compressed image frame on this PC and publish it to the bridge.
+- `framePrimary=true` / `framePublisherId`: make this publisher tab the active frame source so old tabs are ignored.
+- `timerLoop=true`: use a timer-driven wallpaper loop for the dedicated publisher tab so recordings continue when `requestAnimationFrame` would be throttled.
+- `frameViewer=true`: make the phone page display the latest published image frame instead of rendering JSON entities.
+- `frameWidth` / `frameHeight`: frame publisher output size. Default `640x360`.
+- `framePublishMs`: image publish cadence. Default `250`; use `83` for up to 12 fps when the PC/browser can keep up.
+- `frameMime`: frame image format. Defaults to `webp`; `jpeg` can encode faster for replay captures.
+- `frameSource=canvas`: capture the already-rendered laptop canvas for replay frames instead of re-rendering into an offscreen canvas.
+- `frameIntervalMs`: phone image refresh cadence. Default `250`.
+- `/api/live/clip`: latest self-contained replay page generated from buffered PC-rendered frames.
+
+Security notes: LAN devices normally read `/api/live/snapshot` through Vite on port `5173`, while snapshot publishing, command queueing, and command polling remain loopback-only on the bridge. If Windows Firewall prompts for Node/Vite, allow private-network access so your phone can load the viewer.
+
 ## Saves And Logs
 
-Snapshots and wallpaper logs are stored in browser `localStorage`.
+Local `npm.cmd run dev` and `npm.cmd run preview` sessions save snapshots to the PC filesystem first, then keep browser `localStorage` as a fallback.
+
+PC local save files:
+
+- Latest save: `%LOCALAPPDATA%\AbiogenesisWallpaper\saves\latest_save.json`
+- Rolling autosaves: `%LOCALAPPDATA%\AbiogenesisWallpaper\saves\autosave_1.json`, `autosave_2.json`, `autosave_3.json`
+- Named save games: `%LOCALAPPDATA%\AbiogenesisWallpaper\saves\save_*.json`
+
+Browser fallback saves and wallpaper logs are stored in `localStorage`.
 
 - Latest save: `abiogenesis.latest_save.json`
 - Rolling autosaves: `abiogenesis.autosave_1.json`, `abiogenesis.autosave_2.json`, `abiogenesis.autosave_3.json`
@@ -135,6 +336,11 @@ Cloud runner saves are stored on the server filesystem instead:
 - Latest save: `${DATA_DIR}/latest_save.json`
 - Rolling autosaves: `${DATA_DIR}/autosave_1.json`, `${DATA_DIR}/autosave_2.json`, `${DATA_DIR}/autosave_3.json`
 - Stats log: `${DATA_DIR}/stats.jsonl`
+
+PC local save bridge files are stored on the computer running Lively:
+
+- Latest save: `${LOCAL_SAVE_DIR}/latest_save.json`
+- Rolling autosaves: `${LOCAL_SAVE_DIR}/autosave_1.json`, `${LOCAL_SAVE_DIR}/autosave_2.json`, `${LOCAL_SAVE_DIR}/autosave_3.json`
 
 ## Project Shape
 

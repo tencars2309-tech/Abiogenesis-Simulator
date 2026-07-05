@@ -20,6 +20,19 @@
         <button id="collapsePanel" class="small-button" type="button" aria-label="Collapse panel">-</button>
       </header>
 
+      <section class="save-panel" aria-label="Save games">
+        <div class="section-title">
+          <h2>Save Games</h2>
+          <span id="saveGameStatus">ready</span>
+        </div>
+        <div class="save-create-row">
+          <input id="saveGameName" type="text" maxlength="80" autocomplete="off" placeholder="Save name">
+          <button id="createSaveGame" type="button">Save</button>
+          <button id="refreshSaveGames" class="refresh-save-button" type="button">Refresh</button>
+        </div>
+        <div id="saveGameList" class="save-game-list" aria-live="polite"></div>
+      </section>
+
       <section class="stats" aria-label="Simulation stats">
         <div>
           <span>Protocells</span>
