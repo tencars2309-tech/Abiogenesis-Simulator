@@ -1,4 +1,4 @@
-// Builds the self-contained wallpaper (WP-12): dist-wallpaper/index.html.
+// Builds the self-contained wallpaper (WP-12, WP-11): dist-wallpaper/index.html.
 //
 // Chrome-family browsers (Lively's WebView2 included) refuse <script type="module">
 // on file:// pages, so the wallpaper is bundled by esbuild as a minified IIFE and
@@ -12,8 +12,31 @@ const projectRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const outDir = join(projectRoot, "dist-wallpaper");
 const outFile = join(outDir, "index.html");
 
+// The sim worker (WP-11) is bundled on its own and embedded in the page as a
+// string: file:// pages cannot load worker scripts from disk, so the host starts
+// it from a Blob URL (src/runtime/simHost.ts spawnSimWorker).
+const workerResult = await build({
+  entryPoints: [join(projectRoot, "src", "runtime", "simWorker.ts")],
+  bundle: true,
+  format: "iife",
+  platform: "browser",
+  target: "es2020",
+  minify: true,
+  legalComments: "none",
+  write: false,
+  outdir: join(outDir, ".esbuild-worker"),
+  logLevel: "warning"
+});
+const workerJs = workerResult.outputFiles.filter((file) => file.path.endsWith(".js")).map((file) => file.text).join("\n");
+if (!workerJs) throw new Error("esbuild produced no sim worker output.");
+
 const result = await build({
   entryPoints: [join(projectRoot, "src", "wallpaper", "main.ts")],
+  define: {
+    __SIM_WORKER_SOURCE__: JSON.stringify(workerJs),
+    // Only reachable in Vite dev (module worker URL); the define silences esbuild's iife warning.
+    "import.meta.url": JSON.stringify("")
+  },
   bundle: true,
   format: "iife",
   platform: "browser",
@@ -46,4 +69,6 @@ const html = template
 
 await mkdir(outDir, { recursive: true });
 await writeFile(outFile, html, "utf8");
-console.log(`Wrote ${outFile} (${(Buffer.byteLength(html) / 1024).toFixed(1)} KiB)`);
+console.log(
+  `Wrote ${outFile} (${(Buffer.byteLength(html) / 1024).toFixed(1)} KiB, sim worker ${(Buffer.byteLength(workerJs) / 1024).toFixed(1)} KiB)`
+);

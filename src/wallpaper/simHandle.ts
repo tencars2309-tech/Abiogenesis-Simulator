@@ -1,6 +1,7 @@
-// The wallpaper talks to the simulation only through this interface, so WP-11
-// can swap the in-process implementation for a Web Worker proxy without
-// touching the render loop or persistence code.
+// The wallpaper talks to the simulation only through this interface. The
+// default implementation is the Web Worker proxy in src/runtime/simHost.ts
+// (WP-11); the in-process implementation below is the fallback when a worker
+// cannot be started (and the `worker=false` URL option).
 import {
   AbiogenesisSim,
   CreateSaveJson,
@@ -9,30 +10,39 @@ import {
   type AbiogenesisRenderSnapshot,
   type AbiogenesisSettings
 } from "../abiogenesis";
-import {
-  advanceFixedStepClock,
-  createFixedStepClock,
-  resetFixedStepClock
-} from "../abiogenesis/fixedStepClock";
+import { createFixedStepClock, resetFixedStepClock } from "../abiogenesis/fixedStepClock";
+import { stepSimByRealTime } from "../runtime/simClock";
 
-export const BASE_SIM_TICKS_PER_SECOND = 60;
-// Longest real-time gap the sim will catch up on. Longer gaps (wallpaper paused,
-// PC asleep) pause the world instead of fast-forwarding it.
-export const SIM_MAX_FRAME_DELTA_MS = 250;
+export { BASE_SIM_TICKS_PER_SECOND, SIM_MAX_FRAME_DELTA_MS } from "../runtime/simClock";
+
+/** A serialized save plus the world tick it was taken at. */
+export type CachedSave = { json: string; ticks: number };
 
 export interface WallpaperSimHandle {
-  /** Advance by real elapsed time. Returns the number of ticks run. */
+  readonly kind: "worker" | "in-process";
+  /**
+   * Called once per animation frame with the frame time. The in-process handle
+   * advances the sim by real elapsed time; the worker handle only records the
+   * time used to interpolate between snapshots. Returns ticks advanced since the
+   * previous call.
+   */
   step(now: number): number;
   /** Forget elapsed real time (after a pause/hide) so nothing is caught up. */
   resetClock(now: number): void;
+  /** Page visible (true) or hidden/paused (false). A hidden worker stops stepping. */
+  setActive(active: boolean): void;
   getRenderSnapshot(): AbiogenesisRenderSnapshot;
   applyCommand(command: AbiogenesisCommand): void;
   /** Save JSON in the lab's `CreateSaveJson` format. */
   serialize(): Promise<string>;
-  /** Synchronous serialize for pagehide; a worker host may return a cached copy or null. */
-  serializeNow(): string | null;
-  /** Load a save JSON (lab format). Returns false and keeps the current world on failure. */
-  load(json: string, source: string): boolean;
+  /**
+   * Synchronous save for pagehide. In-process: the current world. Worker: the
+   * most recent save the worker posted (it refreshes one periodically and on
+   * pause), or null when none has arrived yet.
+   */
+  serializeNow(): CachedSave | null;
+  /** Load a save JSON (lab format). Resolves false and keeps the current world on failure. */
+  load(json: string, source: string): Promise<boolean>;
   readonly elapsedTicks: number;
   readonly protocellCount: number;
 }
@@ -50,35 +60,23 @@ export function createInProcessSim(options: InProcessSimOptions): WallpaperSimHa
   const runStep = (): void => sim.step(1);
 
   return {
-    step(now: number): number {
-      if (sim.settings.paused) {
-        resetFixedStepClock(clock, now);
-        return 0;
-      }
-      const maxSteps = Math.max(1, Math.floor(sim.settings.maxSimStepsPerFrame));
-      const result = advanceFixedStepClock(clock, {
-        now,
-        ticksPerSecond: BASE_SIM_TICKS_PER_SECOND,
-        speedMultiplier: options.speedOverride ?? sim.settings.simulationSpeedMultiplier,
-        maxSteps,
-        maxCatchUpSteps: maxSteps * 2,
-        maxFrameDeltaMs: SIM_MAX_FRAME_DELTA_MS,
-        runStep
-      });
-      return result.steps;
-    },
+    kind: "in-process",
+    step: (now: number): number => stepSimByRealTime(sim, clock, now, options.speedOverride, runStep),
     resetClock(now: number): void {
       resetFixedStepClock(clock, now);
+    },
+    setActive(active: boolean): void {
+      if (active) resetFixedStepClock(clock, performance.now());
     },
     getRenderSnapshot: () => sim.getRenderSnapshot(),
     applyCommand: (command) => sim.applyCommand(command),
     serialize: () => Promise.resolve(CreateSaveJson(sim, options.saveName)),
-    serializeNow: () => CreateSaveJson(sim, options.saveName),
-    load(json: string, source: string): boolean {
+    serializeNow: () => ({ json: CreateSaveJson(sim, options.saveName), ticks: sim.state.elapsedTicks }),
+    load(json: string, source: string): Promise<boolean> {
       const result = LoadSimulationFromJson(sim, json, source);
       if (result.ok) console.info("[Abiogenesis wallpaper]", result.message, { bytes: result.bytes });
       else console.warn("[Abiogenesis wallpaper]", result.message, result.error);
-      return result.ok;
+      return Promise.resolve(result.ok);
     },
     get elapsedTicks() {
       return sim.state.elapsedTicks;

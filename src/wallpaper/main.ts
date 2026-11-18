@@ -4,11 +4,13 @@
 //
 // URL params: fps (render cap, default 30), lowPower (default false),
 // speed (sim speed multiplier, default from the save or 1), seedCells (cells
-// seeded into an empty world, default 8).
+// seeded into an empty world, default 8), worker (run the sim in a Web Worker,
+// default true; falls back to in-process when the worker cannot start).
 import "./wallpaper.css";
 import { Renderer } from "../renderer";
 import { WallpaperPersistence, type PersistResult, type SaveCandidate } from "../runtime/persistence";
-import { createInProcessSim, type WallpaperSimHandle } from "./simHandle";
+import { createWorkerSim, type WorkerHostStats } from "../runtime/simHost";
+import { createInProcessSim, type InProcessSimOptions, type WallpaperSimHandle } from "./simHandle";
 
 const DEFAULT_FPS = 30;
 const DEFAULT_SEED_CELLS = 8;
@@ -22,6 +24,14 @@ type WallpaperConfig = {
   lowPower: boolean;
   speed: number | null;
   seedCells: number;
+  worker: boolean;
+};
+
+type FrameCost = {
+  /** Main-thread ms per rendered frame in the sim handle (in-process: sim steps; worker: decode + interpolation). */
+  simMs: number;
+  /** Main-thread ms per rendered frame in the Canvas2D renderer. */
+  renderMs: number;
 };
 
 type WallpaperDebugHandle = {
@@ -32,6 +42,9 @@ type WallpaperDebugHandle = {
   readonly loadedFrom: string;
   readonly backend: string;
   readonly lastSave: PersistResult | null;
+  readonly simBackend: WallpaperSimHandle["kind"];
+  readonly frameCost: FrameCost;
+  readonly workerStats: WorkerHostStats | null;
   saveNow(): Promise<PersistResult>;
 };
 
@@ -45,12 +58,14 @@ void start().catch((error) => console.error("[Abiogenesis wallpaper] Startup fai
 
 async function start(): Promise<void> {
   const initialSize = getWorldSize();
-  const sim = createInProcessSim({
-    settings: { environmentVariant: "classic", worldWidth: initialSize.width, worldHeight: initialSize.height },
-    speedOverride: config.speed,
-    saveName: "Abiogenesis Wallpaper"
-  });
-  const persistence = await WallpaperPersistence.open();
+  const [sim, persistence] = await Promise.all([
+    createSim({
+      settings: { environmentVariant: "classic", worldWidth: initialSize.width, worldHeight: initialSize.height },
+      speedOverride: config.speed,
+      saveName: "Abiogenesis Wallpaper"
+    }),
+    WallpaperPersistence.open()
+  ]);
   const loaded = await restoreWorld(sim, await persistence.loadCandidates());
 
   sim.applyCommand({ type: "setEnvironmentVariant", value: "classic" });
@@ -86,6 +101,7 @@ async function start(): Promise<void> {
   console.info("[Abiogenesis wallpaper] Started.", {
     loadedFrom,
     backend: persistence.backend,
+    simBackend: sim.kind,
     elapsedTicks: Math.floor(sim.elapsedTicks),
     cells: sim.protocellCount,
     config
@@ -110,16 +126,35 @@ async function start(): Promise<void> {
     get lastSave() {
       return saver.lastResult;
     },
+    simBackend: sim.kind,
+    get frameCost() {
+      return loop.frameCost;
+    },
+    get workerStats() {
+      return "stats" in sim ? (sim as WallpaperSimHandle & { stats: WorkerHostStats }).stats : null;
+    },
     saveNow: () => saver.save("manual", true)
   };
   (window as unknown as { __abiogenesisWallpaper: WallpaperDebugHandle }).__abiogenesisWallpaper = debugHandle;
 
   if (document.visibilityState !== "hidden") loop.resume();
+  else sim.setActive(false);
+}
+
+async function createSim(options: InProcessSimOptions): Promise<WallpaperSimHandle> {
+  if (config.worker) {
+    try {
+      return await createWorkerSim({ ...options, snapshotHz: Math.min(30, config.fps) });
+    } catch (error) {
+      console.warn("[Abiogenesis wallpaper] Sim worker unavailable; running the sim on the main thread.", error);
+    }
+  }
+  return createInProcessSim(options);
 }
 
 async function restoreWorld(sim: WallpaperSimHandle, candidates: SaveCandidate[]): Promise<SaveCandidate | null> {
   for (const candidate of candidates) {
-    if (sim.load(candidate.json, `${candidate.medium} ${candidate.slot} slot`)) return candidate;
+    if (await sim.load(candidate.json, `${candidate.medium} ${candidate.slot} slot`)) return candidate;
   }
   return null;
 }
@@ -133,22 +168,35 @@ function createLoop(sim: WallpaperSimHandle) {
   let fpsWindowStart = 0;
   let fpsWindowFrames = 0;
   let renderFps = 0;
+  // Frame cost moving averages (exponential, ~1 s at 30 fps).
+  const frameCost: FrameCost = { simMs: 0, renderMs: 0 };
+  let simMsSinceRender = 0;
 
   const frame = (now: number): void => {
     frameRequest = 0;
     if (!running) return;
     try {
+      const stepStartedAt = performance.now();
       sim.step(now);
+      simMsSinceRender += performance.now() - stepStartedAt;
       // 1 ms of slack absorbs requestAnimationFrame jitter, so a 30 fps cap on a 60 Hz
       // display renders every other frame instead of flickering between 20 and 30 fps.
       if (lastRenderAt === 0 || now - lastRenderAt >= renderInterval - 1) {
         // Advance on a fixed cadence; resync only after a stall so timing error doesn't accumulate.
         lastRenderAt = lastRenderAt === 0 || now - lastRenderAt > renderInterval * 2 ? now : lastRenderAt + renderInterval;
-        renderer.renderAbiogenesisSnapshot(sim.getRenderSnapshot(), {
+        const snapshotStartedAt = performance.now();
+        const snapshot = sim.getRenderSnapshot();
+        const renderStartedAt = performance.now();
+        renderer.renderAbiogenesisSnapshot(snapshot, {
           drawInteractiveOverlays: false,
           useLiveReferences: true,
           lowPowerMode: config.lowPower
         });
+        const renderMs = performance.now() - renderStartedAt;
+        const simMs = simMsSinceRender + (renderStartedAt - snapshotStartedAt);
+        simMsSinceRender = 0;
+        frameCost.simMs = renderedFrames === 0 ? simMs : frameCost.simMs * 0.97 + simMs * 0.03;
+        frameCost.renderMs = renderedFrames === 0 ? renderMs : frameCost.renderMs * 0.97 + renderMs * 0.03;
         renderedFrames += 1;
         fpsWindowFrames += 1;
         if (now - fpsWindowStart >= 1000) {
@@ -173,10 +221,14 @@ function createLoop(sim: WallpaperSimHandle) {
     get renderedFrames() {
       return renderedFrames;
     },
+    get frameCost(): FrameCost {
+      return { simMs: frameCost.simMs, renderMs: frameCost.renderMs };
+    },
     resume(): void {
       if (running) return;
       running = true;
       const now = performance.now();
+      sim.setActive(true);
       sim.resetClock(now);
       lastRenderAt = 0;
       fpsWindowStart = now;
@@ -185,6 +237,7 @@ function createLoop(sim: WallpaperSimHandle) {
     },
     pause(): void {
       running = false;
+      sim.setActive(false);
       if (frameRequest) cancelAnimationFrame(frameRequest);
       frameRequest = 0;
     }
@@ -232,13 +285,20 @@ function createSaver(sim: WallpaperSimHandle, persistence: WallpaperPersistence)
         inFlight = false;
       }
     },
-    /** pagehide: synchronous localStorage copy plus a best-effort async IndexedDB save. */
+    /**
+     * pagehide: synchronous localStorage copy plus a best-effort async IndexedDB
+     * save. With the worker, serializeNow() is the worker's latest posted save
+     * (refreshed periodically and on pause), which may be older than the world.
+     */
     saveOnUnload(): void {
       try {
         const recent = recentJson && performance.now() - recentJson.at < RECENT_SAVE_REUSE_MS && recentJson.ticks === sim.elapsedTicks ? recentJson : null;
         const fresh = recent !== null;
-        const json = recent ? recent.json : sim.serializeNow();
-        if (!json) return;
+        const cached = recent ?? sim.serializeNow();
+        if (!cached) return;
+        // Never let an older cached copy (newer savedAt) shadow a newer stored save.
+        if (!fresh && lastResult?.ok && cached.ticks <= lastSavedTicks) return;
+        const json = cached.json;
         const syncResult = persistence.saveSync(json, "pagehide");
         if (!syncResult.ok) console.warn("[Abiogenesis wallpaper] pagehide sync save skipped.", syncResult.error);
         // A recent save of this same world state is already written or in flight.
@@ -276,7 +336,8 @@ function readConfig(params: URLSearchParams): WallpaperConfig {
     fps: parseNumber(params.get("fps"), DEFAULT_FPS, 1, 60),
     lowPower: parseBoolean(params.get("lowPower"), false),
     speed: Number.isFinite(speed) ? speed : null,
-    seedCells: Math.floor(parseNumber(params.get("seedCells"), DEFAULT_SEED_CELLS, 0, 250))
+    seedCells: Math.floor(parseNumber(params.get("seedCells"), DEFAULT_SEED_CELLS, 0, 250)),
+    worker: parseBoolean(params.get("worker"), true)
   };
 }
 
