@@ -42,6 +42,7 @@ import {
   SATURATION,
   applySaturation,
   frameAlphaExponent,
+  LOOK_STATE,
   trailAdditiveGain
 } from "../tokens";
 
@@ -603,6 +604,7 @@ export class CellsLayer implements RenderLayer {
   private colors = new Float32Array(0);
   private symScratch = new Float32Array(3);
   private colorCache = new ColorCache();
+  private lookVersion = LOOK_STATE.version;
   // Colony MST scratch (pooled).
   private colonyKeys = new Float64Array(0);
   private members = new Int32Array(0);
@@ -678,6 +680,11 @@ export class CellsLayer implements RenderLayer {
       const m = i * MEMBRANE_POINTS;
       for (let k = 0; k < MEMBRANE_POINTS; k += 1) body[o + 4 + k] = frame.cellMembrane[m + k];
       const c = i * 3;
+      if (this.lookVersion !== LOOK_STATE.version) {
+        // Saturation changed at runtime (Lively): recompute every cell colour.
+        this.colorCache = new ColorCache();
+        this.lookVersion = LOOK_STATE.version;
+      }
       this.colorCache.get(frame, i, colors, c);
       body[o + 20] = colors[c];
       body[o + 21] = colors[c + 1];

@@ -14,6 +14,8 @@ import { createInProcessSim, type InProcessSimOptions, type WallpaperSimHandle }
 // --- WP-20 renderer selection hook (begin) ---
 import { createWallpaperRenderer, parseRendererKind } from "../render-gl/wallpaperRenderer";
 // --- WP-20 renderer selection hook (end) ---
+import { installLivelyBridge } from "./lively";
+import { applyLook } from "../render-gl/tokens";
 // --- WP-48 captions hook (begin) ---
 import { createCaptionOverlay } from "./captions";
 // --- WP-48 captions hook (end) ---
@@ -31,6 +33,7 @@ type WallpaperConfig = {
   speed: number | null;
   seedCells: number;
   worker: boolean;
+  daylight: "clock" | "sim" | "off";
 };
 
 type FrameCost = {
@@ -55,6 +58,7 @@ type WallpaperDebugHandle = {
 };
 
 const config = readConfig(new URLSearchParams(window.location.search));
+applyLookParams(new URLSearchParams(window.location.search));
 const canvasElement = document.querySelector<HTMLCanvasElement>("#world");
 if (!canvasElement) throw new Error("Missing #world canvas.");
 // --- WP-20 renderer selection hook (begin) ---
@@ -70,11 +74,18 @@ const canvas = renderer.canvas;
 // Documentary captions (default on; ?captions=0 disables), deep-time corner readout
 // (default off; ?readout=1 enables), ?demoMoments=1 (dev) queues sample captions.
 const overlayParams = new URLSearchParams(window.location.search);
-const captionOverlay = createCaptionOverlay({
+const overlayOptions = {
   captions: parseBoolean(overlayParams.get("captions"), true),
   readout: parseBoolean(overlayParams.get("readout"), false),
   demo: parseBoolean(overlayParams.get("demoMoments"), false)
-});
+};
+let captionOverlay = createCaptionOverlay(overlayOptions);
+/** Lively toggles: rebuild the overlay with the new options. */
+function setOverlayOptions(change: Partial<typeof overlayOptions>): void {
+  Object.assign(overlayOptions, change);
+  captionOverlay?.dispose();
+  captionOverlay = createCaptionOverlay(overlayOptions);
+}
 // --- WP-48 captions hook (end) ---
 
 void start().catch((error) => console.error("[Abiogenesis wallpaper] Startup failed.", error));
@@ -102,6 +113,33 @@ async function start(): Promise<void> {
   if (loaded?.medium === "legacy") void saver.save("legacy import");
 
   const loop = createLoop(sim);
+
+  // --- WP-60 Lively bridge (begin) ---
+  // Daylight follows the real clock by default (?daylight=sim|off overrides);
+  // Lively's Customize panel can change look, speed, fps, daylight and overlays live.
+  sim.applyCommand({ type: "setDayNightMode", value: config.daylight });
+  installLivelyBridge({
+    look: (look) => applyLook(look),
+    simSpeed: (speed) => sim.applyCommand({ type: "setSimulationSpeed", value: speed }),
+    fps: (fps) => {
+      config.fps = fps;
+    },
+    dayNight: (mode) => sim.applyCommand({ type: "setDayNightMode", value: mode }),
+    captions: (enabled) => setOverlayOptions({ captions: enabled }),
+    readout: (enabled) => setOverlayOptions({ readout: enabled }),
+    lowPower: (enabled) => {
+      config.lowPower = enabled;
+    },
+    paused: (paused) => {
+      if (paused) {
+        loop.pause();
+        void saver.save("lively paused");
+      } else if (document.visibilityState !== "hidden") {
+        loop.resume();
+      }
+    }
+  });
+  // --- WP-60 Lively bridge (end) ---
   window.addEventListener("resize", () => {
     renderer.resize();
     applyWorldSize(sim);
@@ -183,7 +221,6 @@ async function restoreWorld(sim: WallpaperSimHandle, candidates: SaveCandidate[]
 }
 
 function createLoop(sim: WallpaperSimHandle) {
-  const renderInterval = 1000 / config.fps;
   let running = false;
   let frameRequest = 0;
   let lastRenderAt = 0;
@@ -202,6 +239,7 @@ function createLoop(sim: WallpaperSimHandle) {
       const stepStartedAt = performance.now();
       sim.step(now);
       simMsSinceRender += performance.now() - stepStartedAt;
+      const renderInterval = 1000 / config.fps; // live: Lively can change the cap
       // 1 ms of slack absorbs requestAnimationFrame jitter, so a 30 fps cap on a 60 Hz
       // display renders every other frame instead of flickering between 20 and 30 fps.
       if (lastRenderAt === 0 || now - lastRenderAt >= renderInterval - 1) {
@@ -363,8 +401,26 @@ function readConfig(params: URLSearchParams): WallpaperConfig {
     lowPower: parseBoolean(params.get("lowPower"), false),
     speed: Number.isFinite(speed) ? speed : null,
     seedCells: Math.floor(parseNumber(params.get("seedCells"), DEFAULT_SEED_CELLS, 0, 250)),
-    worker: parseBoolean(params.get("worker"), true)
+    worker: parseBoolean(params.get("worker"), true),
+    daylight: parseDaylight(params.get("daylight"))
   };
+}
+
+function parseDaylight(value: string | null): "clock" | "sim" | "off" {
+  const normalized = (value ?? "").trim().toLowerCase();
+  return normalized === "sim" || normalized === "off" ? normalized : "clock";
+}
+
+/** Optional look overrides for testing outside Lively: ?glow=38&saturation=100&trails=83&calmZone=1 (0..100). */
+function applyLookParams(params: URLSearchParams): void {
+  if (!["glow", "saturation", "trails", "calmZone"].some((key) => params.has(key))) return;
+  const percent = (key: string, fallback: number): number => parseNumber(params.get(key), fallback, 0, 100) / 100;
+  applyLook({
+    glow: percent("glow", 38),
+    saturation: percent("saturation", 100),
+    trails: percent("trails", 83),
+    calmZone: parseBoolean(params.get("calmZone"), true)
+  });
 }
 
 function parseBoolean(value: string | null, fallback: boolean): boolean {

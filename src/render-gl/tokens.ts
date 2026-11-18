@@ -426,3 +426,40 @@ function clamp01(value: number): number {
 function clampDt(dt: number): number {
   return Number.isFinite(dt) ? Math.min(0.25, Math.max(0, dt)) : 1 / 60;
 }
+
+// ---------------------------------------------------------------- runtime look (WP-60)
+//
+// Lively's Customize panel (and URL params) adjust the owner knobs at runtime.
+// applyLook() re-derives the dependent tokens with the same formulas as the sketch
+// (section 5) and bumps LOOK_STATE.version so caches (cell colours) refresh.
+
+export const LOOK_STATE = { version: 0 };
+
+export type RuntimeLook = {
+  /** 0..1 (owner 0.38) */
+  glow: number;
+  /** 0..1 (owner 1.0) */
+  saturation: number;
+  /** 0..1 (owner 0.83) */
+  trails: number;
+  calmZone: boolean;
+};
+
+export function applyLook(look: RuntimeLook): void {
+  const glow = clamp01(look.glow);
+  const glowTokens = GLOW as unknown as { haloRadiusScale: number; haloPeakAlpha: number; membraneStrokeAlpha: number; bloomIntensity: number };
+  glowTokens.haloRadiusScale = 1.6 + 2 * glow;
+  glowTokens.haloPeakAlpha = 0.22 * glow;
+  glowTokens.membraneStrokeAlpha = 0.55 + 0.3 * glow;
+  glowTokens.bloomIntensity = glow;
+  (SATURATION as unknown as { value: number }).value = clamp01(look.saturation);
+  const trails = clamp01(look.trails);
+  const trailTokens = TRAILS as unknown as { owner: number; retainPer60: number };
+  trailTokens.owner = trails;
+  // Sketch: background faded with alpha 1 - t * 0.82 per frame, i.e. keep t * 0.82.
+  trailTokens.retainPer60 = Math.min(0.95, trails * 0.82);
+  const calm = CALM_ZONE as unknown as { particleDensity: number; bloom: number };
+  calm.particleDensity = look.calmZone ? -0.3 : 0;
+  calm.bloom = look.calmZone ? -0.2 : 0;
+  LOOK_STATE.version += 1;
+}
