@@ -103,7 +103,7 @@ export function createFounderGenome(limits: GenomeLimits, membrane: number[], rn
   return {
     genes: [
       // Founders differ in buoyancy, so some lineages start in the water column.
-      { k: "body", v: [limits.founderSize, 0.35 + rng() * 0.35] },
+      { k: "body", v: [limits.founderSize, 0.4 + rng() * 0.55] },
       { k: "membrane", v: normalizeMembraneValues(membrane, limits.membranePoints) },
       { k: "mutator", v: [1] },
       { k: "receptor", v: [Math.floor(rng() * 65536)] },

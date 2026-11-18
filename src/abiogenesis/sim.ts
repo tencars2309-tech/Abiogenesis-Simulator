@@ -396,7 +396,9 @@ const FOUNDER_SIZE = 3.7;
 const MIN_PROTOCELL_SIZE = 2.25;
 const MAX_PROTOCELL_SIZE = 7.4;
 const MOVEMENT_IMPULSE_SCALE = 18;
-const MIN_SINK_RATE = 0.035;
+// WP-70: the most buoyant cells can be neutrally or slightly positively buoyant
+// (gas vesicles, lipids), so plankton can evolve; before, every cell sank.
+const MIN_SINK_RATE = -0.008;
 const MAX_SINK_RATE = 0.21;
 const STARVING_ENERGY_THRESHOLD = 20;
 const FOUNDER_COLOR_GENOME: ColorGenome = { r: 255, g: 255, b: 255 };
