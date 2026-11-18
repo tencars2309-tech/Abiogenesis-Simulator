@@ -12,7 +12,8 @@
 //
 // Options:
 //   --url <url>        page to load
-//                      (default http://127.0.0.1:5180/?wallpaper=true&environment=classic&hud=false)
+//                      (default http://127.0.0.1:5180/?wallpaper=true&environment=classic&hud=false;
+//                      file:///.../dist-wallpaper/index.html works too and skips the server check)
 //   --sizes <list>     comma-separated WxH list (default 1920x1080,2560x1440)
 //   --at <list>        seconds after the load event to capture, e.g. 5,30 or 5s,30s (default 5,30)
 //   --out <dir>        output directory (default runs/shots/<timestamp>)
@@ -389,12 +390,18 @@ async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const exe = findBrowser(opts.chrome);
 
-  // Fail fast with a clear message if the page is not being served.
-  try {
-    const res = await fetch(opts.url, { signal: AbortSignal.timeout(5000) });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  } catch (err) {
-    throw new Error(`Cannot reach ${opts.url} (${err.message}). Is the dev server running (npm run dev)?`);
+  // Fail fast with a clear message if the page is not being served (or, for a
+  // file:// URL such as the dist-wallpaper build, does not exist).
+  if (opts.url.startsWith('file:')) {
+    const file = fileURLToPath(opts.url.replace(/[?#].*$/, ''));
+    if (!fs.existsSync(file)) throw new Error(`File not found: ${file}. Run npm run build:wallpaper first?`);
+  } else {
+    try {
+      const res = await fetch(opts.url, { signal: AbortSignal.timeout(5000) });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    } catch (err) {
+      throw new Error(`Cannot reach ${opts.url} (${err.message}). Is the dev server running (npm run dev)?`);
+    }
   }
 
   fs.mkdirSync(opts.out, { recursive: true });
