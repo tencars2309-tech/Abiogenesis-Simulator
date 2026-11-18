@@ -33,8 +33,8 @@ Every job below has landed on `plan/abyss-upscale`. Details, measurements and de
 | WP-48 milestones + captions | done | |
 | WP-50..56 render layers | done | |
 | WP-60 Lively | done | `npm run pack:lively`, `--seed-save` |
-| WP-70 tuning | first pass | size/division trade-off, predator specialisation, floating plankton. More tuning needs long real-world runs |
-| WP-71 soak | partial | 30-minute headless soak (see PROGRESS); a true 72 h soak needs the real machine |
+| WP-70 tuning | first pass | size/division trade-off, predator specialisation, floating plankton, anaerobic chemolith oxidant. Stable over 60k ticks. Open: grazing is still 94-99% (niches don't separate), and carnivory creeps up. Next round needs multi-hour runs |
+| WP-71 soak | partial | 30 min headless: 119 fps steady, p95 8.5 ms, heap 12 → 24.5 MB with growth. A true 72 h soak needs the real machine |
 | WP-72 dead code | done | −4,650 lines |
 | WP-73 lab on GL | not done | optional |
 

@@ -4,6 +4,8 @@ import assert from "node:assert/strict";
 import { AbiogenesisSim } from "../src/abiogenesis/sim";
 import { ENV_C, ENV_O, ENV_R, ENV_T, EnvironmentFields, type EnvFieldBudget, type EnvFieldId } from "../src/abiogenesis/env/fields";
 import { CLASSIC_VENTS } from "../src/world/classicGeometry";
+import { metabolize } from "../src/abiogenesis/bio/metabolism";
+import { ENZYME } from "../src/abiogenesis/bio/genome";
 import type { AbiogenesisSettings, AbiogenesisState } from "../src/abiogenesis/state";
 
 const CLASSIC: Partial<AbiogenesisSettings> = { environmentVariant: "classic", worldWidth: 1280, worldHeight: 720 };
@@ -105,6 +107,26 @@ export function registerEnvFieldTests(test: (name: string, run: () => void) => v
     const taken = fields.uptake(ENV_C, x, y, 1e6);
     assert.ok(taken <= before * 4 + 1e-6, "uptake took more than the four surrounding nodes hold");
     assert.equal(fields.uptake(ENV_C, x, y, 1e6), 0, "a drained spot has nothing left to take");
+  });
+
+  test("metabolism: chemolith runs on ambient oxidant in anoxic water, but needs reductant", () => {
+    const sim = new AbiogenesisSim(CLASSIC, 0x0c4e3011);
+    const fields = sim.envFields;
+    const x = 640;
+    const y = 300;
+    // Make the spot anoxic, then give it vent fluid.
+    while (fields.uptake(ENV_O, x, y, 1e6) > 0);
+    assert.ok(fields.sample(ENV_O, x, y) < 1e-9, "spot should be anoxic");
+    fields.deposit(ENV_R, x, y, 2);
+    const profile = { enzymes: [0, 1, 0, 0, 0], enzymeTemp: [0.5, fields.sample(ENV_T, x, y), 0.5, 0.5, 0.5], oxygenTolerance: 1 };
+    profile.enzymes[ENZYME.chemolith] = 1;
+    const r0 = fields.sample(ENV_R, x, y);
+    const fed = metabolize(profile, x, y, 1, 1, fields);
+    assert.ok(fed.chemolith > 0.001, `anoxic chemolith should earn energy, got ${fed.chemolith}`);
+    assert.ok(fields.sample(ENV_R, x, y) < r0, "chemolith should consume reductant");
+    // No reductant: nothing to burn.
+    while (fields.uptake(ENV_R, x, y, 1e6) > 0);
+    assert.equal(metabolize(profile, x, y, 1, 1, fields).chemolith, 0);
   });
 
   test("env fields: sample, gradient and light behave", () => {

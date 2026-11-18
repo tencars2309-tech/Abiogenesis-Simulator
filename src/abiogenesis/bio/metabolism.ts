@@ -7,8 +7,9 @@
 //
 //   graze      food particles, clouds, haze, floor deposits (the classic diet)
 //   engulf     other cells (predation; see features.ts)
-//   chemolith  reductant R + oxidant O -> energy. Needs both, so it lives at the
-//              redox interface where vent plumes meet oxygenated water.
+//   chemolith  reductant R + oxidant -> energy. Ambient sulfate/CO2 makes it
+//              viable in any vent plume; free O boosts it, so the best spot is
+//              the redox interface where plumes meet oxygenated water.
 //   photo      light -> energy, releasing O and a little C. Lives near the top.
 //   osmotroph  dissolved organic carbon C -> energy (the cross-feeding niche).
 //
@@ -28,8 +29,16 @@ export const METABOLISM = {
   chemolithRate: 0.09,
   /** Half-saturation of the redox term R*O/(R+O+k). */
   chemolithHalf: 0.04,
-  /** Energy per unit of R mass consumed (O is consumed 1:1 with R). */
+  /** Energy per unit of R mass consumed. */
   chemolithYield: 20,
+  /**
+   * Oxidant available without free O2: sulfate, CO2 (methanogenesis) and ferric
+   * iron were plentiful in Archean seawater, and the first chemolithotrophs ran
+   * on them. Treated as an unlimited background pool; free O adds to it and is
+   * consumed in proportion to its share. Without this, R*O at Archean O (~0.005)
+   * is too small for selection to ever see a chemolith enzyme.
+   */
+  chemolithAmbientOxidant: 0.08,
   /** Energy per tick for a perfect phototroph in full surface light. */
   photoRate: 0.06,
   /** O mass released per unit of photosynthetic energy. */
@@ -109,15 +118,15 @@ export function metabolize(
   if (chem > 0.02) {
     const r = env.sample(ENV_R, x, y);
     const o = env.sample(ENV_O, x, y);
-    const redox = (r * o) / (r + o + METABOLISM.chemolithHalf);
+    const oxidant = Math.max(0, o) + METABOLISM.chemolithAmbientOxidant;
+    const redox = (r * oxidant) / (r + oxidant + METABOLISM.chemolithHalf);
     const wanted = chem * thermalFactor(temperature, profile.enzymeTemp[ENZYME.chemolith] ?? 0.5) * METABOLISM.chemolithRate * redox * sizeFactor * dt;
     if (wanted > 0) {
       const mass = wanted / METABOLISM.chemolithYield;
       const takenR = env.uptake(ENV_R, x, y, mass);
-      const takenO = env.uptake(ENV_O, x, y, takenR);
-      // Unmatched reductant goes back: the reaction needs both.
-      if (takenR > takenO) env.deposit(ENV_R, x, y, takenR - takenO);
-      result.chemolith = takenO * METABOLISM.chemolithYield;
+      // Free O supplies its share of the oxidant; the ambient pool covers the rest.
+      if (o > 0) env.uptake(ENV_O, x, y, takenR * (o / oxidant));
+      result.chemolith = takenR * METABOLISM.chemolithYield;
     }
   }
 
