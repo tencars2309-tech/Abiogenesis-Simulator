@@ -945,6 +945,7 @@ export class Renderer {
       crowdingCostStrength: 1.5,
       parasiteKeyTolerance: 4,
       horizontalTransferRate: 0,
+      endosymbiosisChance: 0,
       backgroundImagePath: IMAGE_BACKGROUND_ENVIRONMENT.backgroundImagePath,
       backgroundImageScale: 1,
       worldWidth: this.width,

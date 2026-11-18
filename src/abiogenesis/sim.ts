@@ -149,6 +149,7 @@ const DEFAULT_SETTINGS: AbiogenesisSettings = {
   crowdingCostStrength: 1.5,
   parasiteKeyTolerance: 4,
   horizontalTransferRate: 1 / 30000,
+  endosymbiosisChance: 0.0004,
   replicationFoodTarget: 10,
   founderProtocellEnergy: 40,
   maxProtocellEnergy: 100,
@@ -2875,6 +2876,39 @@ export class AbiogenesisSim {
    * (dense food particles), feeding scavengers and the floor deposits. Energy units
    * are converted at the food energy value, at most a few particles per death.
    */
+  /**
+   * WP-46: very rarely an engulfed cell is not digested but kept alive inside its
+   * predator. The host permanently gains the symbiont's best non-predatory
+   * metabolism (at 80% efficiency), and both daughters inherit it. Prey with a
+   * chemistry the host lacks are far likelier to be kept (a photosynthesizer
+   * inside a predator is how chloroplasts began). At most three per cell.
+   */
+  private tryEndosymbiosis(predator: Protocell, prey: Protocell, deadIds: Set<number>): boolean {
+    if (!(this.settings.endosymbiosisChance > 0) || (predator.symbionts?.length ?? 0) >= 3) return false;
+    const preyEnzymes = prey.enzymes ?? [1, 0, 0, 0, 0];
+    // Keep whatever the prey does that the host does worst (the most novel pathway).
+    let pathway = 0;
+    let novelty = -Infinity;
+    for (const candidate of [0, 1, 2, 4]) {
+      const gain = (preyEnzymes[candidate] ?? 0) - (predator.enzymes?.[candidate] ?? 0);
+      if (gain > novelty) {
+        novelty = gain;
+        pathway = candidate;
+      }
+    }
+    const efficiency = preyEnzymes[pathway] ?? 0;
+    novelty = Math.max(0, novelty);
+    const chance = this.settings.endosymbiosisChance * (1 + 10 * Math.max(preyEnzymes[1] ?? 0, preyEnzymes[2] ?? 0, preyEnzymes[4] ?? 0)) * (0.2 + novelty);
+    if (random() >= chance) return false;
+    predator.symbionts = [...(predator.symbionts ?? []), { pathway, efficiency: efficiency * 0.8, lineageId: prey.lineageId, acquiredAt: this.state.elapsedTicks }];
+    attachGenome(predator, this.settings, predator.genome);
+    // The host gains only a little energy: the prey is kept, not eaten.
+    predator.energy = clamp(predator.energy + Math.max(0, prey.energy) * 0.15, 0, predator.maxEnergy);
+    this.recordCellDeath(prey.id, deadIds, "symbiosis");
+    this.emitEvent(SIM_EVENT.speciation, predator.x, predator.y, predator.size);
+    return true;
+  }
+
   /** WP-42: the assimilated share of grazed energy; the rest leaks into the C field. */
   private assimilate(cell: Protocell, energy: number): number {
     const scale = this.grazeScale;
@@ -3062,6 +3096,7 @@ export class AbiogenesisSim {
     }
 
     predator.energy -= this.settings.predatorAttackCost;
+    if (this.tryEndosymbiosis(predator, prey, deadIds)) return;
     recordSpeciesPredation(this.state, this.settings, predator, prey);
     const wallLevel = Math.max(0, Math.floor(prey.features.cellWall?.level ?? 0));
     if (wallLevel > 0) {
@@ -3452,8 +3487,10 @@ export class AbiogenesisSim {
       adhesionSurface: phenotype.adhesionSurface,
       enzymes: phenotype.enzymes,
       enzymeTemp: phenotype.enzymeTemp,
-      oxygenTolerance: phenotype.oxygenTolerance
+      oxygenTolerance: phenotype.oxygenTolerance,
+      ...(parent.symbionts?.length ? { symbionts: parent.symbionts.map((symbiont) => ({ ...symbiont })) } : {})
     };
+    applySymbionts(cell);
     ensureBodyOrientation(cell, parent.orientation);
     ensureEnergyFields(cell, this.settings);
     return cell;
@@ -4146,6 +4183,7 @@ function normalizeLoadedSettings(input: unknown): AbiogenesisSettings {
   settings.crowdingCostStrength = finiteNumber(settings.crowdingCostStrength, DEFAULT_SETTINGS.crowdingCostStrength, 0, 20);
   settings.parasiteKeyTolerance = Math.round(finiteNumber(settings.parasiteKeyTolerance, DEFAULT_SETTINGS.parasiteKeyTolerance, 0, 16));
   settings.horizontalTransferRate = finiteNumber(settings.horizontalTransferRate, DEFAULT_SETTINGS.horizontalTransferRate, 0, 1);
+  settings.endosymbiosisChance = finiteNumber(settings.endosymbiosisChance, DEFAULT_SETTINGS.endosymbiosisChance, 0, 1);
   settings.maxParasiteResistance = Math.round(finiteNumber(settings.maxParasiteResistance, DEFAULT_SETTINGS.maxParasiteResistance, 0, 100));
   settings.foodCloudActivationParticleCount = Math.round(finiteNumber(settings.foodCloudActivationParticleCount, DEFAULT_SETTINGS.foodCloudActivationParticleCount, 0, 1_000_000));
   settings.foodCloudMergeThreshold = Math.round(finiteNumber(settings.foodCloudMergeThreshold, DEFAULT_SETTINGS.foodCloudMergeThreshold, 1, 1_000_000));
@@ -4671,6 +4709,15 @@ function normalizeProtocell(input: unknown, settings: AbiogenesisSettings): Prot
     morphology,
     features: normalizeCellFeatures(input.features, settings)
   };
+  // WP-46: symbionts persist.
+  if (Array.isArray(input.symbionts)) {
+    cell.symbionts = input.symbionts.filter(isRecord).slice(0, 3).map((symbiont) => ({
+      pathway: Math.floor(finiteNumber(symbiont.pathway, 0, 0, 4)),
+      efficiency: finiteNumber(symbiont.efficiency, 0, 0, 1),
+      lineageId: Math.floor(finiteNumber(symbiont.lineageId, 0, 0, Number.MAX_SAFE_INTEGER)),
+      acquiredAt: finiteNumber(symbiont.acquiredAt, 0, 0, Number.MAX_SAFE_INTEGER)
+    }));
+  }
   // WP-45: colony membership persists.
   if (typeof input.colonyId === "number" && Number.isFinite(input.colonyId)) cell.colonyId = Math.floor(input.colonyId);
   // WP-41: controller state persists so a resumed world continues exactly.
@@ -4726,6 +4773,18 @@ const MAX_COLONY_SIZE = 32;
 
 const DEFAULT_ENZYME_TEMPS = [0.5, 0.5, 0.5, 0.5, 0.5];
 
+/** WP-46: merge a cell's symbionts into its enzyme profile and upkeep. */
+function applySymbionts(cell: Protocell): void {
+  if (!cell.symbionts?.length || !cell.enzymes) return;
+  const enzymes = cell.enzymes.slice();
+  for (const symbiont of cell.symbionts) {
+    const pathway = Math.max(0, Math.min(enzymes.length - 1, Math.floor(symbiont.pathway)));
+    enzymes[pathway] = Math.max(enzymes[pathway] ?? 0, symbiont.efficiency);
+  }
+  cell.enzymes = enzymes;
+  cell.geneUpkeep = (cell.geneUpkeep ?? 0) + 0.0002 * cell.symbionts.length;
+}
+
 /** WP-56: render event types in snapshot.events ([type, x, y, value] records). */
 export const SIM_EVENT = {
   division: 1,
@@ -4768,6 +4827,7 @@ function attachGenome(cell: Protocell, settings: AbiogenesisSettings, genome?: G
   cell.enzymes = expressed.enzymes;
   cell.enzymeTemp = expressed.enzymeTemp;
   cell.oxygenTolerance = expressed.oxygenTolerance;
+  applySymbionts(cell);
   cell.adhesionSurface = expressed.adhesionSurface;
   if (cell.controller && (!Array.isArray(cell.ctl) || cell.ctl.length !== CONTROLLER_STATE_SIZE)) cell.ctl = createControllerState();
   if (!cell.controller) delete cell.ctl;

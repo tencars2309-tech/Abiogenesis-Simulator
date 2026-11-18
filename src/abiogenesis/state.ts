@@ -146,6 +146,8 @@ export type AbiogenesisSettings = {
   parasiteKeyTolerance: number;
   /** WP-43: chance per cell per tick of copying one gene from a touching neighbour. */
   horizontalTransferRate: number;
+  /** WP-46: chance that a successful engulfment keeps the prey alive as a symbiont (before prey-chemistry bonus). */
+  endosymbiosisChance: number;
   replicationFoodTarget: number;
   founderProtocellEnergy: number;
   maxProtocellEnergy: number;
@@ -503,6 +505,18 @@ export type MilestoneLog = {
   cooldowns: Record<string, number>;
 };
 
+/** WP-46: an engulfed cell kept alive as an organelle. */
+export type Symbiont = {
+  /** Enzyme pathway it contributes (ENZYME code). */
+  pathway: number;
+  /** Efficiency it contributes to the host for that pathway. */
+  efficiency: number;
+  /** Lineage it came from (for the record). */
+  lineageId: number;
+  /** Tick it was acquired. */
+  acquiredAt: number;
+};
+
 export type Protocell = {
   id: number;
   x: number;
@@ -555,6 +569,8 @@ export type Protocell = {
   enzymeTemp?: number[];
   /** WP-42: O concentration tolerated without harm. */
   oxygenTolerance?: number;
+  /** WP-46: endosymbionts kept alive inside the cell; inherited by both daughters. */
+  symbionts?: Symbiont[];
 };
 
 export type UpgradeParticle = {
@@ -578,7 +594,7 @@ export type UpgradeParticle = {
  * - predation: eaten by a carnivore
  * - driftedOff: carried past the left, right or top edge of the world
  */
-export type ProtocellDeathCause = "starvation" | "movementCost" | "predatorExhaustion" | "predation" | "driftedOff" | "oxygen";
+export type ProtocellDeathCause = "starvation" | "movementCost" | "predatorExhaustion" | "predation" | "driftedOff" | "oxygen" | "symbiosis";
 
 export type AbiogenesisCounters = {
   nextProtocellId: number;

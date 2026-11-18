@@ -603,6 +603,41 @@ test("codec extensions carry biology and chemistry to the renderer", () => {
   assert.ok(oxygen && oxygen.length === sim.envFields.width * sim.envFields.height, "oxygen grid travels as bytes");
 });
 
+test("endosymbiosis: a kept prey gives its host a new metabolism that daughters inherit (WP-46)", () => {
+  const settings = lightweightSettings({
+    abiogenesisRate: 0,
+    endosymbiosisChance: 1,
+    baseMutationRate: 0,
+    ventOutput: 0,
+    baseMetabolicRate: 0,
+    predatorAttackCost: 0
+  });
+  const sim = new AbiogenesisSim(settings, 21);
+  sim.applyCommand({ type: "seedProtocells", count: 2, x: 320, y: 150 });
+  const [predator, prey] = sim.state.protocells;
+  predator.x = prey.x = 320;
+  predator.y = prey.y = 150;
+  predator.baseSize = predator.size = 9;
+  predator.morphology.captureRadius = 40;
+  predator.features.carnivorous = { enabled: true, level: 2, costMultiplier: 1 };
+  predator.genome!.genes.push({ k: "enzyme", v: [3, 0.5, 0.5, 1] });
+  prey.baseSize = prey.size = 2.5;
+  prey.genome!.genes.push({ k: "enzyme", v: [2, 0.9, 0.5, 1] });
+  const fresh = new AbiogenesisSim(settings, 21);
+  fresh.rebuildSimulationFromState(sim.getSerializableSnapshot());
+  fresh.step(1);
+  const host = fresh.state.protocells.find((cell) => cell.symbionts?.length);
+  assert.ok(host, "the prey was kept as a symbiont");
+  assert.equal(host!.symbionts![0].pathway, 2, "a photosynthesizer was captured");
+  assert.ok((host!.enzymes?.[2] ?? 0) >= 0.7, "the host now photosynthesizes");
+  assert.equal(fresh.state.deathsByCause?.symbiosis, 1);
+  host!.energy = host!.maxEnergy;
+  fresh.step(1);
+  const daughters = fresh.state.protocells.filter((cell) => cell.generation === host!.generation + 1);
+  assert.equal(daughters.length, 2, "the host divided");
+  assert.ok(daughters.every((cell) => cell.symbionts?.length === 1 && (cell.enzymes?.[2] ?? 0) >= 0.7), "both daughters inherit the symbiont");
+});
+
 test("the same seed produces an identical world without touching Math.random", () => {
   const build = (): AbiogenesisSim => {
     const sim = new AbiogenesisSim(lightweightSettings({ ventOutput: 0.3, chemicalHazeEnabled: true }), 0x5eed1234);
