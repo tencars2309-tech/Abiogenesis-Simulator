@@ -15,3 +15,75 @@ body {
   height: 100vh;
   background: #05080b;
 }
+
+/* --- WP-48 captions + corner readout (begin) ---
+   Minimal documentary overlay: thin, small, low contrast. Captions sit just right
+   of the left calm zone (desktop icons, 18% + feather) and above the taskbar. */
+.wp-caption,
+.wp-readout {
+  position: fixed;
+  z-index: 2;
+  pointer-events: none;
+  user-select: none;
+  font-family: "Segoe UI Variable Display", "Segoe UI Light", "Segoe UI", "Helvetica Neue", "Helvetica", Arial, sans-serif;
+  font-weight: 300;
+  letter-spacing: 0.05em;
+  color: rgba(206, 222, 230, 0.6);
+  text-shadow: 0 0 14px rgba(0, 0, 0, 0.65);
+  -webkit-font-smoothing: antialiased;
+}
+
+.wp-caption {
+  left: 20vw;
+  bottom: max(72px, 9vh);
+  max-width: 42vw;
+  font-size: clamp(12px, 0.74vw, 19px);
+  line-height: 1.45;
+  opacity: 0;
+  transform: translateY(4px);
+  transition:
+    opacity var(--wp-caption-out, 2400ms) ease-in-out,
+    transform var(--wp-caption-out, 2400ms) ease-in-out;
+}
+
+.wp-caption.is-visible {
+  opacity: 1;
+  transform: translateY(0);
+  transition:
+    opacity var(--wp-caption-in, 1600ms) ease-out,
+    transform var(--wp-caption-in, 1600ms) ease-out;
+}
+
+.wp-caption-when {
+  color: rgba(190, 208, 218, 0.42);
+}
+
+.wp-caption-detail {
+  margin-top: 0.15em;
+  font-size: 0.82em;
+  color: rgba(186, 204, 214, 0.42);
+  letter-spacing: 0.04em;
+}
+
+.wp-readout {
+  top: max(20px, 2.8vh);
+  right: max(24px, 2.2vw);
+  text-align: right;
+  font-size: clamp(11px, 0.62vw, 16px);
+  line-height: 1.5;
+  color: rgba(196, 214, 224, 0.42);
+  font-variant-numeric: tabular-nums;
+}
+
+.wp-readout-time {
+  font-size: 1.25em;
+  color: rgba(206, 222, 230, 0.55);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wp-caption,
+  .wp-caption.is-visible {
+    transform: none;
+  }
+}
+/* --- WP-48 captions + corner readout (end) --- */

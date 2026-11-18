@@ -14,6 +14,9 @@ import { createInProcessSim, type InProcessSimOptions, type WallpaperSimHandle }
 // --- WP-20 renderer selection hook (begin) ---
 import { createWallpaperRenderer, parseRendererKind } from "../render-gl/wallpaperRenderer";
 // --- WP-20 renderer selection hook (end) ---
+// --- WP-48 captions hook (begin) ---
+import { createCaptionOverlay } from "./captions";
+// --- WP-48 captions hook (end) ---
 
 const DEFAULT_FPS = 30;
 const DEFAULT_SEED_CELLS = 8;
@@ -63,6 +66,16 @@ const renderer = createWallpaperRenderer(canvasElement, {
 });
 const canvas = renderer.canvas;
 // --- WP-20 renderer selection hook (end) ---
+// --- WP-48 captions hook (begin) ---
+// Documentary captions (default on; ?captions=0 disables), deep-time corner readout
+// (default off; ?readout=1 enables), ?demoMoments=1 (dev) queues sample captions.
+const overlayParams = new URLSearchParams(window.location.search);
+const captionOverlay = createCaptionOverlay({
+  captions: parseBoolean(overlayParams.get("captions"), true),
+  readout: parseBoolean(overlayParams.get("readout"), false),
+  demo: parseBoolean(overlayParams.get("demoMoments"), false)
+});
+// --- WP-48 captions hook (end) ---
 
 void start().catch((error) => console.error("[Abiogenesis wallpaper] Startup failed.", error));
 
@@ -203,6 +216,9 @@ function createLoop(sim: WallpaperSimHandle) {
           lowPowerMode: config.lowPower
         });
         const renderMs = performance.now() - renderStartedAt;
+        // --- WP-48 captions hook (begin) --- (returns immediately except at <= 2 Hz)
+        captionOverlay?.observe(snapshot, sim.protocellCount);
+        // --- WP-48 captions hook (end) ---
         const simMs = simMsSinceRender + (renderStartedAt - snapshotStartedAt);
         simMsSinceRender = 0;
         frameCost.simMs = renderedFrames === 0 ? simMs : frameCost.simMs * 0.97 + simMs * 0.03;

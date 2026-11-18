@@ -5,6 +5,7 @@ import { FrameGraph, type FrameGraphOptions } from "./frameGraph";
 import { createFrameInputs, fromLegacySnapshot, type FrameInputs } from "./frameInputs";
 import { BackgroundLayer } from "./layers/background";
 import { CellsLayer } from "./layers/cells";
+import { MomentsLayer } from "./layers/moments";
 import { ParticlesLayer } from "./layers/particles";
 import { PostLayer } from "./layers/post";
 import { StructuresLayer } from "./layers/structures";
@@ -47,6 +48,7 @@ export class GlRenderer {
     this.graph.addLayer(new BackgroundLayer());
     this.graph.addLayer(new StructuresLayer());
     this.graph.addLayer(new ParticlesLayer());
+    this.graph.addLayer(new MomentsLayer()); // WP-56: draws in the "particles" pass, after food and before cells
     this.graph.addLayer(new CellsLayer());
     this.graph.addLayer(new PostLayer());
   }

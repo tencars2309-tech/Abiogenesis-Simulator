@@ -253,6 +253,65 @@ export const POST = {
   ditherAmplitude: 1.0
 } as const;
 
+// --- post & moments (WP-55/56) ---
+
+/**
+ * Bloom bright-pass (WP-55), split by source so structures never bloom harshly:
+ * entities (the trail buffer: cells, food, moments) bloom from a low threshold;
+ * the static scene (ember mouths, rim light, haze) only from a high one, at a
+ * reduced weight. Thresholds are max-channel values in the linear working space.
+ */
+export const BLOOM = {
+  entityThreshold: 0.07,
+  entityKnee: 0.09,
+  sceneThreshold: 0.3,
+  sceneKnee: 0.14,
+  /** Scene bright-pass contribution relative to entities (0 = entity-only bloom). */
+  sceneWeight: 0.4,
+  /** Low-power path: quarter-res level only (no eighth-res level); its weight. */
+  lowPowerQuarterWeight: 0.95
+} as const;
+
+/** Moments (WP-56): subtle, event-driven accents. Alphas are per 1/60 s frame before trail accumulation. */
+export const MOMENTS = {
+  /** Instance pool size (all kinds) and per-kind live caps. */
+  poolSize: 256,
+  maxRipples: 48,
+  maxFlashes: 16,
+  maxMotes: 96,
+  maxBlooms: 12,
+  maxSparks: 8,
+  /** New ripples per rendered frame (divisions can arrive in bursts). */
+  maxNewRipplesPerFrame: 4,
+  /** Calm zone: moments dim by this much on the left (desktop icons). */
+  calmDim: -0.35,
+  ripple: { life: 1.1, startScale: 1.3, endScale: 4.2, minRadius: 3, width: 0.055, alpha: 0.05, rgb: [0.62, 0.86, 0.92] as const },
+  flash: { life: 0.42, radiusScale: 3.2, minRadius: 6, alpha: 0.2, rgb: [1.0, 0.86, 0.74] as const },
+  /** Predation burst of C motes (dissolved organics). */
+  motes: { count: 6, life: 1.6, speed: 9, size: 1.1, alpha: 0.12, rgb: [0.86, 0.68, 0.46] as const },
+  bloom: { life: 1.8, radiusScale: 6, minRadius: 14, alpha: 0.09, rgb: [0.84, 0.8, 1.0] as const },
+  spark: { life: 2.8, radius: 12, alpha: 0.2, rgb: [1.0, 0.66, 0.38] as const },
+  /** Milestone: slow global light swell (seconds) and its strength. */
+  swell: { rise: 2.5, hold: 1.5, fall: 6, exposure: 0.09, bloom: 0.35 },
+  /** Volcanic: low-frequency shake (device px, <= 3) and brief warmth. Duration comes from the event (ticks / 60). */
+  volcanic: { shakePx: 2.6, shakeHz: [0.55, 0.9] as const, attack: 0.8, release: 1.6, maxSeconds: 10, warmth: 0.07, warmthSeconds: 5, warmRgb: [1.0, 0.62, 0.36] as const },
+  /** Optional slow camera drift (plan section 5): default off. */
+  cameraDrift: false
+} as const;
+
+/** Wallpaper DOM overlay (WP-48 captions + optional corner readout). */
+export const CAPTIONS = {
+  fadeInMs: 1600,
+  holdMs: 8000,
+  fadeOutMs: 2400,
+  gapMs: 900,
+  maxQueue: 6,
+  /** DOM refresh cadence for the readout and milestone polling (<= 2 Hz). */
+  pollMs: 500,
+  readoutMs: 1000
+} as const;
+// --- end post & moments (WP-55/56) ---
+
 // ---------------------------------------------------------------- device
 
 export const DEVICE = {
