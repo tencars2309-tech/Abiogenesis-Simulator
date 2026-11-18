@@ -14,6 +14,7 @@ import {
   type EnvironmentVariantId,
   type AbiogenesisRenderSnapshot
 } from "./abiogenesis";
+import { advanceFixedStepClock, createFixedStepClock, resetFixedStepClock } from "./abiogenesis/fixedStepClock";
 import { Renderer } from "./renderer";
 import { Simulation } from "./simulation";
 import { LabUI, type SaveGameActionResult, type SaveGameListResult, type SavedSimulationSummary } from "./ui";
@@ -34,7 +35,11 @@ const DEFAULT_LIVE_SNAPSHOT_PUBLISH_INTERVAL_MS = 1000;
 const DEFAULT_LIVE_COMMAND_POLL_INTERVAL_MS = 350;
 const DEFAULT_LIVE_MAX_PROTOCELLS = 220;
 const DEFAULT_LIVE_MAX_FOOD_PARTICLES = 120;
-const WALLPAPER_DEFAULT_ENVIRONMENT: EnvironmentVariantId = "cavernVentMap";
+const WALLPAPER_DEFAULT_ENVIRONMENT: EnvironmentVariantId = "classic";
+// Longest real-time gap the sim will catch up on. Longer gaps (tab hidden, wallpaper
+// paused, PC asleep) pause the world instead of fast-forwarding it.
+const SIM_MAX_FRAME_DELTA_MS = 250;
+const DEEP_TIME_DOM_UPDATE_INTERVAL_MS = 500;
 
 type LocalSaveMode = "off" | "auto" | "on";
 
@@ -154,8 +159,9 @@ const wallpaperHudTicks = document.querySelector<HTMLElement>("#wallpaperHudTick
 const wallpaperHudPopulation = document.querySelector<HTMLElement>("#wallpaperHudPopulation");
 const wallpaperHudSpecies = document.querySelector<HTMLElement>("#wallpaperHudSpecies");
 const wallpaperHudRuntime = document.querySelector<HTMLElement>("#wallpaperHudRuntime");
-let simStepAccumulator = 0;
+const simClock = createFixedStepClock(performance.now());
 let lastSimStepsThisFrame = 0;
+let lastDeepTimeDomUpdateAt = 0;
 let latestCloudSnapshot: AbiogenesisRenderSnapshot | null = null;
 let lastCloudSnapshotFetchAt = Number.NEGATIVE_INFINITY;
 let cloudSnapshotInFlight = false;
@@ -775,7 +781,7 @@ async function loadLocalBridgeSimulation(reason: string, quietMissing = false): 
 }
 
 function syncAfterLoadedSimulation(): void {
-  simStepAccumulator = 0;
+  resetFixedStepClock(simClock, performance.now());
   resetDeepTimeFromSimulation();
   renderer.unpinSpyglass();
   ui.syncSpyglassCard();
@@ -1370,7 +1376,7 @@ function resetSimulationFromScratch(): void {
   else console.error("[Abiogenesis save]", clearSaveResult.message, clearSaveResult.error);
   void clearLocalBridgeSave();
   applyRefactoredWorldSize();
-  simStepAccumulator = 0;
+  resetFixedStepClock(simClock, performance.now());
   lastSimStepsThisFrame = 0;
   resetDeepTimeFromSimulation();
   renderer.unpinSpyglass();
@@ -1391,11 +1397,7 @@ function enterWallpaperModeFromUi(): void {
   params.set("lowPower", params.get("lowPower") ?? "true");
   params.set("hud", params.get("hud") ?? "false");
   if (!params.has("environment") && !params.has("env") && !params.has("variant")) {
-    const launchEnvironment =
-      refactoredSim.settings.environmentVariant === "classic"
-        ? WALLPAPER_DEFAULT_ENVIRONMENT
-        : refactoredSim.settings.environmentVariant;
-    params.set("environment", launchEnvironment);
+    params.set("environment", refactoredSim.settings.environmentVariant);
   }
   if (localSaveExplicitlyEnabled && !params.has("localSave")) {
     params.set("localSave", "true");
@@ -1554,9 +1556,12 @@ function formatDeepTimeRate(speed: number): string {
   return `+${speed < 1 ? String(speed) : speed.toFixed(1)} Myr / min`;
 }
 
-function updateDeepTimeClock(simStepsElapsed: number): void {
+function updateDeepTimeClock(simStepsElapsed: number, now: number): void {
   simulationYearsElapsed += (simStepsElapsed / BASE_SIM_TICKS_PER_SECOND) * YEARS_PER_SECOND;
   if (!deepTimeValue) return;
+  // The value accumulates every frame, but the DOM only needs a few updates a second.
+  if (now - lastDeepTimeDomUpdateAt < DEEP_TIME_DOM_UPDATE_INTERVAL_MS) return;
+  lastDeepTimeDomUpdateAt = now;
 
   const yearsBeforePresent = START_YEARS_BEFORE_PRESENT - simulationYearsElapsed;
   deepTimeValue.textContent = formatYearsBeforePresent(yearsBeforePresent);
@@ -1644,28 +1649,28 @@ function canvasPointFromClient(clientX: number, clientY: number): { x: number; y
   };
 }
 
-function runRefactoredSimulationSteps(): number {
+// Steps the sim by real elapsed time (BASE_SIM_TICKS_PER_SECOND x speed), so the
+// world runs at the same rate on 60 Hz, 144 Hz, or a throttled wallpaper host.
+function runRefactoredSimulationSteps(now: number): number {
   if (refactoredSim.settings.paused) {
+    resetFixedStepClock(simClock, now);
     lastSimStepsThisFrame = 0;
     return 0;
   }
 
-  simStepAccumulator += refactoredSim.settings.simulationSpeedMultiplier;
   const maxSteps = Math.max(1, Math.floor(refactoredSim.settings.maxSimStepsPerFrame));
-  let stepsThisFrame = 0;
+  const result = advanceFixedStepClock(simClock, {
+    now,
+    ticksPerSecond: BASE_SIM_TICKS_PER_SECOND,
+    speedMultiplier: refactoredSim.settings.simulationSpeedMultiplier,
+    maxSteps,
+    maxCatchUpSteps: maxSteps * 2,
+    maxFrameDeltaMs: SIM_MAX_FRAME_DELTA_MS,
+    runStep: () => refactoredSim.step(1)
+  });
 
-  while (simStepAccumulator >= 1 && stepsThisFrame < maxSteps) {
-    refactoredSim.step(1);
-    simStepAccumulator -= 1;
-    stepsThisFrame += 1;
-  }
-
-  if (stepsThisFrame >= maxSteps && simStepAccumulator > maxSteps) {
-    simStepAccumulator = maxSteps;
-  }
-
-  lastSimStepsThisFrame = stepsThisFrame;
-  return stepsThisFrame;
+  lastSimStepsThisFrame = result.steps;
+  return result.steps;
 }
 
 function fetchCloudSnapshot(now: number): void {
@@ -1714,13 +1719,19 @@ function loop(now: number): void {
     fetchCloudSnapshot(now);
     pollLiveCommands(now);
     pollLiveRecordingRequests(now);
-    const simSteps = cloudViewerMode ? 0 : runRefactoredSimulationSteps();
-    if (!cloudViewerMode) updateDeepTimeClock(simSteps);
+    const simSteps = cloudViewerMode ? 0 : runRefactoredSimulationSteps(now);
+    if (!cloudViewerMode) updateDeepTimeClock(simSteps, now);
     const wallpaperRenderInterval = 1000 / wallpaperFps;
+    // 1 ms of slack absorbs requestAnimationFrame jitter, so a 30 fps cap on a 60 Hz
+    // display renders every other frame instead of flickering between 20 and 30 fps.
     const shouldRender =
-      !wallpaperMode || lastWallpaperRenderAt === 0 || now - lastWallpaperRenderAt >= wallpaperRenderInterval;
+      !wallpaperMode || lastWallpaperRenderAt === 0 || now - lastWallpaperRenderAt >= wallpaperRenderInterval - 1;
     if (shouldRender) {
-      lastWallpaperRenderAt = now;
+      // Advance on a fixed cadence; resync only after a stall so timing error doesn't accumulate.
+      lastWallpaperRenderAt =
+        lastWallpaperRenderAt === 0 || now - lastWallpaperRenderAt > wallpaperRenderInterval * 2
+          ? now
+          : lastWallpaperRenderAt + wallpaperRenderInterval;
       const snapshot = cloudViewerMode ? latestCloudSnapshot : refactoredSim.getRenderSnapshot();
       if (snapshot && cloudViewerMode) updateDeepTimeClockFromCloud(snapshot);
       if (!snapshot) {

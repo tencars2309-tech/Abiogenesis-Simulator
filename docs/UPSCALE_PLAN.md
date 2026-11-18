@@ -443,7 +443,7 @@ Symbionts show as tinted organelles. Food and detritus are dim teal-green motes 
 | GPU frame | ≤ 4 ms (≤ 8 ms at DPR 1, 30 fps) |
 | Main-thread CPU per frame | ≤ 2 ms (snapshot decode, interpolation, uniform upload) |
 | Worker sim tick @ 2,000 cells | ≤ 3 ms average; env fields ≤ 1 ms; controller ≤ 0.6 ms (every 4th tick) |
-| Sim rate | 30 ticks/s at speed 1× (owner-adjustable 0.25–4×) |
+| Sim rate | 60 ticks/s at speed 1× (owner-adjustable 0.25–4×); matches how the original felt on a 60 Hz display |
 | Allocation | zero per-tick allocations in hot loops (typed arrays, pooled entities) |
 | Memory | steady-state heap ≤ 150 MB; no growth over 72 h |
 | Background throttling | when Lively reports pause or the page is hidden: stop rendering; the sim either pauses (default) or keeps going at a low tick rate (token) |
@@ -477,6 +477,7 @@ Symbionts show as tinted organelles. Food and detritus are dim teal-green motes 
   1. Port the missing type fields from `archive/spitsmith/state-SPITsmith.ts` (`randomSeed`, `randomState`, `runtime: AbiogenesisRuntimeState`, `preyConsumedTotal`, `eatenByTotal`, `compacted`).
   2. Replace `withSeededRandom` and the global `Math.random` swap with an explicit non-allocating PRNG object (mulberry32 or sfc32) threaded through call sites.
   3. Fix the failing save round-trip test.
+- **Done (2026-11-17, `99469b5`).** As built, the RNG is a module-scoped seeded source (`src/runtime/rng.ts`, `random()` / `withRandomSource()`), not an argument threaded through 88 call sites. Same seeded sequence, no global mutation, no per-call allocation. New sim code should still prefer passing `rng` explicitly. The newer `taxonomy.ts` from the SPITsmith fork was adopted because the tests and `sim.ts` already depended on it.
 - **Accept:** `tsc` has 0 errors, all core tests pass, `npm run build` succeeds, and the same seed gives an identical state after 1,000 ticks (new test).
 
 **WP-02 Classic wallpaper and real-time stepping** · S · sonnet · After: WP-00
@@ -484,10 +485,10 @@ Symbionts show as tinted organelles. Food and detritus are dim teal-green motes 
 - **Steps:**
   1. Set `WALLPAPER_DEFAULT_ENVIRONMENT = "classic"`.
   2. Remove the classic → cavern swap at `main.ts:1395`.
-  3. Drive `runRefactoredSimulationSteps` with `advanceFixedStepClock` (30 ticks/s × speed multiplier).
+  3. Drive `runRefactoredSimulationSteps` with `advanceFixedStepClock` (60 ticks/s × speed multiplier; the existing `BASE_SIM_TICKS_PER_SECOND`).
   4. Fix the render fps cap to `last += interval`.
   5. Stop per-frame DOM writes for hidden elements.
-  6. Migrate saved `simulationSpeedMultiplier: 0.5` → 1 once, behind a save-version bump.
+  6. ~~Migrate saved `simulationSpeedMultiplier: 0.5` → 1.~~ Dropped: speed is the owner's slider choice, so it isn't changed silently.
 - **Accept:** tick rate is within 5% at 60 and 144 Hz (manual or harness check), and wallpaper mode opens classic.
 
 **WP-03 Headless evolution harness** · M · sonnet · After: WP-01
@@ -538,15 +539,36 @@ Symbionts show as tinted organelles. Food and detritus are dim teal-green motes 
   - `dist/wallpaper.html` opened via `file://` runs with no server.
   - State survives a reload.
 
-**WP-13 Performance cleanup in sim hot paths** · M · sonnet · After: WP-01, WP-05
-- **Files:** `sim.ts` (non-flow functions only), `taxonomy.ts`.
-- **Spec:**
-  - Precompute habitat-zone and vent-lift lookups into grids.
+**WP-13 Flow and food hot paths, bit-exact** · L · opus · After: WP-01, WP-05 · **FIRST job of Phase 1 (owner priority)**
+- **Files:** `sim.ts` (flow and food functions only), new `src/abiogenesis/flowCache.ts`.
+- **Measured baseline (2026-11-17, classic, 1280×720, no cells, ~1,500 food particles):** 11.8 ms/tick total.
+  - `updateFlowField`: 8.0 ms/tick averaged. It runs every 3 ticks, so about 24 ms per update for 8,400 grid points (~3 µs per point).
+  - `updateFood`: 2.8 ms/tick.
+  - Everything else: ~1 ms.
+  - At 60 ticks/s this is ~70% of a core on the main thread, which is why classic renders at single-digit fps.
+- **The rule: same math, computed less often.** Every value must come from the identical floating-point expression in the identical order, just evaluated once instead of per point or per tick. The golden test (WP-05) must stay byte-identical. Interpolated lookup grids that *approximate* the math are not allowed: they would change the flow the owner loves.
+- **Hoist per update (per vent / per frame):**
+  - `ventSpec`, `effectiveActivity`, `ventFlowScale`, `ventMouthX`, `plumeRiseFraction`
+  - `swellPhase`, eddy `phase`/`pulse`
+  - the `Math.sin(frame * …)` terms that depend only on frame
+- **Hoist per row / per column:**
+  - every term of `updateFlowField` and `ambientCurrent` that depends only on `ny` (or `y`) or only on `nx` (or `x`), e.g. `bottomFactor`, `swellWave`, `crossCurrent`, `Math.sin(frame*0.009 + y*0.012)`.
+  - For each vent, the row-only values `rise`, `t`, the `continue` test and `(1 - t) ** (...)`.
+- **Precompute static per-point geometry once per world size** (in `flowCache.ts`, rebuilt on resize):
+  - For every flow point, the list of `TERRAIN_FEATURES` with `influence ≥ 0.015`, with its `localX`, `localY`, `influence` and the type-specific static exp (wake, basin, channel, pocket).
+  - The same for `EDDY_ZONES` (`localX`, `localY`, `distanceSq ≤ 3.8`, `influence`).
+  - Only the time-varying factors (eddy-type spin, `pulse`) are computed per update.
+- **Food path:** bucket `DEFAULT_HABITAT_ZONES`, `EDDY_ZONES` (for `addDirectSwellFlow`) and vents (for `estimateVentLift`) into a coarse spatial grid of candidate lists. A particle tests only zones whose radius can reach it; the per-zone math is unchanged and runs in the same order, so results are bit-identical.
+- **Non-allocating:** the `FlowSample` returns in hot loops become out-parameters or scratch objects. `createEmitterFlowInfluences` reuses its array.
+- **Also:**
   - `ensure*` checks run on load only.
-  - Reuse arrays instead of `filter` each tick.
-  - Make the flow-field update non-allocating *without changing its math*.
+  - Reuse arrays instead of per-tick `filter`.
   - Cap history and relationship maps.
-- **Accept:** golden flow test unchanged; tick time at 1,000 cells improves ≥ 2× (harness timing).
+- **Accept:**
+  - Golden flow test passes with `--soak` (all 3,000 ticks, byte-identical).
+  - Profile (the same harness used for the baseline) shows `updateFlowField` ≤ 1.5 ms/tick averaged and `updateFood` ≤ 1.2 ms/tick.
+  - Total ≤ 4 ms/tick with no cells.
+  - Once it's fast, raise the everyday golden run from 500 back to 3,000 ticks.
 
 ### Phase 2 — Cores (single Opus lead; can overlap with the end of Phase 1)
 
@@ -671,7 +693,8 @@ The owner's swarm harness (see the `ctc-swarm` skill) is wired to the Court Mind
 | Wave | Jobs | Who |
 |---|---|---|
 | 0 | WP-00 → (WP-01 ‖ WP-02) → (WP-03 ‖ WP-04 ‖ WP-05) | swarm, small |
-| 1 | WP-10, WP-11, WP-12, WP-13 | swarm (WP-11 on opus) |
+| 1a | **WP-13 first** (flow and food hot paths), then **WP-11** (sim worker) | Opus; owner priority |
+| 1b | WP-10, WP-12 | swarm; WP-10 touches `sim.ts` imports, so merge it after WP-13 |
 | Cores | WP-20, WP-30, WP-40 | **single Opus lead**, sequentially or as 3 focused sessions |
 | 2 | WP-41–44, WP-31, WP-32, WP-50–56, WP-48, WP-60 | swarm, about 14 parallel jobs |
 | B | WP-45 → WP-46 | Opus |
@@ -687,7 +710,7 @@ The owner's swarm harness (see the `ctc-swarm` skill) is wired to the Court Mind
 |---|---|
 | Biology changes alter how flow "feels" | Golden flow test; biology only adds forces through flagella and controller, never flow. |
 | Evolution plateaus (the classic open-endedness problem) | Coevolution (predators, parasites), environmental forcing, niche construction (O, mats), duplication-driven genome growth, and the abiogenesis trickle. Measure turnover in the harness. |
-| Too few generations to see anything | 30 ticks/s at 1×; owner speed control; the optional cloud runner keeps evolving 24/7 (existing `server/cloud-runner.ts`; later phase). |
+| Too few generations to see anything | 60 ticks/s at 1×; owner speed control; the optional cloud runner keeps evolving 24/7 (existing `server/cloud-runner.ts`; later phase). |
 | Small cells (owner's 50% choice) look like noise | Shader detail with DPR-aware LOD; the trails and halo make motion legible; guild colours make the ecology readable. |
 | Worker plus codec is a big refactor | An adapter keeps the old renderer and lab mode working throughout; the codec is versioned and extensible. |
 | Swarm merge conflicts in `sim.ts` | One-function-per-job ownership and explicit merge order (section 9). |
