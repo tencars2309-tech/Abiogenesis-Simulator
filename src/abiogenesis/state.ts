@@ -667,6 +667,8 @@ export type AbiogenesisRenderSnapshot = {
   time?: number;
   species?: Record<SpeciesId, SpeciesRecord>;
   historyEvents?: TankHistoryEvent[];
+  /** WP-11: in worker mode, the packed snapshot view (runtime SnapshotView) for extension sections such as bio.* and env.*. */
+  codec?: { find(name: string): ArrayLike<number> | null; snapshot: { ext?: Record<string, unknown> } };
   /** WP-48: latest milestones for captions (newest last). */
   milestones?: MilestoneRecord[];
   dominantSpeciesId?: SpeciesId;

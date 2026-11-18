@@ -179,6 +179,8 @@ class WorkerSimHost implements WallpaperSimHandle {
     this.perfFrames += 1;
     this.perfHostMs += finishedAt - startedAt;
     this.updatePerf(finishedAt);
+    // Extension sections (bio.*, env.*) are read straight from the packed view.
+    this.decoder.result.codec = current;
     return this.decoder.result;
   }
 
