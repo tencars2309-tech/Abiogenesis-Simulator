@@ -7,6 +7,8 @@ import {
 } from "../src/abiogenesis/fixedStepClock";
 import { canPredatorEat, predationSuccessChance } from "../src/abiogenesis/features";
 import { keyDistance, transferGene } from "../src/abiogenesis/bio/genome";
+import { SnapshotEncoder, SnapshotView, getRegisteredSnapshotExtensions } from "../src/runtime/snapshotCodec";
+import "../src/runtime/snapshotExtensions";
 import {
   CONTROLLER_INPUTS,
   CONTROLLER_WEIGHT_COUNT,
@@ -584,6 +586,21 @@ test("colonies: sticky daughters stay together and a colony is a bigger target (
   const lone = { ...members[1], colonyId: undefined, colonySize: 1 };
   assert.ok(canPredatorEat(predator, lone), "a lone cell is fair game");
   assert.ok(!canPredatorEat(predator, members[1]), "the same cell inside a colony is too big to engulf");
+});
+
+test("codec extensions carry biology and chemistry to the renderer", () => {
+  const sim = new AbiogenesisSim(lightweightSettings({ abiogenesisRate: 0 }), 11);
+  sim.applyCommand({ type: "seedProtocells", count: 5, x: 300, y: 150 });
+  for (let tick = 0; tick < 20; tick += 1) sim.step(1);
+  const encoder = new SnapshotEncoder(getRegisteredSnapshotExtensions());
+  const { snapshot } = encoder.encode(sim.getRenderSnapshot(), { source: sim, tick: sim.state.elapsedTicks });
+  const view = new SnapshotView(snapshot);
+  const guild = view.find("bio.guild");
+  assert.ok(guild && guild.length === sim.state.protocells.length, "one guild per cell");
+  const enzymes = view.find("bio.enzymes") as Uint8Array;
+  assert.equal(enzymes[0], 255, "founders graze at full efficiency");
+  const oxygen = view.find("env.O");
+  assert.ok(oxygen && oxygen.length === sim.envFields.width * sim.envFields.height, "oxygen grid travels as bytes");
 });
 
 test("the same seed produces an identical world without touching Math.random", () => {

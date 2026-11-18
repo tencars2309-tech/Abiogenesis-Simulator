@@ -4,4 +4,5 @@
 // snapshot, e.g. "env.*" chemistry grids (WP-30) or "bio.*" per-cell phenotype
 // data (WP-40+). Add ONE import line per job; keep the registering module in the
 // job's own folder.
+import "./extensions/bioEnvSnapshot";
 export {};
