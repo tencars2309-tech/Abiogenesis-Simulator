@@ -940,6 +940,7 @@ export class Renderer {
     return {
       environmentVariant: "classic",
       metabolicSizeExponent: 2.25,
+      divisionSizeExponent: 2,
       abiogenesisRate: 0,
       populationSoftCap: 2500,
       crowdingCostStrength: 1.5,

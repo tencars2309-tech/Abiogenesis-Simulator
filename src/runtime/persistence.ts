@@ -91,6 +91,10 @@ export class WallpaperPersistence {
     if (candidates.length === 0) {
       const legacy = readLocal(LATEST_SAVE_KEY);
       if (legacy) candidates.push({ slot: "current", medium: "legacy", json: legacy, savedAt: 0 });
+      // WP-60: a world baked into the page at build time (pack-lively --seed-save)
+      // starts the first run when nothing else is stored, e.g. the owner's lab world.
+      const seeded = readEmbeddedSeedSave();
+      if (seeded) candidates.push({ slot: "current", medium: "legacy", json: seeded, savedAt: 0 });
     }
     return candidates;
   }
@@ -268,5 +272,16 @@ function readLocalMeta(): LocalMeta {
     return parsed && typeof parsed === "object" ? (parsed as LocalMeta) : {};
   } catch {
     return {};
+  }
+}
+
+/** WP-60: save JSON embedded by `build-wallpaper --seed-save` in <script id="abiogenesis-seed-save">. */
+function readEmbeddedSeedSave(): string | null {
+  try {
+    const element = typeof document !== "undefined" ? document.getElementById("abiogenesis-seed-save") : null;
+    const text = element?.textContent?.trim();
+    return text ? text : null;
+  } catch {
+    return null;
   }
 }

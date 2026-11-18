@@ -136,6 +136,8 @@ export type AbiogenesisSettings = {
   baseMutationRate: number;
   /** WP-40: base metabolism scales as (baseSize / founder size) ^ this (volume^0.75 ≈ radius^2.25). */
   metabolicSizeExponent: number;
+  /** WP-70: division threshold scales as (baseSize / founder size) ^ this (biomass to copy). */
+  divisionSizeExponent: number;
   /** WP-44: expected spontaneous protocell origins per tick in vent pores (0 = off). */
   abiogenesisRate: number;
   /** WP-44: population where crowding stress starts to bite (smooth, not a hard cap). */

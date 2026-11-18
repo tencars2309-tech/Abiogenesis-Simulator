@@ -1,0 +1,68 @@
+{
+  "glow": {
+    "type": "slider",
+    "value": 38,
+    "text": "Glow",
+    "min": 0,
+    "max": 100,
+    "step": 1
+  },
+  "saturation": {
+    "type": "slider",
+    "value": 100,
+    "text": "Colour saturation",
+    "min": 0,
+    "max": 100,
+    "step": 1
+  },
+  "trails": {
+    "type": "slider",
+    "value": 83,
+    "text": "Motion trails",
+    "min": 0,
+    "max": 100,
+    "step": 1
+  },
+  "simSpeed": {
+    "type": "slider",
+    "value": 1,
+    "text": "Evolution speed (x)",
+    "min": 0.25,
+    "max": 4,
+    "step": 0.25
+  },
+  "fps": {
+    "type": "slider",
+    "value": 30,
+    "text": "Frame rate cap",
+    "min": 10,
+    "max": 60,
+    "step": 5
+  },
+  "dayNight": {
+    "type": "dropdown",
+    "value": 0,
+    "text": "Daylight",
+    "items": ["Follow my clock", "Fast sim days", "Always day"]
+  },
+  "calmZone": {
+    "type": "checkbox",
+    "value": true,
+    "text": "Keep the desktop-icon side calm"
+  },
+  "captions": {
+    "type": "checkbox",
+    "value": true,
+    "text": "Milestone captions"
+  },
+  "readout": {
+    "type": "checkbox",
+    "value": false,
+    "text": "Deep-time readout"
+  },
+  "lowPower": {
+    "type": "checkbox",
+    "value": false,
+    "text": "Low power (battery)"
+  }
+}

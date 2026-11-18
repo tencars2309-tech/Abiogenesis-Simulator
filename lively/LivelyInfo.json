@@ -1,0 +1,14 @@
+{
+  "AppVersion": "1.0.0.0",
+  "Title": "Abyss",
+  "Thumbnail": "thumbnail.png",
+  "Preview": "thumbnail.png",
+  "Desc": "A living deep-sea vent ecosystem. Single cells evolve from a real genome under real ecological pressures: chemistry, predators, parasites, colonies and deep time.",
+  "Author": "Living Wallpaper Lab",
+  "License": "",
+  "Contact": "",
+  "Type": 1,
+  "FileName": "index.html",
+  "Arguments": null,
+  "IsAbsolutePath": false
+}

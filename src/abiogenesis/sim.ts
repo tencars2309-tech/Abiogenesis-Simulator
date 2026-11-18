@@ -160,6 +160,7 @@ const DEFAULT_SETTINGS: AbiogenesisSettings = {
   evolutionaryJumpRate: 0.008,
   baseMutationRate: 0.18,
   metabolicSizeExponent: 2.25,
+  divisionSizeExponent: 2,
   abiogenesisRate: 1 / 4000,
   populationSoftCap: 2500,
   crowdingCostStrength: 1.5,
@@ -4339,6 +4340,7 @@ function normalizeLoadedSettings(input: unknown): AbiogenesisSettings {
   settings.maxLyticBreachLevel = Math.round(finiteNumber(settings.maxLyticBreachLevel, DEFAULT_SETTINGS.maxLyticBreachLevel, 1, 100));
   settings.maxParasiteLevel = Math.round(finiteNumber(settings.maxParasiteLevel, DEFAULT_SETTINGS.maxParasiteLevel, 0, 100));
   settings.metabolicSizeExponent = finiteNumber(settings.metabolicSizeExponent, DEFAULT_SETTINGS.metabolicSizeExponent, 0, 4);
+  settings.divisionSizeExponent = finiteNumber(settings.divisionSizeExponent, DEFAULT_SETTINGS.divisionSizeExponent, 0, 4);
   settings.abiogenesisRate = finiteNumber(settings.abiogenesisRate, DEFAULT_SETTINGS.abiogenesisRate, 0, 1);
   settings.populationSoftCap = finiteNumber(settings.populationSoftCap, DEFAULT_SETTINGS.populationSoftCap, 50, 100_000);
   settings.crowdingCostStrength = finiteNumber(settings.crowdingCostStrength, DEFAULT_SETTINGS.crowdingCostStrength, 0, 20);
@@ -5765,7 +5767,9 @@ function divisionEnergyRequirementFor(cell: Protocell, settings: AbiogenesisSett
   const baseRequirement =
     settings.minEnergyToDivide *
     predatorDivisionMultiplierFor(cell, settings) *
-    (cell.morphology.divisionCostMultiplier ?? 1);
+    (cell.morphology.divisionCostMultiplier ?? 1) *
+    // WP-70: a bigger body is more biomass to copy, so it divides later (r/K trade-off).
+    Math.pow(Math.max(0.1, cell.baseSize) / FOUNDER_SIZE, settings.divisionSizeExponent ?? 0);
   return baseRequirement + armsRaceDivisionSurchargeFor(cell, settings) + parasitismDivisionSurchargeFor(cell, settings);
 }
 

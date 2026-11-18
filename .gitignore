@@ -35,3 +35,4 @@ cloudflared.exe
 Thumbs.db
 .vscode/
 .idea/
+dist-lively/

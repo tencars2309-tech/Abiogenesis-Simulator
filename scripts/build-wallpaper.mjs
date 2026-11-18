@@ -9,6 +9,11 @@ import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 
 const projectRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
+// --seed-save <path>: bake a save file in as the world for the first run (when the
+// wallpaper's own storage is empty). Lets Lively start from your lab world, which a
+// file:// page cannot otherwise read (WP-60).
+const seedSaveArg = process.argv.indexOf("--seed-save");
+const seedSavePath = seedSaveArg >= 0 ? process.argv[seedSaveArg + 1] : undefined;
 const outDir = join(projectRoot, "dist-wallpaper");
 const outFile = join(outDir, "index.html");
 
@@ -62,10 +67,18 @@ if (!moduleScript.test(template)) throw new Error("wallpaper.html has no module 
 const safeJs = js.replace(/<\/(script)/gi, "<\\/$1").replace(/<!--/g, "<\\!--");
 const safeCss = css.replace(/<\/(style)/gi, "<\\/$1");
 
+let seedSaveTag = "";
+if (seedSavePath) {
+  const seedJson = await readFile(resolve(seedSavePath), "utf8");
+  JSON.parse(seedJson); // fail fast on a bad file
+  seedSaveTag = `\n  <script type="application/json" id="abiogenesis-seed-save">${seedJson.replace(/<\//g, "<\\/")}</script>`;
+  console.log(`Baked starting world from ${seedSavePath} (${(Buffer.byteLength(seedJson) / 1024).toFixed(1)} KiB)`);
+}
+
 const html = template
   .replace(devComment, "")
   .replace(moduleScript, () => `\n    <style>${safeCss}</style>`)
-  .replace(/<\/body>/i, () => `  <script>${safeJs}</script>\n  </body>`);
+  .replace(/<\/body>/i, () => `${seedSaveTag}\n  <script>${safeJs}</script>\n  </body>`);
 
 await mkdir(outDir, { recursive: true });
 await writeFile(outFile, html, "utf8");
