@@ -445,6 +445,7 @@ export function fillBioInputs(snapshot: AbiogenesisRenderSnapshot, out: FrameInp
     const colonySize = codec.find("bio.colonySize");
     const thrust = codec.find("bio.thrust");
     const symbionts = codec.find("bio.symbionts");
+    const symbiontGuild = codec.find("bio.symbiontGuild");
     const hasEnzymes = !!enzymes && enzymes.length >= n * BIO_PATHWAYS;
     for (let i = 0; i < n; i += 1) {
       const g = guild[i] < BIO_PATHWAYS ? guild[i] : 0;
@@ -457,7 +458,8 @@ export function fillBioInputs(snapshot: AbiogenesisRenderSnapshot, out: FrameInp
       out.cellThrust[i] = t < -1 ? -1 : t > 1 ? 1 : t;
       out.cellHasController[i] = t !== 0 ? 1 : 0;
       out.cellSymbionts[i] = symbionts && symbionts.length > i ? symbionts[i] : 0;
-      out.cellSymbiontGuild[i] = UNKNOWN_GUILD;
+      const symGuild = symbiontGuild && symbiontGuild.length > i ? symbiontGuild[i] : 255;
+      out.cellSymbiontGuild[i] = symGuild < BIO_PATHWAYS ? symGuild : UNKNOWN_GUILD;
     }
     out.bioSource = "codec";
     return;
@@ -491,7 +493,10 @@ export function fillBioInputs(snapshot: AbiogenesisRenderSnapshot, out: FrameInp
     let symGuild = UNKNOWN_GUILD;
     const first = symCount > 0 ? symbionts![0] : null;
     if (first) {
-      if (typeof first.guild === "number" && first.guild >= 0 && first.guild < BIO_PATHWAYS) symGuild = first.guild;
+      // The sim's Symbiont records the pathway it contributes (WP-46).
+      const pathway = (first as { pathway?: number }).pathway;
+      if (typeof pathway === "number" && pathway >= 0 && pathway < BIO_PATHWAYS) symGuild = pathway;
+      else if (typeof first.guild === "number" && first.guild >= 0 && first.guild < BIO_PATHWAYS) symGuild = first.guild;
       else if (first.enzymes && first.enzymes.length > 0) symGuild = argmaxPathway(first.enzymes, 0);
     }
     out.cellSymbiontGuild[i] = symGuild;

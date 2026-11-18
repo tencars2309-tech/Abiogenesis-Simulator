@@ -8,6 +8,7 @@
 //            colonySize u8   members in that colony (capped at 255)
 //            thrust     i8   controller thrust output, -127..127 (0 without a controller)
 //            symbionts  u8   number of endosymbionts (WP-46)
+//            symbiontGuild u8 pathway of the first symbiont (255 = none)
 // "env.*"  chemistry grids as bytes at flow-grid resolution: T, R, O, C
 //          (q = value / scale * 255; scales in snapshot.ext.env.scales).
 
@@ -27,7 +28,8 @@ registerSnapshotExtension({
       { name: "colony", type: "u32", count },
       { name: "colonySize", type: "u8", count },
       { name: "thrust", type: "i8", count },
-      { name: "symbionts", type: "u8", count }
+      { name: "symbionts", type: "u8", count },
+      { name: "symbiontGuild", type: "u8", count }
     ];
   },
   write(ctx, out) {
@@ -37,6 +39,7 @@ registerSnapshotExtension({
     const colonySize = out.colonySize as Uint8Array;
     const thrust = out.thrust as Int8Array;
     const symbionts = out.symbionts as Uint8Array;
+    const symbiontGuild = out.symbiontGuild as Uint8Array;
     ctx.cells.forEach((cell, index) => {
       const efficiencies = cell.enzymes ?? [1, 0, 0, 0, 0];
       let best = 0;
@@ -50,7 +53,8 @@ registerSnapshotExtension({
       colonySize[index] = Math.min(255, cell.colonySize ?? 1);
       const ctl = cell.ctl;
       thrust[index] = ctl ? Math.max(-127, Math.min(127, Math.round((ctl[6] ?? 0) * 127))) : 0;
-      symbionts[index] = Math.min(255, (cell as { symbionts?: unknown[] }).symbionts?.length ?? 0);
+      symbionts[index] = Math.min(255, cell.symbionts?.length ?? 0);
+      symbiontGuild[index] = cell.symbionts?.length ? Math.max(0, Math.min(4, Math.floor(cell.symbionts[0].pathway))) : 255;
     });
     return undefined;
   }
