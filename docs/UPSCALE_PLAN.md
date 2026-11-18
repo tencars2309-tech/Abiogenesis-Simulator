@@ -569,6 +569,34 @@ Symbionts show as tinted organelles. Food and detritus are dim teal-green motes 
   - Profile (the same harness used for the baseline) shows `updateFlowField` ≤ 1.5 ms/tick averaged and `updateFood` ≤ 1.2 ms/tick.
   - Total ≤ 4 ms/tick with no cells.
   - Once it's fast, raise the everyday golden run from 500 back to 3,000 ticks.
+- **Done (2026-11-17).**
+  - **As built:**
+    - `src/abiogenesis/flowCache.ts` holds the static terrain/eddy operation lists and the `CircleBuckets` helper.
+    - `updateFlowField` hoists per update/row/column/vent and pre-filters vents and emitters per row.
+    - Habitat zones and the `addDirectSwellFlow` eddies use circle buckets.
+    - `addDirectSwellFlow` memoizes its frame-only terms.
+    - Vent lift is prepared once per `updateFood`.
+  - **Verification:**
+    - The golden test passes for all 3,000 ticks, byte-identical (everyday suite now runs the full 3,000).
+    - An A/B harness against the previous commit compared the **entire world state** with cells across classic (two sizes, with a volcanic event), deep-sea, strata and cavern. All identical.
+  - **Results:**
+    - Classic, no cells: 11.8 → **3.98 ms/tick**.
+    - Flow: 8.0 → **1.37 ms**. Met.
+    - Food: 2.8 → **1.78 ms**. Missed the 1.2 target. What remains is mostly `substrateSurfaceY` (10 `exp` + 4 trig per call) and per-particle trig, which can't be cached exactly.
+    - Golden test: 51 s → 15 s.
+
+**WP-14 Protocell hot path** · M · opus · After: WP-13 · (new, found while profiling WP-13)
+- A crowded world (seed 1 at tick 20k, 4,010 cells) costs 22 ms/tick, and `updateProtocells` is 15 ms of it (~3.8 µs per cell).
+- **Hot spots:**
+  - each cell's `sampleFlow` (swell, habitat, floor, same as food)
+  - `ensureEnergyFields`, which runs and allocates on every cell every tick (6.9%)
+  - `absorbFood`, `absorbDeposit`, `cellMetabolicCost`.
+- **Bit-exact first:**
+  - Run `ensure*` on load only.
+  - Reuse scratch objects.
+  - Share per-tick contexts.
+- **Then, separately and with owner sign-off,** consider a smooth population soft cap (WP-44) so the wallpaper can't drift into a 4,000-cell world that costs most of a core.
+- **Accept:** A/B identical to the previous commit; crowded-world tick ≤ 10 ms.
 
 ### Phase 2 — Cores (single Opus lead; can overlap with the end of Phase 1)
 

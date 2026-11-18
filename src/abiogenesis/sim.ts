@@ -16,6 +16,19 @@ import {
 import { SpatialGrid } from "./spatialGrid";
 import { mulberry32Next, mulberry32Value, random, withRandomSource } from "../runtime/rng";
 import {
+  EDDY_OP_STRIDE,
+  TERRAIN_OP_CHANNEL,
+  TERRAIN_OP_STATIC,
+  TERRAIN_OP_STATIC_WAKE,
+  TERRAIN_OP_STRIDE,
+  buildCircleBuckets,
+  buildStaticFlowGeometry,
+  circleBucketIndex,
+  staticFlowGeometryKey,
+  type CircleBuckets,
+  type StaticFlowGeometry
+} from "./flowCache";
+import {
   DEEP_SEA_VENT_VISUALS,
   type EnvironmentBottomSeepSpec,
   type EnvironmentFoodEmitterSpec,
@@ -518,6 +531,14 @@ export class AbiogenesisSim {
   private flowFieldUpdateAccumulator = 0;
   private flowFieldNeedsRefresh = true;
   private loggedImageSourceMapping = false;
+  private staticFlowGeometry: StaticFlowGeometry | null = null;
+  private ventLiftY = new Float64Array(0);
+  private ventLiftMouthX = new Float64Array(0);
+  private ventLiftDirection = new Float64Array(0);
+  private ventLiftRadiusSpread = new Float64Array(0);
+  private ventLiftActivity = new Float64Array(0);
+  private ventLiftJet = new Float64Array(0);
+  private ventLiftFlowScale = 1;
   private readonly randomSource = (): number => this.nextRandom();
 
   constructor(options: Partial<AbiogenesisSettings> = {}, randomSeed = createSimulationRandomSeed()) {
@@ -1269,7 +1290,12 @@ export class AbiogenesisSim {
     this.flowFieldUpdateAccumulator = 0;
   }
 
-  private updateFlowField(dt: number): void {
+  // WP-13: same math as the original per-point loop (see git history before
+  // commit "Make classic flow and food physics fast"), evaluated once per update,
+  // row, column or world size instead of at every grid point. Every expression
+  // keeps its exact operand order; tests/golden-flow.ts proves bit-identity.
+  // Do not "simplify" arithmetic here: reordering changes floating-point results.
+  private updateFlowField(_dt: number): void {
     const field = this.state.flowField;
     const width = this.settings.worldWidth;
     const height = this.settings.worldHeight;
@@ -1279,62 +1305,207 @@ export class AbiogenesisSim {
     const bottomFlowScale = strataMap ? 0.92 : 1;
     const plumeFlowScale = strataMap ? 0.58 : 1;
     const plumeSwirlScale = strataMap ? 0.78 : 1;
-    const time = frame * 0.004;
+    const oceanSwell = this.settings.oceanSwell;
+    const bottomCurrentStrength = this.settings.bottomCurrentStrength;
     const emitterInfluences = this.createEmitterFlowInfluences();
     const imageMappedEnvironment = usesImageMappedEnvironment(this.settings);
-    const terrainFlowFeatures = imageMappedEnvironment ? undefined : prepareTerrainFlowFeatures(width, height);
+    const geometry = this.staticFlowGeometryFor(field.width, field.height, width, height, !imageMappedEnvironment);
+    const gridWidth = field.width;
+    const gridHeight = field.height;
 
-    for (let gy = 0; gy < field.height; gy += 1) {
-      for (let gx = 0; gx < field.width; gx += 1) {
-        const index = gy * field.width + gx;
-        const x = (gx / Math.max(1, field.width - 1)) * width;
-        const y = (gy / Math.max(1, field.height - 1)) * height;
-        const nx = x / Math.max(1, width);
-        const ny = y / Math.max(1, height);
-        const bottomFactor = smoothstep(0.55, 0.95, ny);
-        const swellPhase = frame * (0.0038 + this.settings.oceanSwell * 0.0042);
-        const swellWave = Math.sin(swellPhase + frame * 0.0025 + ny * 2.4);
-        const crossCurrent = swellWave * this.settings.oceanSwell * (0.012 + Math.sin(ny * Math.PI) * 0.034);
-        const ambient = ambientCurrent(x, y, width, height, frame, this.settings.oceanSwell, swellPhase);
+    // ---- Per-update constants -------------------------------------------------
+    const swellPhase = frame * (0.0038 + oceanSwell * 0.0042);
+    const bottomSwayBase = Math.sin(frame * 0.001 + swellPhase * 0.7) * oceanSwell * bottomCurrentStrength * 0.034;
+    // ambientCurrent(): time and phase (= swellPhase) are per update.
+    const ambientTime = frame * 0.004;
+    const verticalSwayAmplitude = 0.0014 + oceanSwell * 0.0018;
+    const basinReturnAmplitude = 0.0022 + oceanSwell * 0.004;
+
+    // ---- Per-column terms ----------------------------------------------------
+    const colBottomDrift = new Float64Array(gridWidth);
+    const colSwellCos = new Float64Array(gridWidth);
+    const colEdgeLift = new Float64Array(gridWidth);
+    const colAmbientB = new Float64Array(gridWidth);
+    const colAmbientSway = new Float64Array(gridWidth);
+    const colAmbientBasin = new Float64Array(gridWidth);
+    const colAmbientVy = new Float64Array(gridWidth);
+    for (let gx = 0; gx < gridWidth; gx += 1) {
+      const nx = geometry.nxs[gx];
+      colBottomDrift[gx] = (0.5 - nx) * 0.015 * bottomCurrentStrength * bottomFlowScale;
+      colSwellCos[gx] = Math.cos(swellPhase * 0.8 + frame * 0.0017 + nx * 5.2) * oceanSwell;
+      colEdgeLift[gx] = (Math.max(0, 0.09 - nx) / 0.09 + Math.max(0, nx - 0.91) / 0.09) * 0.011 * openWaterFlowScale;
+      colAmbientB[gx] = Math.sin(ambientTime * 0.63 + nx * 7.1) * 0.0018;
+      colAmbientSway[gx] = ambientTime * 0.78 + nx * 5.6;
+      colAmbientBasin[gx] = Math.sin(ambientTime * 0.9 + nx * 8.5 + swellPhase) * basinReturnAmplitude;
+      colAmbientVy[gx] = Math.sin(ambientTime * 0.52 + nx * 3.8) * 0.0008;
+    }
+
+    // ---- Per-vent constants --------------------------------------------------
+    const vents = this.state.vents;
+    const ventCount = vents.length;
+    const outputFlow = ventFlowScale(this.settings.ventOutput);
+    const plumeRiseFraction = strataMap ? 0.36 : 0.62;
+    const plumeEdgeKick = 0.0055 + this.settings.ventOutput * 0.0009;
+    const ventMouthXs = new Float64Array(ventCount);
+    const ventActivity = new Float64Array(ventCount);
+    const ventDirection = new Float64Array(ventCount);
+    const ventRadiusSpread = new Float64Array(ventCount);
+    const ventSpread = new Float64Array(ventCount);
+    const ventPowExponent = new Float64Array(ventCount);
+    const ventSideKick = new Float64Array(ventCount);
+    const ventLift = new Float64Array(ventCount);
+    const ventEdgeLift = new Float64Array(ventCount);
+    for (let v = 0; v < ventCount; v += 1) {
+      const vent = vents[v];
+      const visual = this.ventSpec(vent.id - 1);
+      const activity = effectiveActivity(vent);
+      ventMouthXs[v] = ventMouthX(vent, this.settings.worldWidth, this.ventSpecs, this.settings);
+      ventActivity[v] = activity;
+      ventDirection[v] = visual.direction;
+      ventRadiusSpread[v] = visual.radius * visual.spread * 1.45;
+      ventSpread[v] = visual.spread;
+      ventPowExponent[v] = 1.1 + visual.spread * 0.22;
+      ventSideKick[v] = visual.direction * 0.016 * activity * outputFlow;
+      ventLift[v] = (strataMap ? 0.014 : 0.024) * visual.jet * activity * outputFlow;
+      ventEdgeLift[v] = 0.003 * activity;
+    }
+    // Per-row plume geometry for the vents whose plume reaches that row.
+    const rowVentIndex = new Int32Array(ventCount);
+    const rowAxisX = new Float64Array(ventCount);
+    const rowSpreadSq = new Float64Array(ventCount);
+    const rowSpread = new Float64Array(ventCount);
+    const rowPow = new Float64Array(ventCount);
+    const rowSwirlBase = new Float64Array(ventCount);
+
+    // ---- Per-emitter constants -----------------------------------------------
+    const emitterCount = emitterInfluences.length;
+    const emitterDirX = new Float64Array(emitterCount);
+    const emitterDirY = new Float64Array(emitterCount);
+    const emitterSway = new Float64Array(emitterCount);
+    const emitterSeep = new Uint8Array(emitterCount);
+    for (let e = 0; e < emitterCount; e += 1) {
+      const emitter = emitterInfluences[e];
+      emitterDirX[e] = emitter.dirX * 0.018;
+      emitterDirY[e] = emitter.dirY * 0.018;
+      emitterSway[e] = Math.sin(frame * 0.008 + emitter.sideSway) * 0.003;
+      emitterSeep[e] =
+        emitter.kind === "baseCrack" ||
+        emitter.kind === "diffuseSeep" ||
+        emitter.kind === "crackSeep" ||
+        emitter.kind === "diffuseSeepBand" ||
+        emitter.kind === "microSeep"
+          ? 1
+          : 0;
+    }
+    const rowEmitters = new Int32Array(emitterCount);
+
+    // ---- Per-update terrain and eddy dynamics (classic only) -----------------
+    const terrainChannelX = new Float64Array(TERRAIN_FEATURES.length);
+    const terrainChannelY = new Float64Array(TERRAIN_FEATURES.length);
+    const terrainEddySpin = new Float64Array(TERRAIN_FEATURES.length);
+    for (let f = 0; f < TERRAIN_FEATURES.length; f += 1) {
+      const feature = TERRAIN_FEATURES[f];
+      terrainChannelX[f] = Math.sin(feature.angle) * (0.03 + oceanSwell * 0.014) * feature.strength;
+      terrainChannelY[f] = Math.cos(feature.angle) * (0.037 + oceanSwell * 0.01) * feature.strength;
+      terrainEddySpin[f] = 0.012 + oceanSwell * 0.009 + Math.sin(frame * 0.01 + feature.x * 18) * 0.003;
+    }
+    const eddyZoneSpin = new Float64Array(EDDY_ZONES.length);
+    const eddyPhase = frame * (0.0038 + oceanSwell * 0.0042);
+    const eddySwellFactor = 0.014 + oceanSwell * 0.018;
+    for (let z = 0; z < EDDY_ZONES.length; z += 1) {
+      const eddy = EDDY_ZONES[z];
+      const pulse = 0.72 + Math.sin(frame * 0.006 + eddy.phase + eddyPhase * 0.25) * 0.28;
+      eddyZoneSpin[z] = eddy.strength * this.settings.eddyStrength * pulse;
+    }
+    const terrainOps = geometry.terrainOps;
+    const terrainStart = geometry.terrainStart;
+    const eddyOps = geometry.eddyOps;
+    const eddyStart = geometry.eddyStart;
+    const vxMin = strataMap ? -0.5 : -0.42;
+    const vxMax = strataMap ? 0.5 : 0.42;
+    const vyMin = strataMap ? -0.28 : -0.72;
+    const vyMax = strataMap ? 0.24 : 0.18;
+
+    for (let gy = 0; gy < gridHeight; gy += 1) {
+      const y = geometry.ys[gy];
+      const ny = geometry.nys[gy];
+
+      // ---- Per-row terms -----------------------------------------------------
+      const bottomFactor = smoothstep(0.55, 0.95, ny);
+      const swellWave = Math.sin(swellPhase + frame * 0.0025 + ny * 2.4);
+      const crossCurrent = swellWave * oceanSwell * (0.012 + Math.sin(ny * Math.PI) * 0.034);
+      const rowWaveDrift = Math.sin(frame * 0.009 + y * 0.012) * 0.0018 * openWaterFlowScale;
+      const rowBand = ny < 0.32 ? 0 : ny > 0.72 ? 1 : 2;
+      const rowCross = crossCurrent * openWaterFlowScale;
+      const rowBottomSway = bottomSwayBase * bottomFactor * bottomFlowScale;
+      const rowSwellVyFactor = 0.004 + bottomFactor * 0.006;
+      const rowAmbientA = Math.sin(ambientTime + ny * 4.2) * 0.0032;
+      const rowAmbientC = Math.sin(swellPhase * 0.9 + ny * 3.6) * oceanSwell * 0.009;
+      const rowAmbientSway = ny * 2.4;
+      const rowHasBasinReturn = ny > 0.62;
+
+      let rowVentCount = 0;
+      for (let v = 0; v < ventCount; v += 1) {
+        const rise = vents[v].y - y;
+        if (rise < -height * 0.025 || rise > height * plumeRiseFraction) continue;
+        const t = clamp(rise / (height * plumeRiseFraction), 0, 1);
+        const spread = width * (ventRadiusSpread[v] + t * 0.1 * ventSpread[v]);
+        rowVentIndex[rowVentCount] = v;
+        rowAxisX[rowVentCount] =
+          ventMouthXs[v] + ventDirection[v] * width * t * 0.23 + Math.sin(frame * 0.012 + vents[v].phase + t * 4) * width * 0.012 * t;
+        rowSpreadSq[rowVentCount] = Math.max(1, spread * spread);
+        rowSpread[rowVentCount] = Math.max(1, spread);
+        rowPow[rowVentCount] = (1 - t) ** ventPowExponent[v];
+        rowSwirlBase[rowVentCount] = frame * 0.018 + vents[v].phase + t * 7;
+        rowVentCount += 1;
+      }
+
+      // An emitter whose vertical distance alone exceeds its range can never reach
+      // this row (dx*dx >= 0), so skipping it here matches the per-point test.
+      let rowEmitterCount = 0;
+      for (let e = 0; e < emitterCount; e += 1) {
+        const dy = y - emitterInfluences[e].y;
+        if (dy * dy > emitterInfluences[e].rangeSq) continue;
+        rowEmitters[rowEmitterCount] = e;
+        rowEmitterCount += 1;
+      }
+
+      for (let gx = 0; gx < gridWidth; gx += 1) {
+        const index = gy * gridWidth + gx;
+        const x = geometry.xs[gx];
 
         let vx = field.vx[index] * 0.96;
         let vy = field.vy[index] * 0.96;
-        vx += Math.sin(frame * 0.009 + y * 0.012) * 0.0018 * openWaterFlowScale;
-        vx += ny < 0.32 ? 0.004 * openWaterFlowScale : ny > 0.72 ? (0.5 - nx) * 0.015 * this.settings.bottomCurrentStrength * bottomFlowScale : 0;
-        vx += crossCurrent * openWaterFlowScale;
-        vx += Math.sin(frame * 0.001 + swellPhase * 0.7) * this.settings.oceanSwell * this.settings.bottomCurrentStrength * 0.034 * bottomFactor * bottomFlowScale;
-        vx += ambient.vx * openWaterFlowScale;
-        vy += Math.cos(swellPhase * 0.8 + frame * 0.0017 + nx * 5.2) * this.settings.oceanSwell * (0.004 + bottomFactor * 0.006) * openWaterFlowScale;
-        vy += ambient.vy * openWaterFlowScale;
-        vy += (Math.max(0, 0.09 - nx) / 0.09 + Math.max(0, nx - 0.91) / 0.09) * 0.011 * openWaterFlowScale;
+        vx += rowWaveDrift;
+        vx += rowBand === 0 ? 0.004 * openWaterFlowScale : rowBand === 1 ? colBottomDrift[gx] : 0;
+        vx += rowCross;
+        vx += rowBottomSway;
+        const ambientVx = rowAmbientA + colAmbientB[gx] + rowAmbientC + (rowHasBasinReturn ? colAmbientBasin[gx] : 0);
+        const ambientVy = Math.cos(colAmbientSway[gx] + rowAmbientSway) * verticalSwayAmplitude + colAmbientVy[gx];
+        vx += ambientVx * openWaterFlowScale;
+        vy += colSwellCos[gx] * rowSwellVyFactor * openWaterFlowScale;
+        vy += ambientVy * openWaterFlowScale;
+        vy += colEdgeLift[gx];
 
-        for (const vent of this.state.vents) {
-          const visual = this.ventSpec(vent.id - 1);
-          const activity = effectiveActivity(vent);
-          const outputFlow = ventFlowScale(this.settings.ventOutput);
-          const mouthX = ventMouthX(vent, this.settings.worldWidth, this.ventSpecs, this.settings);
-          const mouthY = vent.y;
-          const rise = mouthY - y;
-          const plumeRiseFraction = strataMap ? 0.36 : 0.62;
-          if (rise < -height * 0.025 || rise > height * plumeRiseFraction) continue;
-
-          const t = clamp(rise / (height * plumeRiseFraction), 0, 1);
-          const axisX = mouthX + visual.direction * width * t * 0.23 + Math.sin(frame * 0.012 + vent.phase + t * 4) * width * 0.012 * t;
-          const spread = width * (visual.radius * visual.spread * 1.45 + t * 0.1 * visual.spread);
-          const dx = x - axisX;
-          const falloff = Math.exp(-(dx * dx) / Math.max(1, spread * spread)) * (1 - t) ** (1.1 + visual.spread * 0.22);
-          const plumeEdge = Math.abs(dx) / Math.max(1, spread);
-          const swirl = Math.sin(frame * 0.018 + vent.phase + t * 7 + dx * 0.015) * 0.015 * activity * falloff * (0.3 + plumeEdge) * plumeSwirlScale;
-          vx += (visual.direction * 0.016 * activity * outputFlow * falloff + swirl * outputFlow + (dx / Math.max(1, spread)) * 0.006 * activity * outputFlow * falloff) * plumeFlowScale;
-          vy -= (strataMap ? 0.014 : 0.024) * visual.jet * activity * outputFlow * falloff * plumeFlowScale;
+        for (let r = 0; r < rowVentCount; r += 1) {
+          const v = rowVentIndex[r];
+          const activity = ventActivity[v];
+          const dx = x - rowAxisX[r];
+          const falloff = Math.exp(-(dx * dx) / rowSpreadSq[r]) * rowPow[r];
+          const plumeEdge = Math.abs(dx) / rowSpread[r];
+          const swirl = Math.sin(rowSwirlBase[r] + dx * 0.015) * 0.015 * activity * falloff * (0.3 + plumeEdge) * plumeSwirlScale;
+          vx += (ventSideKick[v] * falloff + swirl * outputFlow + (dx / rowSpread[r]) * 0.006 * activity * outputFlow * falloff) * plumeFlowScale;
+          vy -= ventLift[v] * falloff * plumeFlowScale;
 
           if (plumeEdge > 0.55 && plumeEdge < 1.4) {
-            vx += Math.sign(dx) * (0.0055 + this.settings.ventOutput * 0.0009) * activity * falloff * plumeSwirlScale;
-            vy += 0.003 * activity * falloff * plumeSwirlScale;
+            vx += Math.sign(dx) * plumeEdgeKick * activity * falloff * plumeSwirlScale;
+            vy += ventEdgeLift[v] * falloff * plumeSwirlScale;
           }
         }
 
-        for (const emitter of emitterInfluences) {
+        for (let r = 0; r < rowEmitterCount; r += 1) {
+          const e = rowEmitters[r];
+          const emitter = emitterInfluences[e];
           const dx = x - emitter.x;
           const dy = y - emitter.y;
           const distanceSq = dx * dx + dy * dy;
@@ -1342,31 +1513,80 @@ export class AbiogenesisSim {
           const rawFalloff = 1 - distanceSq / emitter.rangeSq;
           const falloff = rawFalloff * rawFalloff * (3 - 2 * rawFalloff);
           const strength = emitter.strengthBase * falloff;
-          vx += emitter.dirX * 0.018 * strength;
-          vy += emitter.dirY * 0.018 * strength;
-          if (
-            emitter.kind === "baseCrack" ||
-            emitter.kind === "diffuseSeep" ||
-            emitter.kind === "crackSeep" ||
-            emitter.kind === "diffuseSeepBand" ||
-            emitter.kind === "microSeep"
-          ) {
+          vx += emitterDirX[e] * strength;
+          vy += emitterDirY[e] * strength;
+          if (emitterSeep[e] === 1) {
             vy -= 0.0035 * strength;
-            vx += Math.sin(frame * 0.008 + emitter.sideSway) * 0.003 * strength;
+            vx += emitterSway[e] * strength;
           }
         }
 
-        let shaped: FlowSample;
         if (imageMappedEnvironment) {
-          shaped = applyImageMappedTerrainFlow(x, y, vx, vy, this.settings, this.state.habitatZones, frame);
+          const shaped = applyImageMappedTerrainFlow(x, y, vx, vy, this.settings, this.state.habitatZones, frame);
+          vx = shaped.vx;
+          vy = shaped.vy;
         } else {
-          const terrain = applyTerrainFlow(x, y, vx, vy, terrainFlowFeatures!, frame, this.settings.oceanSwell);
-          shaped = applyEddyZones(terrain.vx, terrain.vy, x, y, width, height, frame, this.settings.oceanSwell, this.settings.eddyStrength);
+          // applyTerrainFlow(), replayed from precomputed per-point records.
+          for (let op = terrainStart[index], end = terrainStart[index + 1]; op < end; op += 1) {
+            const base = op * TERRAIN_OP_STRIDE;
+            const code = terrainOps[base];
+            const feature = terrainOps[base + 1];
+            if (code === TERRAIN_OP_STATIC || code === TERRAIN_OP_STATIC_WAKE) {
+              vx *= terrainOps[base + 2];
+              vy *= terrainOps[base + 3];
+              vx += terrainOps[base + 4];
+              vy += terrainOps[base + 5];
+              if (code === TERRAIN_OP_STATIC_WAKE) {
+                vx += terrainOps[base + 6];
+                vy += terrainOps[base + 7];
+              }
+            } else if (code === TERRAIN_OP_CHANNEL) {
+              const channel = terrainOps[base + 4];
+              vx += terrainChannelX[feature] * channel;
+              vy -= terrainChannelY[feature] * channel;
+            } else {
+              const spin = terrainOps[base + 4] * terrainEddySpin[feature];
+              vx += -terrainOps[base + 6] * spin;
+              vy += terrainOps[base + 5] * spin;
+            }
+          }
+          // applyEddyZones(), replayed the same way.
+          for (let op = eddyStart[index], end = eddyStart[index + 1]; op < end; op += 1) {
+            const base = op * EDDY_OP_STRIDE;
+            const influence = eddyOps[base + 1];
+            const localX = eddyOps[base + 2];
+            const localY = eddyOps[base + 3];
+            const pocket = eddyOps[base + 4];
+            const spin = eddyZoneSpin[eddyOps[base]] * influence * eddySwellFactor;
+            vx += -localY * spin - localX * pocket;
+            vy += localX * spin * 0.82 - localY * pocket * 0.7;
+          }
         }
-        field.vx[index] = clamp(shaped.vx, strataMap ? -0.5 : -0.42, strataMap ? 0.5 : 0.42);
-        field.vy[index] = clamp(shaped.vy, strataMap ? -0.28 : -0.72, strataMap ? 0.24 : 0.18);
+        field.vx[index] = clamp(vx, vxMin, vxMax);
+        field.vy[index] = clamp(vy, vyMin, vyMax);
       }
     }
+  }
+
+  private staticFlowGeometryFor(
+    gridWidth: number,
+    gridHeight: number,
+    worldWidth: number,
+    worldHeight: number,
+    includeTerrain: boolean
+  ): StaticFlowGeometry {
+    const key = staticFlowGeometryKey(gridWidth, gridHeight, worldWidth, worldHeight, includeTerrain);
+    if (this.staticFlowGeometry?.key !== key) {
+      this.staticFlowGeometry = buildStaticFlowGeometry(
+        gridWidth,
+        gridHeight,
+        worldWidth,
+        worldHeight,
+        includeTerrain ? TERRAIN_FEATURES : null,
+        EDDY_ZONES
+      );
+    }
+    return this.staticFlowGeometry;
   }
 
   private createEmitterFlowInfluences(): EmitterFlowInfluence[] {
@@ -1897,6 +2117,8 @@ export class AbiogenesisSim {
       12
     );
     const nextParticles: ChemicalParticle[] = [];
+    const habitatBuckets = habitatZoneBucketsFor(this.state.habitatZones, width, height);
+    this.prepareVentLift();
 
     for (const particle of this.state.chemicalParticles) {
       if (particle.energy <= 0) continue;
@@ -1909,7 +2131,7 @@ export class AbiogenesisSim {
       }
 
       const ventLift = this.estimateVentLift(particle.x, particle.y);
-      const habitat = sampleHabitatZones(this.state.habitatZones, particle.x, particle.y, width, height, this.state.elapsedTicks);
+      const habitat = sampleHabitatZones(this.state.habitatZones, particle.x, particle.y, width, height, this.state.elapsedTicks, habitatBuckets);
       const retention = habitat.foodRetention;
       const depositBias = habitat.depositBias;
       const inVentCore = habitat.kind === "ventCore";
@@ -2049,19 +2271,44 @@ export class AbiogenesisSim {
     this.state.chemicalParticles = nextParticles;
   }
 
-  private estimateVentLift(x: number, y: number): number {
-    let lift = 0;
-    for (const vent of this.state.vents) {
+  /** Per-vent values for estimateVentLift(); call once per updateFood() pass, after vents update. */
+  private prepareVentLift(): void {
+    const vents = this.state.vents;
+    const count = vents.length;
+    if (this.ventLiftY.length !== count) {
+      this.ventLiftY = new Float64Array(count);
+      this.ventLiftMouthX = new Float64Array(count);
+      this.ventLiftDirection = new Float64Array(count);
+      this.ventLiftRadiusSpread = new Float64Array(count);
+      this.ventLiftActivity = new Float64Array(count);
+      this.ventLiftJet = new Float64Array(count);
+    }
+    for (let index = 0; index < count; index += 1) {
+      const vent = vents[index];
       const visual = this.ventSpec(vent.id - 1);
-      const mouthX = ventMouthX(vent, this.settings.worldWidth, this.ventSpecs, this.settings);
-      const upDistance = vent.y - y;
-      if (upDistance < -this.settings.worldHeight * 0.03 || upDistance > this.settings.worldHeight * 0.18) continue;
-      const t = clamp(upDistance / (this.settings.worldHeight * 0.18), 0, 1);
-      const plumeX = mouthX + visual.direction * this.settings.worldWidth * t * 0.12;
-      const spread = this.settings.worldWidth * (visual.radius * visual.spread * 1.7 + t * 0.055);
+      this.ventLiftY[index] = vent.y;
+      this.ventLiftMouthX[index] = ventMouthX(vent, this.settings.worldWidth, this.ventSpecs, this.settings);
+      this.ventLiftDirection[index] = visual.direction;
+      this.ventLiftRadiusSpread[index] = visual.radius * visual.spread * 1.7;
+      this.ventLiftActivity[index] = effectiveActivity(vent);
+      this.ventLiftJet[index] = visual.jet;
+    }
+    this.ventLiftFlowScale = ventFlowScale(this.settings.ventOutput);
+  }
+
+  private estimateVentLift(x: number, y: number): number {
+    const width = this.settings.worldWidth;
+    const height = this.settings.worldHeight;
+    let lift = 0;
+    for (let index = 0; index < this.ventLiftY.length; index += 1) {
+      const upDistance = this.ventLiftY[index] - y;
+      if (upDistance < -height * 0.03 || upDistance > height * 0.18) continue;
+      const t = clamp(upDistance / (height * 0.18), 0, 1);
+      const plumeX = this.ventLiftMouthX[index] + this.ventLiftDirection[index] * width * t * 0.12;
+      const spread = width * (this.ventLiftRadiusSpread[index] + t * 0.055);
       const dx = x - plumeX;
       const falloff = Math.exp(-(dx * dx) / Math.max(1, spread * spread));
-      lift = Math.max(lift, falloff * effectiveActivity(vent) * visual.jet * ventFlowScale(this.settings.ventOutput));
+      lift = Math.max(lift, falloff * this.ventLiftActivity[index] * this.ventLiftJet[index] * this.ventLiftFlowScale);
     }
     return lift;
   }
@@ -3179,7 +3426,10 @@ export class AbiogenesisSim {
   }
 
   private sampleFlow(x: number, y: number): FlowSample {
-    const habitat = sampleHabitatZones(this.state.habitatZones, x, y, this.settings.worldWidth, this.settings.worldHeight, this.state.elapsedTicks);
+    const width = this.settings.worldWidth;
+    const height = this.settings.worldHeight;
+    const buckets = habitatZoneBucketsFor(this.state.habitatZones, width, height);
+    const habitat = sampleHabitatZones(this.state.habitatZones, x, y, width, height, this.state.elapsedTicks, buckets);
     return this.sampleFlowWithHabitat(x, y, habitat);
   }
 
@@ -4895,45 +5145,139 @@ function addDirectSwellFlow(
   bottomCurrentStrength: number,
   eddyStrength: number
 ): void {
-  const time = frame * 0.016;
+  // WP-13: terms that depend only on the arguments below (not on x/y) are memoized
+  // per argument set; per-point terms keep their exact expressions and order.
+  const ctx = directSwellContext(width, height, frame, oceanSwell, bottomCurrentStrength, eddyStrength);
+  const time = ctx.time;
   const nx = x / Math.max(1, width);
   const ny = y / Math.max(1, height);
-  const phase = frame * (0.0038 + oceanSwell * 0.0042);
-  const swellStrength = oceanSwell * 0.05;
+  const phase = ctx.phase;
+  const swellStrength = ctx.swellStrength;
   const bottomFactor = smoothstep(0.52, 0.94, ny);
   const lowerMidFactor = smoothstep(0.38, 0.82, ny);
   const swellX =
     Math.sin(time * 0.15 + y * 0.01 + phase) * swellStrength +
     Math.sin(time * 0.07 + x * 0.006 + y * 0.004) * swellStrength * 0.55;
   const swellY = Math.sin(time * 0.09 + x * 0.008 + phase * 0.4) * swellStrength * 0.18;
-  const bottomReturnX = Math.sin(time * 0.05 + phase * 0.7) * bottomCurrentStrength * oceanSwell * 0.07 * bottomFactor;
-  const underVentCrossflow =
-    Math.sin(time * 0.032 + phase) * bottomCurrentStrength * 0.038 * lowerMidFactor * Math.exp(-((nx - 0.53) ** 2) / 0.055);
+  const bottomReturnX = ctx.bottomReturnBase * bottomFactor;
+  const underVentCrossflow = ctx.underVentBase * lowerMidFactor * Math.exp(-((nx - 0.53) ** 2) / 0.055);
   const bottomSwirlY = Math.sin(time * 0.08 + x * 0.01) * bottomCurrentStrength * oceanSwell * 0.014 * bottomFactor;
 
   out.vx += swellX + bottomReturnX + underVentCrossflow;
   out.vy += swellY + bottomSwirlY;
 
-  for (const eddy of EDDY_ZONES) {
+  // Only eddies whose bounding box reaches this point; the rest fail `distance > radius`.
+  const bucket = circleBucketIndex(ctx.eddyBuckets, x, y);
+  const first = bucket >= 0 ? ctx.eddyBuckets.start[bucket] : 0;
+  const last = bucket >= 0 ? ctx.eddyBuckets.start[bucket + 1] : EDDY_ZONES.length;
+  for (let candidate = first; candidate < last; candidate += 1) {
+    const index = bucket >= 0 ? ctx.eddyBuckets.items[candidate] : candidate;
+    const eddy = EDDY_ZONES[index];
     const cx = eddy.x * width;
     const cy = eddy.y * height;
     const dx = x - cx;
     const dy = y - cy;
-    const radius = Math.max(1, eddy.radius * width * 0.95);
+    const radius = ctx.eddyRadius[index];
     const distance = Math.hypot(dx, dy);
     if (distance <= 0.001 || distance > radius) continue;
 
     const falloff = (1 - distance / radius) ** 1.4;
     const direction = eddy.strength >= 0 ? 1 : -1;
-    const swirl =
-      Math.abs(eddy.strength) *
-      eddyStrength *
-      falloff *
-      (0.024 + oceanSwell * 0.034) *
-      (0.65 + Math.sin(time * 0.1 + eddy.phase) * 0.35);
+    const swirl = ctx.eddyStrengthScale[index] * falloff * ctx.eddySwellScale * ctx.eddyPulse[index];
     out.vx += (-dy / distance) * swirl * direction;
     out.vy += (dx / distance) * swirl * direction;
   }
+}
+
+type DirectSwellContext = {
+  width: number;
+  height: number;
+  frame: number;
+  oceanSwell: number;
+  bottomCurrentStrength: number;
+  eddyStrength: number;
+  time: number;
+  phase: number;
+  swellStrength: number;
+  /** Math.sin(time * 0.05 + phase * 0.7) * bottomCurrentStrength * oceanSwell * 0.07 */
+  bottomReturnBase: number;
+  /** Math.sin(time * 0.032 + phase) * bottomCurrentStrength * 0.038 */
+  underVentBase: number;
+  /** Math.max(1, eddy.radius * width * 0.95) */
+  eddyRadius: Float64Array;
+  /** Math.abs(eddy.strength) * eddyStrength */
+  eddyStrengthScale: Float64Array;
+  /** 0.024 + oceanSwell * 0.034 */
+  eddySwellScale: number;
+  /** 0.65 + Math.sin(time * 0.1 + eddy.phase) * 0.35 */
+  eddyPulse: Float64Array;
+  eddyBuckets: CircleBuckets;
+};
+
+let lastDirectSwellContext: DirectSwellContext | null = null;
+let directSwellEddyBuckets: CircleBuckets | null = null;
+
+function directSwellContext(
+  width: number,
+  height: number,
+  frame: number,
+  oceanSwell: number,
+  bottomCurrentStrength: number,
+  eddyStrength: number
+): DirectSwellContext {
+  const previous = lastDirectSwellContext;
+  if (
+    previous &&
+    previous.width === width &&
+    previous.height === height &&
+    previous.frame === frame &&
+    previous.oceanSwell === oceanSwell &&
+    previous.bottomCurrentStrength === bottomCurrentStrength &&
+    previous.eddyStrength === eddyStrength
+  ) {
+    return previous;
+  }
+
+  const time = frame * 0.016;
+  const phase = frame * (0.0038 + oceanSwell * 0.0042);
+  const eddyRadius = new Float64Array(EDDY_ZONES.length);
+  const eddyStrengthScale = new Float64Array(EDDY_ZONES.length);
+  const eddyPulse = new Float64Array(EDDY_ZONES.length);
+  for (let index = 0; index < EDDY_ZONES.length; index += 1) {
+    const eddy = EDDY_ZONES[index];
+    eddyRadius[index] = Math.max(1, eddy.radius * width * 0.95);
+    eddyStrengthScale[index] = Math.abs(eddy.strength) * eddyStrength;
+    eddyPulse[index] = 0.65 + Math.sin(time * 0.1 + eddy.phase) * 0.35;
+  }
+  const bucketKey = `${width}x${height}`;
+  if (directSwellEddyBuckets?.key !== bucketKey) {
+    directSwellEddyBuckets = buildCircleBuckets(
+      bucketKey,
+      EDDY_ZONES.map((eddy, index) => ({ cx: eddy.x * width, cy: eddy.y * height, radius: eddyRadius[index] })),
+      width,
+      height
+    );
+  }
+
+  lastDirectSwellContext = {
+    width,
+    height,
+    frame,
+    oceanSwell,
+    bottomCurrentStrength,
+    eddyStrength,
+    time,
+    phase,
+    swellStrength: oceanSwell * 0.05,
+    bottomReturnBase: Math.sin(time * 0.05 + phase * 0.7) * bottomCurrentStrength * oceanSwell * 0.07,
+    underVentBase: Math.sin(time * 0.032 + phase) * bottomCurrentStrength * 0.038,
+    eddyRadius,
+    eddyStrengthScale,
+    eddySwellScale: 0.024 + oceanSwell * 0.034,
+    eddyPulse,
+    eddyBuckets: directSwellEddyBuckets
+  };
+  return lastDirectSwellContext;
 }
 
 function effectiveActivity(vent: Vent): number {
@@ -5299,13 +5643,33 @@ function applyEddyZones(vx: number, vy: number, px: number, py: number, width: n
   return { vx: nextVx, vy: nextVy };
 }
 
+function habitatZoneBucketsFor(zones: HabitatZone[], width: number, height: number): CircleBuckets {
+  // Zones are never mutated in place (a new array replaces them), so the array
+  // identity plus world size and zone count identify the geometry.
+  const radiusScale = Math.min(width, height);
+  const key = `${width}x${height}:${zones.length}`;
+  const cached = habitatBucketCache.get(zones);
+  if (cached && cached.key === key) return cached;
+  const buckets = buildCircleBuckets(
+    key,
+    zones.map((zone) => ({ cx: zone.x * width, cy: zone.y * height, radius: Math.max(1, zone.radius * radiusScale) })),
+    width,
+    height
+  );
+  habitatBucketCache.set(zones, buckets);
+  return buckets;
+}
+
+const habitatBucketCache = new WeakMap<HabitatZone[], CircleBuckets>();
+
 function sampleHabitatZones(
   zones: HabitatZone[] | undefined,
   px: number,
   py: number,
   width: number,
   height: number,
-  frame: number
+  frame: number,
+  buckets?: CircleBuckets
 ): HabitatSample {
   let flowMultiplier = 1;
   let foodRetention = 0;
@@ -5317,8 +5681,15 @@ function sampleHabitatZones(
   let dominantId = "open_water";
   let strongestInfluence = 0;
   const radiusScale = Math.min(width, height);
+  const zoneList = zones ?? [];
+  // With buckets, only zones whose bounding box can reach this point are visited
+  // (same order); the rest would fail `distance >= radius` below anyway.
+  const bucket = buckets ? circleBucketIndex(buckets, px, py) : -1;
+  const first = bucket >= 0 ? buckets!.start[bucket] : 0;
+  const last = bucket >= 0 ? buckets!.start[bucket + 1] : zoneList.length;
 
-  for (const zone of zones ?? []) {
+  for (let candidate = first; candidate < last; candidate += 1) {
+    const zone = zoneList[bucket >= 0 ? buckets!.items[candidate] : candidate];
     const cx = zone.x * width;
     const cy = zone.y * height;
     const radius = Math.max(1, zone.radius * radiusScale);

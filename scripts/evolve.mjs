@@ -15,7 +15,7 @@
  *   --cells   founder protocells seeded at tick 0 (default 12)
  *   --out     output directory (default runs/<timestamp>-seed<n>; runs/ is gitignored)
  *   --quiet   no progress lines
- *   --smoke   CI gate: 3,000 ticks (20,000 after WP-13), seed 1, 12 cells, no files unless --out is given.
+ *   --smoke   CI gate: 3,000 ticks, seed 1, 12 cells, no files unless --out is given.
  *             Fails (exit 1) on any NaN/Infinity in the state, a broken death
  *             bookkeeping invariant, or a crash. Extinction is reported, not failed.
  *
@@ -104,8 +104,9 @@ function parseArgs(argv) {
   }
   if (options.smoke) {
     options.seed = 1;
-    // 3,000 ticks keeps the gate near a minute while classic flow costs ~12 ms/tick.
-    // Raise to 20,000 once WP-13 lands (docs/UPSCALE_PLAN.md).
+    // 3,000 ticks keeps the gate fast. Since WP-13 flow is cheap, but by tick 20,000
+    // the seed-1 world holds ~4,000 cells and per-cell updates dominate (~20 ms/tick),
+    // so a 20,000-tick gate would still take minutes. See WP-14 in docs/UPSCALE_PLAN.md.
     options.ticks = 3_000;
     options.every = Math.min(options.every, 500);
     options.cells = 12;

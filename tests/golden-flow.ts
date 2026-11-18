@@ -22,9 +22,9 @@ declare const __ABIogenesis_SOAK__: boolean;
 
 const GOLDEN_SEED = 0x0c1a551c;
 const GOLDEN_TICKS = 3_000;
-// Classic flow costs ~13 ms/tick today, so the everyday suite checks the first
-// 500 ticks (~7 s) and `--soak` checks all 3,000. WP-13 should make the full run cheap.
-const QUICK_GOLDEN_TICKS = 500;
+// Since WP-13 the full 3,000-tick run is cheap enough for the everyday suite.
+// Keep this equal to GOLDEN_TICKS unless flow gets expensive again.
+const QUICK_GOLDEN_TICKS = GOLDEN_TICKS;
 // Tick 100 is an early checkpoint that also keeps the self-check cheap.
 const GOLDEN_CHECKPOINT_TICKS = [100, 500, 1_500, 3_000];
 const GOLDEN_SETTINGS: Partial<AbiogenesisSettings> = {
