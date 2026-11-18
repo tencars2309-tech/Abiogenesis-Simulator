@@ -30,6 +30,7 @@ import {
   type ImageBackgroundEnvironmentDefinition
 } from "../src/variants/imageBackgroundEnvironment/environment";
 import { registerGoldenFlowTests } from "./golden-flow";
+import { registerEnvFieldTests } from "./env-fields";
 
 declare const __ABIogenesis_SOAK__: boolean;
 
@@ -687,6 +688,7 @@ test(`${__ABIogenesis_SOAK__ ? "soak" : "normal"} simulation maintains finite-st
 });
 
 registerGoldenFlowTests(test);
+registerEnvFieldTests(test);
 
 const suiteStartedAt = performance.now();
 for (const { name, run } of tests) {
