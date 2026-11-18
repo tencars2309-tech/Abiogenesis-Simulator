@@ -1013,6 +1013,12 @@ export class AbiogenesisSim {
       case "seedParasitism":
         this.seedParasitism();
         break;
+      case "setDayNightMode":
+        if (DAY_NIGHT_MODES.includes(command.value)) {
+          this.settings.dayNightMode = command.value;
+          this.state.settings.dayNightMode = command.value;
+        }
+        break;
       case "setVentOutput":
         this.settings.ventOutput = clamp(command.value, 0, 12);
         this.state.settings.ventOutput = this.settings.ventOutput;

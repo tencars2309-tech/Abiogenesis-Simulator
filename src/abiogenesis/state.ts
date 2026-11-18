@@ -764,4 +764,5 @@ export type AbiogenesisCommand =
   | { type: "setMutationRate"; value: number }
   | { type: "setPaused"; value: boolean }
   | { type: "setSimulationSpeed"; value: number }
+  | { type: "setDayNightMode"; value: "sim" | "clock" | "off" }
   | { type: "setWorldSize"; width: number; height: number };
