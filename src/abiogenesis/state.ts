@@ -549,6 +549,12 @@ export type Protocell = {
   colonyId?: number;
   /** WP-45: number of members in this cell's colony (refreshed each tick). */
   colonySize?: number;
+  /** WP-42: best enzyme efficiency per pathway (graze, chemolith, photo, engulf, osmotroph). */
+  enzymes?: number[];
+  /** WP-42: thermal optimum per pathway. */
+  enzymeTemp?: number[];
+  /** WP-42: O concentration tolerated without harm. */
+  oxygenTolerance?: number;
 };
 
 export type UpgradeParticle = {
@@ -572,7 +578,7 @@ export type UpgradeParticle = {
  * - predation: eaten by a carnivore
  * - driftedOff: carried past the left, right or top edge of the world
  */
-export type ProtocellDeathCause = "starvation" | "movementCost" | "predatorExhaustion" | "predation" | "driftedOff";
+export type ProtocellDeathCause = "starvation" | "movementCost" | "predatorExhaustion" | "predation" | "driftedOff" | "oxygen";
 
 export type AbiogenesisCounters = {
   nextProtocellId: number;

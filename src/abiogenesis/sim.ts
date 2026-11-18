@@ -24,6 +24,8 @@ import {
   transferGene,
   type GenomeLimits
 } from "./bio/genome";
+import { METABOLISM, grazeEfficiency, metabolize } from "./bio/metabolism";
+import { ENV_C, ENV_O, ENV_R, ENV_T } from "./env/fields";
 import {
   ACT,
   CONTROLLER_INPUTS,
@@ -534,6 +536,13 @@ export class AbiogenesisSim {
   private cellFloorTable = new Float32Array(0);
   private cellFloorKey = "";
   private poreSites: PoreSite[] = [];
+  /** WP-42: graze efficiency of the cell currently feeding. */
+  private grazeScale = 1;
+  private readonly milestoneEnv = {
+    meanOxygen: (): number =>
+      this.settings.environmentFieldsEnabled === false ? 0 : this.envFields.meanIn(ENV_O, 0, 0, this.settings.worldWidth, this.settings.worldHeight)
+  };
+  private readonly envGradientScratch = { x: 0, y: 0 };
   private readonly controllerInputs = new Float64Array(CONTROLLER_INPUTS);
   private readonly colonyScratch = new Map<number, { n: number; x: number; y: number; vx: number; vy: number; energy: number; size: number }>();
   private poreSiteKey = "";
@@ -586,7 +595,7 @@ export class AbiogenesisSim {
     this.updateUpgradeParticles(dt);
     this.updateProtocells(dt);
     this.maybeSpontaneousOrigin(dt);
-    updateMilestones(this.state);
+    updateMilestones(this.state, this.milestoneEnv);
     updateSpeciesStats(this.state, this.settings);
     this.statsRefreshTimer -= dt;
     if (this.statsRefreshTimer <= 0) {
@@ -2769,13 +2778,35 @@ export class AbiogenesisSim {
       if (isCarnivore) {
         // A predator with an evolved controller only strikes when it "decides" to.
         if (!cell.ctl || controllerOutput(cell.ctl, ACT.engulf) > -0.2) this.tryPredation(cell, deadIds, retiredIds);
+      } else if (cell.parasiteLevel > 0) {
+        this.tryParasitism(cell, dt, deadIds, retiredIds);
       }
-      else {
-        if (cell.parasiteLevel > 0) this.tryParasitism(cell, dt, deadIds, retiredIds);
+      // WP-42: diet is continuous. Anyone with a grazing enzyme grazes, at its
+      // efficiency (predators pay a specialisation penalty); the unassimilated
+      // part of grazed food leaks into the water as dissolved carbon.
+      this.grazeScale = grazeEfficiency(cell.enzymes ? { enzymes: cell.enzymes } : undefined);
+      if (this.grazeScale > 0.02) {
         this.absorbFood(cell, eatenFoodIds);
         this.absorbFoodClouds(cell, dt);
         this.absorbChemicalHaze(cell, dt);
         if (touchingSubstrate && cell.energy < cell.maxEnergy) this.absorbDeposit(cell);
+      }
+      // WP-42: chemistry-driven metabolism (chemosynthesis, light, dissolved carbon, oxygen stress).
+      if (cell.enzymes && this.settings.environmentFieldsEnabled !== false) {
+        const metabolic = metabolize(
+          { enzymes: cell.enzymes, enzymeTemp: cell.enzymeTemp ?? DEFAULT_ENZYME_TEMPS, oxygenTolerance: cell.oxygenTolerance ?? 0.15 },
+          cell.x,
+          cell.y,
+          (cell.baseSize / FOUNDER_SIZE) ** 2,
+          dt,
+          this.envFields
+        );
+        if (metabolic.energy !== 0) cell.energy = clamp(cell.energy + metabolic.energy, 0, cell.maxEnergy);
+        if (metabolic.oxygenDamage > 0 && cell.energy <= 0) {
+          this.recordCellDeath(cell.id, deadIds, "oxygen");
+          this.releaseDetritus(cell.x, cell.y, bodyBiomass(cell));
+          continue;
+        }
       }
 
       // Failed attacks and other interactions can exhaust a cell. It must not
@@ -2827,7 +2858,21 @@ export class AbiogenesisSim {
    * (dense food particles), feeding scavengers and the floor deposits. Energy units
    * are converted at the food energy value, at most a few particles per death.
    */
+  /** WP-42: the assimilated share of grazed energy; the rest leaks into the C field. */
+  private assimilate(cell: Protocell, energy: number): number {
+    const scale = this.grazeScale;
+    if (scale < 1 && this.settings.environmentFieldsEnabled !== false) {
+      const lost = energy * (1 - scale);
+      if (lost > 0) this.envFields.deposit(ENV_C, cell.x, cell.y, lost * METABOLISM.grazeLeakCarbon);
+    }
+    return energy * scale;
+  }
+
   private releaseDetritus(x: number, y: number, energyUnits: number): void {
+    // Part of a lysed cell dissolves straight into the water as organic carbon.
+    if (this.settings.environmentFieldsEnabled !== false && energyUnits > 0) {
+      this.envFields.deposit(ENV_C, x, y, energyUnits * METABOLISM.grazeLeakCarbon);
+    }
     const count = Math.min(4, Math.floor(energyUnits / Math.max(1, this.settings.foodEnergyValue) + random()));
     for (let index = 0; index < count; index += 1) {
       const profile = foodProfile("dense");
@@ -2912,6 +2957,17 @@ export class AbiogenesisSim {
     inputs[SENSE.energy] = clamp(cell.energy / Math.max(1, cell.maxEnergy), 0, 1);
     inputs[SENSE.flowUp] = clamp(-flow.vy * 3, -1, 1);
     inputs[SENSE.memory] = controllerOutput(cell.ctl, ACT.thrust);
+    if (this.settings.environmentFieldsEnabled !== false) {
+      // Chemistry gradients along the body axis (concentration per px, scaled to ~-1..1).
+      const g = this.envGradientScratch;
+      this.envFields.gradient(ENV_R, cell.x, cell.y, g);
+      inputs[SENSE.reductantGradient] = clamp((g.x * axisX + g.y * axisY) * 40, -1, 1);
+      this.envFields.gradient(ENV_O, cell.x, cell.y, g);
+      inputs[SENSE.oxidantGradient] = clamp((g.x * axisX + g.y * axisY) * 40, -1, 1);
+      this.envFields.gradient(ENV_C, cell.x, cell.y, g);
+      inputs[SENSE.carbonGradient] = clamp((g.x * axisX + g.y * axisY) * 40, -1, 1);
+      inputs[SENSE.temperature] = clamp(this.envFields.sample(ENV_T, cell.x, cell.y), 0, 1);
+    }
   }
 
   private recordCellDeath(cellId: number, deadIds: Set<number>, cause: ProtocellDeathCause): boolean {
@@ -3106,7 +3162,7 @@ export class AbiogenesisSim {
       cell.foodEatenSinceDivision += 1;
       cell.foodCount = cell.foodEatenSinceDivision;
       cell.energyUnitsConsumed += 1;
-      cell.energy = clamp(cell.energy + this.settings.foodEnergyValue * Math.max(0.5, particle.energy), 0, cell.maxEnergy);
+      cell.energy = clamp(cell.energy + this.assimilate(cell, this.settings.foodEnergyValue * Math.max(0.5, particle.energy)), 0, cell.maxEnergy);
       updateVisualGrowthSize(cell, this.settings);
       return false;
     });
@@ -3138,7 +3194,7 @@ export class AbiogenesisSim {
 
       cloud.energy -= absorbed;
       updateFoodCloudDensity(cloud);
-      cell.energy = clamp(cell.energy + absorbed, 0, cell.maxEnergy);
+      cell.energy = clamp(cell.energy + this.assimilate(cell, absorbed), 0, cell.maxEnergy);
       const foodEquivalent = absorbed / Math.max(0.001, this.settings.foodEnergyValue);
       cell.foodEatenSinceDivision += foodEquivalent;
       cell.foodCount = cell.foodEatenSinceDivision;
@@ -3178,7 +3234,7 @@ export class AbiogenesisSim {
     const absorbed = Math.min(localHaze, uptake, Math.max(0, cell.maxEnergy - cell.energy));
     if (absorbed <= 0) return;
 
-    cell.energy = clamp(cell.energy + absorbed, 0, cell.maxEnergy);
+    cell.energy = clamp(cell.energy + this.assimilate(cell, absorbed), 0, cell.maxEnergy);
     const removal = absorbed * 0.25;
     field.energy[i00] = Math.max(0, field.energy[i00] - removal * (1 - tx) * (1 - ty));
     field.energy[i10] = Math.max(0, field.energy[i10] - removal * tx * (1 - ty));
@@ -3208,7 +3264,7 @@ export class AbiogenesisSim {
       cell.foodEatenSinceDivision += eaten;
       cell.foodCount = cell.foodEatenSinceDivision;
       cell.energyUnitsConsumed += eaten;
-      cell.energy = clamp(cell.energy + eaten * this.settings.foodEnergyValue, 0, cell.maxEnergy);
+      cell.energy = clamp(cell.energy + this.assimilate(cell, eaten * this.settings.foodEnergyValue), 0, cell.maxEnergy);
       remaining -= eaten;
     }
 
@@ -3371,7 +3427,10 @@ export class AbiogenesisSim {
       parasiteKey: phenotype.parasiteKey,
       ...(phenotype.controller ? { controller: phenotype.controller, ctl: createControllerState() } : {}),
       adhesionKin: phenotype.adhesionKin,
-      adhesionSurface: phenotype.adhesionSurface
+      adhesionSurface: phenotype.adhesionSurface,
+      enzymes: phenotype.enzymes,
+      enzymeTemp: phenotype.enzymeTemp,
+      oxygenTolerance: phenotype.oxygenTolerance
     };
     ensureBodyOrientation(cell, parent.orientation);
     ensureEnergyFields(cell, this.settings);
@@ -3464,6 +3523,11 @@ export class AbiogenesisSim {
     cell.sizeCostFactor = phenotype.sizeCostFactor;
     cell.receptor = phenotype.receptor;
     cell.parasiteKey = phenotype.parasiteKey;
+    cell.enzymes = phenotype.enzymes;
+    cell.enzymeTemp = phenotype.enzymeTemp;
+    cell.oxygenTolerance = phenotype.oxygenTolerance;
+    cell.adhesionKin = phenotype.adhesionKin;
+    cell.adhesionSurface = phenotype.adhesionSurface;
     if (phenotype.controller) {
       cell.controller = phenotype.controller;
       cell.ctl = createControllerState();
@@ -4637,6 +4701,8 @@ function normalizeMilestoneLog(input: unknown): MilestoneLog {
 /** WP-45: colonies stop growing past this many members (new daughters bud off). */
 const MAX_COLONY_SIZE = 32;
 
+const DEFAULT_ENZYME_TEMPS = [0.5, 0.5, 0.5, 0.5, 0.5];
+
 /** Structural biomass of a cell body, in energy units (released as detritus when it dies). */
 function bodyBiomass(cell: Protocell): number {
   return 0.8 * cell.baseSize * cell.baseSize;
@@ -4664,6 +4730,9 @@ function attachGenome(cell: Protocell, settings: AbiogenesisSettings, genome?: G
   cell.parasiteKey = expressed.parasiteKey;
   cell.controller = expressed.controller ?? undefined;
   cell.adhesionKin = expressed.adhesionKin;
+  cell.enzymes = expressed.enzymes;
+  cell.enzymeTemp = expressed.enzymeTemp;
+  cell.oxygenTolerance = expressed.oxygenTolerance;
   cell.adhesionSurface = expressed.adhesionSurface;
   if (cell.controller && (!Array.isArray(cell.ctl) || cell.ctl.length !== CONTROLLER_STATE_SIZE)) cell.ctl = createControllerState();
   if (!cell.controller) delete cell.ctl;

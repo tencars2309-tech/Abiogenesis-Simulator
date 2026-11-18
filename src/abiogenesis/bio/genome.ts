@@ -381,6 +381,10 @@ export type ExpressedPhenotype = {
   parasiteResistance: number;
   /** Best expressed efficiency per enzyme pathway (index = ENZYME code). */
   enzymes: number[];
+  /** Thermal optimum of the best enzyme per pathway (WP-42). */
+  enzymeTemp: number[];
+  /** O concentration tolerated without harm: base 0.15 plus the best detox gene (WP-42). */
+  oxygenTolerance: number;
   /** 16-bit surface identity (first receptor gene). */
   receptor: number;
   /** 16-bit attachment key of the strongest parasite gene. */
@@ -410,6 +414,8 @@ export function expressGenome(
   const flagella: Array<{ angle: number; force: number }> = [];
   let motor: number[] | null = null;
   const enzymes = new Array<number>(ENZYME_PATHWAY_COUNT).fill(0);
+  const enzymeTemp = new Array<number>(ENZYME_PATHWAY_COUNT).fill(0.5);
+  let detox = 0;
   let engulfCost = 1;
   let wall = 0;
   let wallCost = 1;
@@ -451,6 +457,7 @@ export function expressGenome(
         upkeep += ENZYME_UPKEEP * efficiency * efficiency;
         if (efficiency > enzymes[pathway]) {
           enzymes[pathway] = efficiency;
+          enzymeTemp[pathway] = clamp(finite(v[2], 0.5), 0, 1);
           if (pathway === ENZYME.engulf) engulfCost = clamp(finite(v[3], 1), 0.3, 2);
         }
         break;
@@ -486,6 +493,7 @@ export function expressGenome(
         break;
       case "detox":
         upkeep += DETOX_UPKEEP * clamp(finite(v[0], 0), 0, 1);
+        detox = Math.max(detox, clamp(finite(v[0], 0), 0, 1));
         break;
       case "controller": {
         if (!controller) controller = v;
@@ -549,6 +557,8 @@ export function expressGenome(
     parasiteLevel: carnivorous ? 0 : clamp(Math.floor(parasite), 0, Math.max(0, Math.floor(settings.maxParasiteLevel))),
     parasiteResistance: clamp(Math.floor(resistance), 0, Math.max(0, Math.floor(settings.maxParasiteResistance))),
     enzymes,
+    enzymeTemp,
+    oxygenTolerance: 0.15 + detox,
     receptor: Math.max(0, receptor),
     parasiteKey,
     controller,

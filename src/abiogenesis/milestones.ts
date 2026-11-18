@@ -115,7 +115,7 @@ function oscillations(series: number[], floor: number): number {
 }
 
 /** Call every tick (cheap: does work only every MILESTONE_SAMPLE_TICKS). Returns milestones reached this call. */
-export function updateMilestones(state: AbiogenesisState): MilestoneRecord[] {
+export function updateMilestones(state: AbiogenesisState, env?: { meanOxygen: () => number }): MilestoneRecord[] {
   const log = (state.milestones ??= createMilestoneLog());
   const tick = Math.floor(state.elapsedTicks);
   if (log.lastSampleTick >= 0 && tick - log.lastSampleTick < MILESTONE_SAMPLE_TICKS) return [];
@@ -157,7 +157,7 @@ export function updateMilestones(state: AbiogenesisState): MilestoneRecord[] {
   once("phototrophs", fraction(s.phototrophs) >= 0.05, "Light harvesting", "A lineage has begun to live on sunlight near the surface.");
   once("first_colonies", s.colonial >= 8, "First colonies", "Daughter cells are staying together.");
   once("first_symbionts", s.symbiotic >= 1, "Endosymbiosis", "A cell has kept another alive inside it.");
-  const oxygen = (state as { env?: { meanOxidant?: number } }).env?.meanOxidant ?? 0;
+  const oxygen = env ? env.meanOxygen() : 0;
   once("oxygen_rising", oxygen >= 0.25, "Oxygen rising", "Oxygen from phototrophs is building up in the water.");
 
   const predators = log.series.predators;

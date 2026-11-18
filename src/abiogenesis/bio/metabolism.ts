@@ -1,0 +1,151 @@
+// Metabolism (WP-42).
+//
+// Enzyme genes decide how a cell earns energy. Every lineage could in principle
+// evolve every pathway (they all exist in the gene vocabulary), but founders only
+// graze. Nothing is unlocked by script: pathways improve only by mutation and
+// only pay off where the chemistry allows.
+//
+//   graze      food particles, clouds, haze, floor deposits (the classic diet)
+//   engulf     other cells (predation; see features.ts)
+//   chemolith  reductant R + oxidant O -> energy. Needs both, so it lives at the
+//              redox interface where vent plumes meet oxygenated water.
+//   photo      light -> energy, releasing O and a little C. Lives near the top.
+//   osmotroph  dissolved organic carbon C -> energy (the cross-feeding niche).
+//
+// Byproducts: grazers leak what they fail to assimilate as C, phototrophs
+// release O. If phototrophs spread, O builds up; cells without detox genes
+// suffer in oxygenated water, which is how an oxygen crisis can emerge.
+//
+// Units: field values are concentrations (1 = undiluted vent fluid); uptake and
+// deposit amounts are in field "mass" units (concentration x grid cells). The
+// yields below convert mass to cell energy (founders divide at 100 energy).
+
+import { ENZYME } from "./genome";
+import { ENV_C, ENV_O, ENV_R, ENV_T, type EnvironmentFields } from "../env/fields";
+
+export const METABOLISM = {
+  /** Energy per tick for a perfect chemolithotroph in ideal redox conditions. */
+  chemolithRate: 0.09,
+  /** Half-saturation of the redox term R*O/(R+O+k). */
+  chemolithHalf: 0.04,
+  /** Energy per unit of R mass consumed (O is consumed 1:1 with R). */
+  chemolithYield: 20,
+  /** Energy per tick for a perfect phototroph in full surface light. */
+  photoRate: 0.06,
+  /** O mass released per unit of photosynthetic energy. */
+  photoOxygen: 0.05,
+  /** C mass released per unit of photosynthetic energy (leaky phototrophs feed heterotrophs). */
+  photoCarbon: 0.01,
+  /** Energy per tick for a perfect osmotroph at saturating C. */
+  osmotrophRate: 0.05,
+  osmotrophHalf: 0.08,
+  osmotrophYield: 15,
+  /** C mass per unit of unassimilated grazed energy. */
+  grazeLeakCarbon: 0.02,
+  /** Specialisation trade-off: grazing efficiency lost per unit of engulf efficiency. */
+  engulfGrazePenalty: 0.6,
+  /** Width of an enzyme's thermal optimum (in temperature-field units). */
+  thermalWidth: 0.22,
+  /** O concentration every cell tolerates without detox genes. */
+  baseOxygenTolerance: 0.15,
+  /** Energy cost per tick per unit of O above tolerance. */
+  oxygenToxicity: 0.08
+} as const;
+
+export type MetabolicProfile = {
+  /** Best expressed efficiency per pathway (index = ENZYME code). */
+  enzymes: number[];
+  /** Thermal optimum of that best enzyme, per pathway. */
+  enzymeTemp: number[];
+  /** O concentration tolerated without harm. */
+  oxygenTolerance: number;
+};
+
+/** Fraction of grazed food energy this cell assimilates (0 = cannot graze). */
+export function grazeEfficiency(profile: Pick<MetabolicProfile, "enzymes"> | undefined): number {
+  if (!profile?.enzymes) return 1;
+  const graze = profile.enzymes[ENZYME.graze] ?? 0;
+  const engulf = profile.enzymes[ENZYME.engulf] ?? 0;
+  return Math.max(0, graze * (1 - METABOLISM.engulfGrazePenalty * engulf));
+}
+
+function thermalFactor(temperature: number, optimum: number): number {
+  const d = temperature - optimum;
+  return Math.exp(-(d * d) / (2 * METABOLISM.thermalWidth * METABOLISM.thermalWidth));
+}
+
+export type MetabolismResult = {
+  energy: number;
+  chemolith: number;
+  photo: number;
+  osmotroph: number;
+  oxygenDamage: number;
+};
+
+const result: MetabolismResult = { energy: 0, chemolith: 0, photo: 0, osmotroph: 0, oxygenDamage: 0 };
+
+/**
+ * One tick of chemistry-driven metabolism for a cell at (x, y). Uptakes and
+ * releases go through the environment fields (mass is conserved there).
+ * Returns a shared result object (do not keep it).
+ */
+export function metabolize(
+  profile: MetabolicProfile,
+  x: number,
+  y: number,
+  sizeFactor: number,
+  dt: number,
+  env: EnvironmentFields
+): MetabolismResult {
+  result.energy = 0;
+  result.chemolith = 0;
+  result.photo = 0;
+  result.osmotroph = 0;
+  result.oxygenDamage = 0;
+  const enzymes = profile.enzymes;
+  const temperature = env.sample(ENV_T, x, y);
+
+  const chem = enzymes[ENZYME.chemolith] ?? 0;
+  if (chem > 0.02) {
+    const r = env.sample(ENV_R, x, y);
+    const o = env.sample(ENV_O, x, y);
+    const redox = (r * o) / (r + o + METABOLISM.chemolithHalf);
+    const wanted = chem * thermalFactor(temperature, profile.enzymeTemp[ENZYME.chemolith] ?? 0.5) * METABOLISM.chemolithRate * redox * sizeFactor * dt;
+    if (wanted > 0) {
+      const mass = wanted / METABOLISM.chemolithYield;
+      const takenR = env.uptake(ENV_R, x, y, mass);
+      const takenO = env.uptake(ENV_O, x, y, takenR);
+      // Unmatched reductant goes back: the reaction needs both.
+      if (takenR > takenO) env.deposit(ENV_R, x, y, takenR - takenO);
+      result.chemolith = takenO * METABOLISM.chemolithYield;
+    }
+  }
+
+  const photo = enzymes[ENZYME.photo] ?? 0;
+  if (photo > 0.02) {
+    const light = env.light(x, y);
+    const gained = photo * thermalFactor(temperature, profile.enzymeTemp[ENZYME.photo] ?? 0.5) * METABOLISM.photoRate * light * sizeFactor * dt;
+    if (gained > 0) {
+      env.deposit(ENV_O, x, y, gained * METABOLISM.photoOxygen);
+      env.deposit(ENV_C, x, y, gained * METABOLISM.photoCarbon);
+      result.photo = gained;
+    }
+  }
+
+  const osmo = enzymes[ENZYME.osmotroph] ?? 0;
+  if (osmo > 0.02) {
+    const c = env.sample(ENV_C, x, y);
+    const wanted = osmo * thermalFactor(temperature, profile.enzymeTemp[ENZYME.osmotroph] ?? 0.5) * METABOLISM.osmotrophRate * (c / (c + METABOLISM.osmotrophHalf)) * sizeFactor * dt;
+    if (wanted > 0) {
+      const taken = env.uptake(ENV_C, x, y, wanted / METABOLISM.osmotrophYield);
+      result.osmotroph = taken * METABOLISM.osmotrophYield;
+    }
+  }
+
+  const oxygen = env.sample(ENV_O, x, y);
+  const excess = oxygen - profile.oxygenTolerance;
+  if (excess > 0) result.oxygenDamage = excess * METABOLISM.oxygenToxicity * dt;
+
+  result.energy = result.chemolith + result.photo + result.osmotroph - result.oxygenDamage;
+  return result;
+}

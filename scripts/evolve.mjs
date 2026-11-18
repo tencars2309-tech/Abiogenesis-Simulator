@@ -221,6 +221,13 @@ async function main() {
 
   const record = () => {
     const metrics = computeEvolutionMetrics(sim.state);
+    if (sim.envFields) {
+      // WP-42: world-mean chemistry (field ids: 0 T, 1 R, 2 O, 3 C).
+      const W = sim.settings.worldWidth;
+      const H = sim.settings.worldHeight;
+      metrics.envMean = { T: sim.envFields.meanIn(0, 0, 0, W, H), R: sim.envFields.meanIn(1, 0, 0, W, H), O: sim.envFields.meanIn(2, 0, 0, W, H), C: sim.envFields.meanIn(3, 0, 0, W, H) };
+    }
+    metrics.milestones = Object.keys(sim.state.milestones?.reached ?? {});
     const intervalTicks = metrics.tick - previous.tick;
     const bookkeepingOk =
       founders + (sim.state.spontaneousOrigins ?? 0) + metrics.divisions - metrics.deaths === metrics.population &&
