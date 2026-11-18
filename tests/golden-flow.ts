@@ -32,7 +32,9 @@ const GOLDEN_SETTINGS: Partial<AbiogenesisSettings> = {
   worldWidth: 1280,
   worldHeight: 720,
   // Biology stays out of the golden run: no spontaneous origin of life.
-  abiogenesisRate: 0
+  abiogenesisRate: 0,
+  // Deep-time forcing (vent drift, marine snow) is also off: it would change vents.
+  forcingEnabled: false
 };
 
 const INVARIANT_REFERENCE = "invariant 1 (classic flow physics is frozen) in docs/UPSCALE_PLAN.md section 0";

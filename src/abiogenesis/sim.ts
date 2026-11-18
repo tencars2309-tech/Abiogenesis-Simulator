@@ -26,6 +26,7 @@ import {
 } from "./bio/genome";
 import { METABOLISM, grazeEfficiency, metabolize } from "./bio/metabolism";
 import { ENV_C, ENV_O, ENV_R, ENV_T } from "./env/fields";
+import { DAY_NIGHT_MODES, ambientTemperatureFor, createForcingState, dayFactorFor, stepForcing, type DayNightMode } from "./env/forcing";
 import {
   ACT,
   CONTROLLER_INPUTS,
@@ -150,6 +151,11 @@ const DEFAULT_SETTINGS: AbiogenesisSettings = {
   parasiteKeyTolerance: 4,
   horizontalTransferRate: 1 / 30000,
   endosymbiosisChance: 0.0004,
+  forcingEnabled: true,
+  dayNightMode: "sim",
+  dayLengthTicks: 216_000,
+  ventDriftStrength: 0.35,
+  marineSnowRate: 0.02,
   replicationFoodTarget: 10,
   founderProtocellEnergy: 40,
   maxProtocellEnergy: 100,
@@ -592,6 +598,7 @@ export class AbiogenesisSim {
 
     this.state.elapsedTicks += dt;
     if (this.volcanicEventTimer > 0) this.volcanicEventTimer = Math.max(0, this.volcanicEventTimer - dt);
+    this.applyForcing(dt);
     this.updateVents(dt);
     this.maybeUpdateFlowField(dt);
     this.envFields.step(this.state, this.settings, dt);
@@ -2628,6 +2635,10 @@ export class AbiogenesisSim {
   }
 
   private triggerVolcanicEvent(): void {
+    if (this.settings.forcingEnabled) {
+      const forcing = (this.state.forcing ??= createForcingState(this.state.randomSeed, this.state.vents.length));
+      forcing.baseOceanSwell ??= this.settings.oceanSwell;
+    }
     this.volcanicEventTimer = VOLCANIC_EVENT_DURATION - 20;
     this.emitEvent(SIM_EVENT.volcanic, -1, -1, VOLCANIC_EVENT_DURATION);
     this.settings.oceanSwell = Math.max(this.settings.oceanSwell, 0.62);
@@ -2907,6 +2918,58 @@ export class AbiogenesisSim {
     this.recordCellDeath(prey.id, deadIds, "symbiosis");
     this.emitEvent(SIM_EVENT.speciation, predator.x, predator.y, predator.size);
     return true;
+  }
+
+  /**
+   * WP-32: deep-time forcing. Runs first in the tick so vents carry their drift
+   * before anything reads them. Off (and fully inert) in the golden flow test.
+   */
+  private applyForcing(dt: number): void {
+    if (!this.settings.forcingEnabled) {
+      for (const vent of this.state.vents) if (vent.drift !== undefined) delete vent.drift;
+      return;
+    }
+    const forcing = (this.state.forcing ??= createForcingState(this.state.randomSeed, this.state.vents.length));
+    const spawns = stepForcing(forcing, this.settings, this.state.elapsedTicks, dt, this.state.vents.length);
+    this.state.vents.forEach((vent, index) => {
+      vent.drift = forcing.ventDrift[index] ?? 1;
+    });
+    const params = this.envFields.params;
+    params.dayFactor = dayFactorFor(
+      this.settings.dayNightMode,
+      this.state.elapsedTicks,
+      this.settings.dayLengthTicks,
+      this.settings.dayNightMode === "clock" ? new Date() : null
+    );
+    params.ambientTemperature = ambientTemperatureFor(this.state.elapsedTicks);
+    for (const spawn of spawns) {
+      // Marine snow: organic detritus sinking from the surface (no sim randomness used).
+      this.state.chemicalParticles.push({
+        id: this.state.counters.nextChemicalParticleId++,
+        x: spawn.x,
+        y: spawn.y,
+        vx: 0,
+        vy: 0.08,
+        age: 0,
+        energy: spawn.energy,
+        size: 1.6,
+        kind: "dense",
+        buoyancy: 0.12,
+        settlingSpeed: 0.11,
+        flowCoupling: 0.5,
+        settled: false
+      });
+    }
+    // Volcanic recovery: ocean swell relaxes back to its pre-event value.
+    if (this.volcanicEventTimer <= 0 && forcing.baseOceanSwell !== undefined) {
+      const base = forcing.baseOceanSwell;
+      this.settings.oceanSwell += (base - this.settings.oceanSwell) * Math.min(1, 0.0004 * dt);
+      if (Math.abs(this.settings.oceanSwell - base) < 0.001) {
+        this.settings.oceanSwell = base;
+        delete forcing.baseOceanSwell;
+      }
+      this.state.settings.oceanSwell = this.settings.oceanSwell;
+    }
   }
 
   /** WP-42: the assimilated share of grazed energy; the rest leaks into the C field. */
@@ -4184,6 +4247,11 @@ function normalizeLoadedSettings(input: unknown): AbiogenesisSettings {
   settings.parasiteKeyTolerance = Math.round(finiteNumber(settings.parasiteKeyTolerance, DEFAULT_SETTINGS.parasiteKeyTolerance, 0, 16));
   settings.horizontalTransferRate = finiteNumber(settings.horizontalTransferRate, DEFAULT_SETTINGS.horizontalTransferRate, 0, 1);
   settings.endosymbiosisChance = finiteNumber(settings.endosymbiosisChance, DEFAULT_SETTINGS.endosymbiosisChance, 0, 1);
+  settings.forcingEnabled = typeof settings.forcingEnabled === "boolean" ? settings.forcingEnabled : DEFAULT_SETTINGS.forcingEnabled;
+  settings.dayNightMode = DAY_NIGHT_MODES.includes(settings.dayNightMode as DayNightMode) ? settings.dayNightMode : DEFAULT_SETTINGS.dayNightMode;
+  settings.dayLengthTicks = finiteNumber(settings.dayLengthTicks, DEFAULT_SETTINGS.dayLengthTicks, 600, 100_000_000);
+  settings.ventDriftStrength = finiteNumber(settings.ventDriftStrength, DEFAULT_SETTINGS.ventDriftStrength, 0, 2);
+  settings.marineSnowRate = finiteNumber(settings.marineSnowRate, DEFAULT_SETTINGS.marineSnowRate, 0, 2);
   settings.maxParasiteResistance = Math.round(finiteNumber(settings.maxParasiteResistance, DEFAULT_SETTINGS.maxParasiteResistance, 0, 100));
   settings.foodCloudActivationParticleCount = Math.round(finiteNumber(settings.foodCloudActivationParticleCount, DEFAULT_SETTINGS.foodCloudActivationParticleCount, 0, 1_000_000));
   settings.foodCloudMergeThreshold = Math.round(finiteNumber(settings.foodCloudMergeThreshold, DEFAULT_SETTINGS.foodCloudMergeThreshold, 1, 1_000_000));
@@ -4218,6 +4286,16 @@ function normalizeLoadedState(
     deathsByCause: normalizeLoadedDeathsByCause(raw.deathsByCause),
     spontaneousOrigins: Math.floor(finiteNumber(raw.spontaneousOrigins, 0, 0, Number.MAX_SAFE_INTEGER)),
     genesTransferred: Math.floor(finiteNumber(raw.genesTransferred, 0, 0, Number.MAX_SAFE_INTEGER)),
+    ...(isRecord(raw.forcing)
+      ? {
+          forcing: {
+            rng: Math.floor(finiteNumber(raw.forcing.rng, 1, 0, 0xffffffff)) >>> 0,
+            ventDrift: Array.isArray(raw.forcing.ventDrift) ? raw.forcing.ventDrift.map((value) => finiteNumber(value, 1, 0.15, 1.8)) : [],
+            snowAccumulator: finiteNumber(raw.forcing.snowAccumulator, 0, 0, 10),
+            ...(raw.forcing.baseOceanSwell !== undefined ? { baseOceanSwell: finiteNumber(raw.forcing.baseOceanSwell, 0, 0, 1) } : {})
+          }
+        }
+      : {}),
     milestones: normalizeMilestoneLog(raw.milestones),
     nextColonyId: Math.floor(finiteNumber(raw.nextColonyId, 1, 1, Number.MAX_SAFE_INTEGER)),
     vents: Array.isArray(raw.vents) ? raw.vents.map((vent, index) => normalizeVent(vent, base.vents[index] ?? base.vents[0])) : base.vents,
@@ -5901,10 +5979,12 @@ function directSwellContext(
 }
 
 function effectiveActivity(vent: Vent): number {
-  if (vent.pulseTimer <= 0) return clamp(vent.activity, 0.18, 2.85);
+  // WP-32: long-term drift multiplies activity (absent = exactly 1, so classic is unchanged).
+  const drift = vent.drift ?? 1;
+  if (vent.pulseTimer <= 0) return clamp(vent.activity * drift, 0.18, 2.85);
   const pulseProgress = 1 - vent.pulseTimer / 120;
   const pulse = Math.sin(clamp(pulseProgress, 0, 1) * Math.PI) * vent.pulseStrength;
-  return clamp(vent.activity + pulse, 0.18, 2.85);
+  return clamp((vent.activity + pulse) * drift, 0.18, 2.85);
 }
 
 function ventFlowScale(ventOutput: number): number {

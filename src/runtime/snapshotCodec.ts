@@ -56,7 +56,7 @@ import type {
 } from "../abiogenesis/state";
 
 export const SNAPSHOT_CODEC_ID = "abiogenesis.snapshot";
-export const SNAPSHOT_CODEC_VERSION = 1;
+export const SNAPSHOT_CODEC_VERSION = 2;
 export const SNAPSHOT_MEMBRANE_POINTS = 16;
 export const SNAPSHOT_MAX_FLAGELLA = 6;
 
@@ -88,7 +88,9 @@ export const VENT_FIELDS = [
   "phase",
   "direction",
   "spread",
-  "jet"
+  "jet",
+  // WP-32 forcing drift; NaN in the buffer means "absent".
+  "drift"
 ] as const satisfies readonly (keyof Vent)[];
 
 /** Component order of `emitter.data` (f32 x 10). */
@@ -184,7 +186,7 @@ export const CORE_SECTION_DOCS: Readonly<Record<string, string>> = {
   "cloud.age": "f32",
   "cloud.kind": "u8 FOOD_CLOUD_KINDS index",
   "deposit.amount": "f32 per floor column (counts.deposits columns across the world width)",
-  "vent.data": "f64 x12 VENT_FIELDS",
+  "vent.data": "f64 x13 VENT_FIELDS",
   "emitter.data": "f32 x10 EMITTER_FIELDS",
   "emitter.kind": "u8 FOOD_EMITTER_KINDS index",
   "seep.data": "f32 x12 SEEP_FIELDS",
@@ -751,7 +753,7 @@ function writeVents(vents: readonly Vent[], views: Record<string, SectionArray>)
   const data = views["vent.data"] as Float64Array;
   for (let i = 0; i < vents.length; i += 1) {
     const base = i * VENT_FIELDS.length;
-    for (let f = 0; f < VENT_FIELDS.length; f += 1) data[base + f] = vents[i][VENT_FIELDS[f]];
+    for (let f = 0; f < VENT_FIELDS.length; f += 1) data[base + f] = vents[i][VENT_FIELDS[f]] ?? Number.NaN;
   }
 }
 
@@ -1272,7 +1274,11 @@ export class LegacySnapshotDecoder {
     for (let i = 0; i < count; i += 1) {
       const vent = pool[i];
       const base = i * VENT_FIELDS.length;
-      for (let f = 0; f < VENT_FIELDS.length; f += 1) vent[VENT_FIELDS[f]] = data[base + f];
+      for (let f = 0; f < VENT_FIELDS.length; f += 1) {
+        const value = data[base + f];
+        if (VENT_FIELDS[f] === "drift" && Number.isNaN(value)) delete vent.drift;
+        else vent[VENT_FIELDS[f]] = value;
+      }
       out[i] = vent;
     }
   }

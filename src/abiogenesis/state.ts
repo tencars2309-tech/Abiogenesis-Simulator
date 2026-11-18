@@ -148,6 +148,16 @@ export type AbiogenesisSettings = {
   horizontalTransferRate: number;
   /** WP-46: chance that a successful engulfment keeps the prey alive as a symbiont (before prey-chemistry bonus). */
   endosymbiosisChance: number;
+  /** WP-32: master switch for deep-time forcing (off in the golden flow test). */
+  forcingEnabled: boolean;
+  /** WP-32: surface light cycle: sim time, the real clock, or constant. */
+  dayNightMode: "sim" | "clock" | "off";
+  /** WP-32: ticks per day/night cycle in sim mode. */
+  dayLengthTicks: number;
+  /** WP-32: stationary spread of each vent's long-term activity multiplier. */
+  ventDriftStrength: number;
+  /** WP-32: marine snow particles per tick (average, seasonally pulsed). */
+  marineSnowRate: number;
   replicationFoodTarget: number;
   founderProtocellEnergy: number;
   maxProtocellEnergy: number;
@@ -291,6 +301,8 @@ export type FlowField = {
 };
 
 export type Vent = {
+  /** WP-32: long-term activity multiplier from forcing (absent = 1). */
+  drift?: number;
   id: number;
   x: number;
   y: number;
@@ -505,6 +517,16 @@ export type MilestoneLog = {
   cooldowns: Record<string, number>;
 };
 
+/** WP-32: environmental forcing state (own random stream). */
+export type ForcingState = {
+  rng: number;
+  /** Long-term activity multiplier per vent (1 = classic). */
+  ventDrift: number[];
+  snowAccumulator: number;
+  /** Ocean swell before the current volcanic event, to relax back to. */
+  baseOceanSwell?: number;
+};
+
 /** WP-46: an engulfed cell kept alive as an organelle. */
 export type Symbiont = {
   /** Enzyme pathway it contributes (ENZYME code). */
@@ -643,6 +665,8 @@ export type AbiogenesisState = {
   spontaneousOrigins?: number;
   /** WP-43: genes copied between neighbouring cells. */
   genesTransferred?: number;
+  /** WP-32: environmental forcing state. */
+  forcing?: ForcingState;
   /** WP-45: next colony id. */
   nextColonyId?: number;
   /** WP-48: detected milestones and eras. */

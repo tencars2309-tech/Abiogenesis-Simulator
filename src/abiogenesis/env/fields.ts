@@ -118,10 +118,11 @@ function clamp(value: number, min: number, max: number): number {
 
 /** Same formula as `effectiveActivity` in sim.ts (kept private there). Keep in sync. */
 export function effectiveVentActivity(vent: Vent): number {
-  if (vent.pulseTimer <= 0) return clamp(vent.activity, 0.18, 2.85);
+  const drift = vent.drift ?? 1;
+  if (vent.pulseTimer <= 0) return clamp(vent.activity * drift, 0.18, 2.85);
   const pulseProgress = 1 - vent.pulseTimer / 120;
   const pulse = Math.sin(clamp(pulseProgress, 0, 1) * Math.PI) * vent.pulseStrength;
-  return clamp(vent.activity + pulse, 0.18, 2.85);
+  return clamp((vent.activity + pulse) * drift, 0.18, 2.85);
 }
 
 /** Seep activity: sim.ts's slow pulse, without the micro-seep flicker. */
