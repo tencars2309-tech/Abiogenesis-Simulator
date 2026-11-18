@@ -557,6 +557,33 @@ test("controllers: bounded outputs, and a world with brains resumes exactly (WP-
   assert.deepEqual(resumed.getSerializableSnapshot(), uninterrupted.getSerializableSnapshot());
 });
 
+test("colonies: sticky daughters stay together and a colony is a bigger target (WP-45)", () => {
+  const sim = new AbiogenesisSim(lightweightSettings({ abiogenesisRate: 0, baseMutationRate: 0 }), 5);
+  sim.applyCommand({ type: "seedProtocells", count: 1, x: 300, y: 120 });
+  const founder = sim.state.protocells[0];
+  founder.genome!.genes.push({ k: "adhesion", v: [0, 1] });
+  // Re-attach via a save/load so expression-derived fields are refreshed.
+  const reloaded = new AbiogenesisSim(lightweightSettings({ abiogenesisRate: 0, baseMutationRate: 0 }), 5);
+  reloaded.rebuildSimulationFromState(sim.getSerializableSnapshot());
+  const cell = reloaded.state.protocells[0];
+  assert.equal(cell.adhesionKin, 1);
+  // Make it divide repeatedly by keeping it fed.
+  for (let tick = 0; tick < 400; tick += 1) {
+    for (const member of reloaded.state.protocells) member.energy = member.maxEnergy;
+    reloaded.step(1);
+  }
+  const members = reloaded.state.protocells.filter((member) => member.colonyId !== undefined);
+  assert.ok(members.length >= 4, `kin-sticky lineage forms a colony (got ${members.length} members)`);
+  const colonyIds = new Set(members.map((member) => member.colonyId));
+  assert.ok(colonyIds.size <= 2, "members share a colony id");
+
+  const predator = { ...members[0], id: 999_999, colonyId: undefined, colonySize: 1, size: members[0].size * 1.3 };
+  predator.features = { carnivorous: { enabled: true, level: 2, costMultiplier: 1 } };
+  const lone = { ...members[1], colonyId: undefined, colonySize: 1 };
+  assert.ok(canPredatorEat(predator, lone), "a lone cell is fair game");
+  assert.ok(!canPredatorEat(predator, members[1]), "the same cell inside a colony is too big to engulf");
+});
+
 test("the same seed produces an identical world without touching Math.random", () => {
   const build = (): AbiogenesisSim => {
     const sim = new AbiogenesisSim(lightweightSettings({ ventOutput: 0.3, chemicalHazeEnabled: true }), 0x5eed1234);

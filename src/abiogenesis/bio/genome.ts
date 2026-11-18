@@ -387,6 +387,9 @@ export type ExpressedPhenotype = {
   parasiteKey: number;
   /** Weights of the first expressed controller gene (WP-41), or null. */
   controller: number[] | null;
+  /** WP-45: stickiness to kin (colonies) and to surfaces (mats), 0..1. */
+  adhesionKin: number;
+  adhesionSurface: number;
   geneUpkeep: number;
   sizeCostFactor: number;
 };
@@ -416,6 +419,8 @@ export function expressGenome(
   let resistance = 0;
   let receptor = -1;
   let controller: number[] | null = null;
+  let adhesionKin = 0;
+  let adhesionSurface = 0;
   let parasiteKey = 0;
   let upkeep = 0;
 
@@ -476,6 +481,8 @@ export function expressGenome(
         break;
       case "adhesion":
         upkeep += ADHESION_UPKEEP * (finite(v[0], 0) + finite(v[1], 0));
+        adhesionSurface = Math.max(adhesionSurface, clamp(finite(v[0], 0), 0, 1));
+        adhesionKin = Math.max(adhesionKin, clamp(finite(v[1], 0), 0, 1));
         break;
       case "detox":
         upkeep += DETOX_UPKEEP * clamp(finite(v[0], 0), 0, 1);
@@ -545,6 +552,8 @@ export function expressGenome(
     receptor: Math.max(0, receptor),
     parasiteKey,
     controller,
+    adhesionKin,
+    adhesionSurface,
     geneUpkeep: Math.max(0, upkeep - FOUNDER_UPKEEP),
     sizeCostFactor: Math.pow(baseSize / limits.founderSize, exponent)
   };

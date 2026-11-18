@@ -540,6 +540,13 @@ export type Protocell = {
   controller?: number[];
   /** WP-41: controller hidden state then outputs (persists so saves resume exactly). */
   ctl?: number[];
+  /** WP-45: stickiness to kin and to surfaces (from adhesion genes). */
+  adhesionKin?: number;
+  adhesionSurface?: number;
+  /** WP-45: members of one colony share this id; absent for free-living cells. */
+  colonyId?: number;
+  /** WP-45: number of members in this cell's colony (refreshed each tick). */
+  colonySize?: number;
 };
 
 export type UpgradeParticle = {
@@ -612,6 +619,8 @@ export type AbiogenesisState = {
   spontaneousOrigins?: number;
   /** WP-43: genes copied between neighbouring cells. */
   genesTransferred?: number;
+  /** WP-45: next colony id. */
+  nextColonyId?: number;
   /** WP-48: detected milestones and eras. */
   milestones?: MilestoneLog;
   deathsByCause?: Partial<Record<ProtocellDeathCause, number>>;

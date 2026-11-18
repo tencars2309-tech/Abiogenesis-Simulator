@@ -285,7 +285,7 @@ export function lyticBreachLevel(cell: Protocell): number {
  */
 export function predationSuccessChance(predator: Protocell, prey: Protocell): number {
   if (!canPredatorEat(predator, prey)) return 0;
-  const sizeRatio = predator.size / Math.max(0.1, prey.size);
+  const sizeRatio = predator.size / Math.max(0.1, effectivePreySize(prey));
   const sizeAdvantage = clamp((sizeRatio - 1) / 0.5, 0, 1);
   const level = carnivoryLevel(predator);
   const base = 0.2 + 0.55 * sizeAdvantage + 0.06 * (level - 1);
@@ -496,10 +496,15 @@ export function applyMovementPulse(
   return { applied: true, fx, fy, energyCost };
 }
 
+function effectivePreySize(prey: Protocell): number {
+  return prey.size * Math.sqrt(Math.max(1, prey.colonySize ?? 1));
+}
+
 export function canPredatorEat(predator: Protocell, prey: Protocell): boolean {
   if (predator.id === prey.id) return false;
   if (!isCarnivorous(predator)) return false;
-  if (prey.size >= predator.size) return false;
+  // WP-45: a colony is effectively a bigger target than any one of its members.
+  if (effectivePreySize(prey) >= predator.size) return false;
 
   if (isCarnivorous(prey)) {
     return carnivoryLevel(predator) > carnivoryLevel(prey);

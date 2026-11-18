@@ -529,6 +529,7 @@ export class AbiogenesisSim {
   private readonly protocellFlowScratch: FlowSample = { vx: 0, vy: 0 };
   private poreSites: PoreSite[] = [];
   private readonly controllerInputs = new Float64Array(CONTROLLER_INPUTS);
+  private readonly colonyScratch = new Map<number, { n: number; x: number; y: number; vx: number; vy: number; energy: number; size: number }>();
   private poreSiteKey = "";
   /** WP-44: crowding stress multiplier on upkeep, refreshed once per tick. */
   private crowdingMultiplier = 1;
@@ -2659,6 +2660,7 @@ export class AbiogenesisSim {
     const eatenFoodIds = new Set<number>();
     const nextCells: Protocell[] = [];
     // WP-44: smooth density stress so the tank cannot balloon past what a wallpaper can afford.
+    this.updateColonies(dt);
     const crowding = this.state.protocells.length / Math.max(1, this.settings.populationSoftCap);
     this.crowdingMultiplier = 1 + this.settings.crowdingCostStrength * crowding * crowding * crowding * crowding;
 
@@ -2737,6 +2739,13 @@ export class AbiogenesisSim {
         cell.vy = flow.vy < -0.32 && flowStrength > 0.42 ? flow.vy * (0.04 + movementSlip * 0.08) : upwardVelocity;
       } else if (Math.abs(cell.y - floorY) < 1.8 && cell.vy > -0.05) {
         touchingSubstrate = true;
+      }
+      // WP-45: surface-sticky cells anchor to the floor (the beginning of a mat),
+      // unless an evolved controller chooses to let go.
+      const surfaceGrip = cell.adhesionSurface ?? 0;
+      if (touchingSubstrate && surfaceGrip >= 0.3 && (!cell.ctl || controllerOutput(cell.ctl, ACT.adhere) > -0.3)) {
+        cell.vx *= 1 - surfaceGrip * 0.85;
+        cell.vy = Math.min(cell.vy, 0) * (1 - surfaceGrip);
       }
 
       if (isCarnivore) {
@@ -3200,6 +3209,7 @@ export class AbiogenesisSim {
     const inheritedEnergy = Math.max(1, (parent.energy - surcharge) / 2);
     const first = this.createInheritedCell(parent, inheritedEnergy, angle);
     const second = this.createInheritedCell(parent, inheritedEnergy, angle + Math.PI);
+    this.assignColony(parent, first, second);
     const firstInnovation = featureInnovation(parent, first);
     const secondInnovation = featureInnovation(parent, second);
     if (firstInnovation?.gained) first.colorGenome = mutateColorGenome(first.colorGenome, COLOR_INNOVATION_SHIFT_MULTIPLIER, true);
@@ -3213,6 +3223,90 @@ export class AbiogenesisSim {
 
     this.state.counters.births += 2;
     return [first, second];
+  }
+
+  /**
+   * WP-45: sticky daughters can stay together. Each daughter's own kin adhesion
+   * decides whether it stays bonded; a new colony forms only when both stay.
+   * Colonies are capped so one clump cannot swallow the tank.
+   */
+  private assignColony(parent: Protocell, first: Protocell, second: Protocell): void {
+    const stays = (daughter: Protocell): boolean => {
+      const kin = daughter.adhesionKin ?? 0;
+      return kin >= 0.25 && random() < 0.4 + 0.6 * kin;
+    };
+    const firstStays = stays(first);
+    const secondStays = stays(second);
+    const parentColony = parent.colonyId;
+    const colonySize = parentColony !== undefined ? parent.colonySize ?? 1 : 0;
+    if (parentColony !== undefined && colonySize < MAX_COLONY_SIZE) {
+      if (firstStays) first.colonyId = parentColony;
+      if (secondStays) second.colonyId = parentColony;
+    } else if (parentColony === undefined && firstStays && secondStays) {
+      const id = (this.state.nextColonyId = (this.state.nextColonyId ?? 1) + 1);
+      first.colonyId = id;
+      second.colonyId = id;
+    }
+  }
+
+  /**
+   * WP-45: colony mechanics, once per tick before cells move. Members are pulled
+   * toward their colony's centre (soft springs), share velocity so the clump moves
+   * and sinks as one, and strongly bonded colonies share energy. Bonds break when
+   * stretched too far or, rarely, at random for weakly sticky cells.
+   */
+  private updateColonies(dt: number): void {
+    const colonies = this.colonyScratch;
+    colonies.clear();
+    for (const cell of this.state.protocells) {
+      if (cell.colonyId === undefined) continue;
+      let entry = colonies.get(cell.colonyId);
+      if (!entry) {
+        entry = { n: 0, x: 0, y: 0, vx: 0, vy: 0, energy: 0, size: 0 };
+        colonies.set(cell.colonyId, entry);
+      }
+      entry.n += 1;
+      entry.x += cell.x;
+      entry.y += cell.y;
+      entry.vx += cell.vx;
+      entry.vy += cell.vy;
+      entry.energy += cell.energy;
+      entry.size += cell.size;
+    }
+    for (const cell of this.state.protocells) {
+      if (cell.colonyId === undefined) {
+        cell.colonySize = 1;
+        continue;
+      }
+      const entry = colonies.get(cell.colonyId)!;
+      if (entry.n < 2) {
+        delete cell.colonyId;
+        cell.colonySize = 1;
+        continue;
+      }
+      cell.colonySize = entry.n;
+      const cx = entry.x / entry.n;
+      const cy = entry.y / entry.n;
+      const dx = cx - cell.x;
+      const dy = cy - cell.y;
+      const distance = Math.hypot(dx, dy);
+      const rest = Math.sqrt(entry.n) * (entry.size / entry.n) * 1.3;
+      const kin = cell.adhesionKin ?? 0;
+      if (distance > rest * 4 || random() < (1 - kin) * 0.0004 * dt) {
+        delete cell.colonyId;
+        cell.colonySize = 1;
+        continue;
+      }
+      if (distance > rest && distance > 0.001) {
+        const pull = ((distance - rest) / distance) * 0.02 * dt;
+        cell.vx += dx * pull;
+        cell.vy += dy * pull;
+      }
+      const blend = Math.min(1, 0.15 * dt);
+      cell.vx += (entry.vx / entry.n - cell.vx) * blend;
+      cell.vy += (entry.vy / entry.n - cell.vy) * blend;
+      if (kin >= 0.6) cell.energy += (entry.energy / entry.n - cell.energy) * Math.min(1, 0.02 * dt);
+    }
   }
 
   private countInnovation(innovation: FeatureJumpResult | null): void {
@@ -3257,7 +3351,9 @@ export class AbiogenesisSim {
       sizeCostFactor: phenotype.sizeCostFactor,
       receptor: phenotype.receptor,
       parasiteKey: phenotype.parasiteKey,
-      ...(phenotype.controller ? { controller: phenotype.controller, ctl: createControllerState() } : {})
+      ...(phenotype.controller ? { controller: phenotype.controller, ctl: createControllerState() } : {}),
+      adhesionKin: phenotype.adhesionKin,
+      adhesionSurface: phenotype.adhesionSurface
     };
     ensureBodyOrientation(cell, parent.orientation);
     ensureEnergyFields(cell, this.settings);
@@ -3680,6 +3776,7 @@ function createInitialState(
     spontaneousOrigins: 0,
     genesTransferred: 0,
     milestones: createMilestoneLog(),
+    nextColonyId: 1,
     vents,
     foodEmitters: createDefaultFoodEmitters(settings, vents),
     bottomSeeps: createDefaultBottomSeeps(settings),
@@ -3875,6 +3972,7 @@ function normalizeLoadedState(
     spontaneousOrigins: Math.floor(finiteNumber(raw.spontaneousOrigins, 0, 0, Number.MAX_SAFE_INTEGER)),
     genesTransferred: Math.floor(finiteNumber(raw.genesTransferred, 0, 0, Number.MAX_SAFE_INTEGER)),
     milestones: normalizeMilestoneLog(raw.milestones),
+    nextColonyId: Math.floor(finiteNumber(raw.nextColonyId, 1, 1, Number.MAX_SAFE_INTEGER)),
     vents: Array.isArray(raw.vents) ? raw.vents.map((vent, index) => normalizeVent(vent, base.vents[index] ?? base.vents[0])) : base.vents,
     foodEmitters: Array.isArray(raw.foodEmitters)
       ? raw.foodEmitters.map((emitter) => normalizeFoodEmitter(emitter)).filter((emitter): emitter is FoodEmitter => Boolean(emitter))
@@ -4364,6 +4462,8 @@ function normalizeProtocell(input: unknown, settings: AbiogenesisSettings): Prot
     morphology,
     features: normalizeCellFeatures(input.features, settings)
   };
+  // WP-45: colony membership persists.
+  if (typeof input.colonyId === "number" && Number.isFinite(input.colonyId)) cell.colonyId = Math.floor(input.colonyId);
   // WP-41: controller state persists so a resumed world continues exactly.
   if (Array.isArray(input.ctl)) cell.ctl = input.ctl.map((value) => finiteNumber(value, 0, -1, 1));
   // WP-40: keep a saved genome; saves from before genomes get one built from the phenotype.
@@ -4412,6 +4512,9 @@ function normalizeMilestoneLog(input: unknown): MilestoneLog {
   };
 }
 
+/** WP-45: colonies stop growing past this many members (new daughters bud off). */
+const MAX_COLONY_SIZE = 32;
+
 /** Structural biomass of a cell body, in energy units (released as detritus when it dies). */
 function bodyBiomass(cell: Protocell): number {
   return 0.8 * cell.baseSize * cell.baseSize;
@@ -4438,6 +4541,8 @@ function attachGenome(cell: Protocell, settings: AbiogenesisSettings, genome?: G
   cell.receptor = expressed.receptor;
   cell.parasiteKey = expressed.parasiteKey;
   cell.controller = expressed.controller ?? undefined;
+  cell.adhesionKin = expressed.adhesionKin;
+  cell.adhesionSurface = expressed.adhesionSurface;
   if (cell.controller && (!Array.isArray(cell.ctl) || cell.ctl.length !== CONTROLLER_STATE_SIZE)) cell.ctl = createControllerState();
   if (!cell.controller) delete cell.ctl;
   cell.sizeCostFactor = Math.pow(cell.baseSize / FOUNDER_SIZE, finiteNumber(settings.metabolicSizeExponent, 2.25, 0, 4));
