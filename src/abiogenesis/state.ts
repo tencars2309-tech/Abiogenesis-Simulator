@@ -59,6 +59,9 @@ export type SpeciesRelationships = {
   preyConsumed: Record<SpeciesId, number>;
   eatenBy: Record<SpeciesId, number>;
   descendants: SpeciesId[];
+  preyConsumedTotal?: number;
+  eatenByTotal?: number;
+  compacted?: boolean;
 };
 
 export type SpeciesRecord = {
@@ -487,9 +490,25 @@ export type AbiogenesisCounters = {
   featureLossEvents: number;
 };
 
+export type AbiogenesisRuntimeState = {
+  foodEmitBudgets: number[];
+  secondaryEmitterBudgets: number[];
+  bottomSeepBudgets: number[];
+  ventTargetTimers: number[];
+  offscreenFoodBudget: number;
+  volcanicEventTimer: number;
+  foodCloudMergeTimer: number;
+  statsRefreshTimer: number;
+  flowFieldUpdateAccumulator: number;
+  flowFieldNeedsRefresh: boolean;
+};
+
 export type AbiogenesisState = {
   version: 1;
   elapsedTicks: number;
+  randomSeed: number;
+  randomState: number;
+  runtime: AbiogenesisRuntimeState;
   settings: AbiogenesisSettings;
   stats: AbiogenesisStats;
   counters: AbiogenesisCounters;

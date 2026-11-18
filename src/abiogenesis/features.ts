@@ -7,6 +7,7 @@ import type {
   MovementTrait,
   Protocell
 } from "./state";
+import { random } from "../runtime/rng";
 
 export const NORMAL_CELL_COLOR = "#b8fff0";
 export const MOVEMENT_CELL_COLOR = "#ffb45f";
@@ -86,7 +87,7 @@ export type MovementImpulseResult = {
   energyCost: number;
 };
 
-export function ensureBodyOrientation(cell: Protocell, fallbackAngle = Math.random() * TAU): void {
+export function ensureBodyOrientation(cell: Protocell, fallbackAngle = random() * TAU): void {
   if (!Number.isFinite(cell.orientation)) {
     const movementHeading = cell.features.movement?.headingOffset;
     cell.orientation = wrapAngle(typeof movementHeading === "number" && Number.isFinite(movementHeading) ? movementHeading : fallbackAngle);
@@ -152,7 +153,7 @@ export function cloneMovementTrait(movement: MovementTrait): MovementTrait {
     pulseMode: hasRhythmicBeating ? "pattern" : "synchronous",
     pulsePattern: hasRhythmicBeating ? pulsePattern : [0],
     patternIndex: Math.floor(clamp(movement.patternIndex, 0, Math.max(0, pulsePattern.length - 1))),
-    headingOffset: wrapAngle(Number.isFinite(movement.headingOffset) ? movement.headingOffset : Math.random() * TAU),
+    headingOffset: wrapAngle(Number.isFinite(movement.headingOffset) ? movement.headingOffset : random() * TAU),
     headingDrift: clamp(Number.isFinite(movement.headingDrift) ? movement.headingDrift : 0.02, MIN_HEADING_DRIFT, MAX_HEADING_DRIFT),
     pulseJitter: clamp(
       Number.isFinite(movement.pulseJitter)
@@ -168,7 +169,7 @@ export function cloneMovementTrait(movement: MovementTrait): MovementTrait {
   };
 }
 
-export function createInitialMovementTrait(rng: () => number = Math.random): MovementTrait {
+export function createInitialMovementTrait(rng: () => number = random): MovementTrait {
   const interval = randomBetween(120, 260, rng);
   return {
     flagella: [{ angle: rng() * TAU, force: randomBetween(0.05, 0.16, rng) }],
@@ -187,7 +188,7 @@ export function createInitialMovementTrait(rng: () => number = Math.random): Mov
   };
 }
 
-export function addMovementFlagellum(movement: MovementTrait, rng: () => number = Math.random): boolean {
+export function addMovementFlagellum(movement: MovementTrait, rng: () => number = random): boolean {
   if (movement.flagella.length >= MAX_FLAGELLA) return false;
   movement.flagella.push({ angle: rng() * TAU, force: randomBetween(0.05, 0.18, rng) });
   if (movement.rhythmicBeating?.enabled) {
@@ -198,7 +199,7 @@ export function addMovementFlagellum(movement: MovementTrait, rng: () => number 
 
 export function applyEvolutionaryJump(
   features: CellFeatures,
-  rng: () => number = Math.random
+  rng: () => number = random
 ): FeatureJumpResult {
   const selected = weightedFeature(features, rng);
 
@@ -259,7 +260,7 @@ export function mutateInheritedFeatures(
   features: CellFeatures,
   baseMutationRate: number,
   settings: Partial<DefenseTraitMutationSettings> = {},
-  rng: () => number = Math.random
+  rng: () => number = random
 ): CellFeatures {
   const defenseSettings = { ...DEFAULT_DEFENSE_MUTATION_SETTINGS, ...settings };
   const next = cloneFeatures(features);
@@ -396,7 +397,7 @@ function armsRaceCostMultiplier(trait: { costMultiplier?: number } | undefined, 
   );
 }
 
-export function mutateMovementTrait(movement: MovementTrait, rng: () => number = Math.random): void {
+export function mutateMovementTrait(movement: MovementTrait, rng: () => number = random): void {
   const rate = movement.mutationRate;
   for (const flagellum of movement.flagella) {
     if (rng() < 0.58 + rate) flagellum.angle = wrapAngle(flagellum.angle + randomBetween(-0.25, 0.25, rng));
@@ -444,9 +445,9 @@ export function applyMovementPulse(
 
   const activeFlagella = getActiveFlagella(movement);
   ensureBodyOrientation(cell, movement.headingOffset);
-  cell.angularVelocity += randomBetween(-movement.headingDrift, movement.headingDrift, Math.random) * 0.35;
-  if (Math.random() < movement.tumbleChance) {
-    cell.angularVelocity += randomBetween(-movement.tumbleStrength, movement.tumbleStrength, Math.random) * 0.22;
+  cell.angularVelocity += randomBetween(-movement.headingDrift, movement.headingDrift, random) * 0.35;
+  if (random() < movement.tumbleChance) {
+    cell.angularVelocity += randomBetween(-movement.tumbleStrength, movement.tumbleStrength, random) * 0.22;
   }
   cell.angularVelocity = clamp(cell.angularVelocity, -0.45, 0.45);
 
@@ -457,7 +458,7 @@ export function applyMovementPulse(
 
   for (const flagellum of activeFlagella) {
     const attachmentAngle = cell.orientation + flagellum.angle;
-    const jitter = randomBetween(-movement.pulseJitter, movement.pulseJitter, Math.random);
+    const jitter = randomBetween(-movement.pulseJitter, movement.pulseJitter, random);
     const forceAngle = attachmentAngle + Math.PI + jitter;
     fx += Math.cos(forceAngle) * flagellum.force;
     fy += Math.sin(forceAngle) * flagellum.force;
@@ -477,7 +478,7 @@ export function applyMovementPulse(
   cell.angularVelocity = clamp(cell.angularVelocity + torque * 0.035 * sizePenalty * turningEfficiency, -0.45, 0.45);
   cell.energy = Math.max(0, cell.energy - energyCost);
   movement.impulseFlash = 1;
-  movement.cooldown = movement.interval * randomBetween(0.85, 1.15, Math.random);
+  movement.cooldown = movement.interval * randomBetween(0.85, 1.15, random);
   movement.headingOffset = cell.orientation;
 
   return { applied: true, fx, fy, energyCost };

@@ -14,6 +14,7 @@ import {
   updateBodyOrientation
 } from "./features";
 import { SpatialGrid } from "./spatialGrid";
+import { mulberry32Next, mulberry32Value, random, withRandomSource } from "../runtime/rng";
 import {
   DEEP_SEA_VENT_VISUALS,
   type EnvironmentBottomSeepSpec,
@@ -659,6 +660,9 @@ export class AbiogenesisSim {
       ensureTaxonomyState(candidate.state, candidate.settings);
       candidate.rebuildRuntimeFromState("load-validation", true);
     });
+    // Load-time repairs may draw random numbers; they must not advance the saved
+    // stream, or a resumed world would diverge from the one that was saved.
+    candidate.state.randomState = loadedRandom.randomState;
 
     this.settings = candidate.settings;
     this.state = candidate.state;
@@ -687,9 +691,10 @@ export class AbiogenesisSim {
   }
 
   private nextRandom(): number {
-    const result = advanceSimulationRandom(this.state.randomState);
-    this.state.randomState = result.state;
-    return result.value;
+    // Same sequence as advanceSimulationRandom, without allocating a result object.
+    const state = mulberry32Next(this.state.randomState >>> 0);
+    this.state.randomState = state;
+    return mulberry32Value(state);
   }
 
   private withRandom<T>(operation: () => T): T {
@@ -900,7 +905,7 @@ export class AbiogenesisSim {
       case "pulseVents":
         for (const vent of this.state.vents) {
           vent.pulseTimer = 120;
-          vent.pulseStrength = 0.45 + Math.random() * 0.45;
+          vent.pulseStrength = 0.45 + random() * 0.45;
         }
         break;
       case "triggerVolcanicEvent":
@@ -1230,16 +1235,16 @@ export class AbiogenesisSim {
       this.ventTargetTimers[index] -= dt;
 
       if (this.ventTargetTimers[index] <= 0) {
-        const variation = visual.jet > 0.9 ? 0.76 + Math.random() * 0.72 : 0.66 + Math.random() * 0.62;
+        const variation = visual.jet > 0.9 ? 0.76 + random() * 0.72 : 0.66 + random() * 0.62;
         vent.targetActivity = clamp(baseActivity * variation, 0.22, 1.85);
-        this.ventTargetTimers[index] = visual.pulseInterval * (0.65 + Math.random() * 0.7);
+        this.ventTargetTimers[index] = visual.pulseInterval * (0.65 + random() * 0.7);
       }
 
       if (vent.pulseTimer > 0) {
         vent.pulseTimer = Math.max(0, vent.pulseTimer - dt);
-      } else if (Math.random() < (0.0011 + visual.pulseStrength * 0.001) * dt) {
-        vent.pulseTimer = 85 + Math.random() * 85;
-        vent.pulseStrength = visual.pulseStrength * (0.72 + Math.random() * 0.5);
+      } else if (random() < (0.0011 + visual.pulseStrength * 0.001) * dt) {
+        vent.pulseTimer = 85 + random() * 85;
+        vent.pulseStrength = visual.pulseStrength * (0.72 + random() * 0.5);
       }
 
       const slowDrift = Math.sin(frame * 0.015 + vent.phase) * 0.06;
@@ -1443,7 +1448,7 @@ export class AbiogenesisSim {
       this.foodEmitBudgets[index] += emissionRate;
       let spawnCount = Math.floor(this.foodEmitBudgets[index]);
       this.foodEmitBudgets[index] -= spawnCount;
-      if (Math.random() < this.foodEmitBudgets[index]) {
+      if (random() < this.foodEmitBudgets[index]) {
         spawnCount += 1;
         this.foodEmitBudgets[index] = Math.max(0, this.foodEmitBudgets[index] - 1);
       }
@@ -1479,7 +1484,7 @@ export class AbiogenesisSim {
       this.offscreenFoodBudget += this.settings.offscreenFoodInflow * (0.22 + this.settings.offscreenFoodInflow * 0.035) * currentBoost * dt;
       let spawnCount = Math.floor(this.offscreenFoodBudget);
       this.offscreenFoodBudget -= spawnCount;
-      if (Math.random() < this.offscreenFoodBudget) {
+      if (random() < this.offscreenFoodBudget) {
         spawnCount += 1;
         this.offscreenFoodBudget = Math.max(0, this.offscreenFoodBudget - 1);
       }
@@ -1552,7 +1557,7 @@ export class AbiogenesisSim {
       this.secondaryEmitterBudgets[index] += emissionRate;
       let spawnCount = Math.floor(this.secondaryEmitterBudgets[index]);
       this.secondaryEmitterBudgets[index] -= spawnCount;
-      if (Math.random() < this.secondaryEmitterBudgets[index]) {
+      if (random() < this.secondaryEmitterBudgets[index]) {
         spawnCount += 1;
         this.secondaryEmitterBudgets[index] = Math.max(0, this.secondaryEmitterBudgets[index] - 1);
       }
@@ -1581,7 +1586,7 @@ export class AbiogenesisSim {
       this.bottomSeepBudgets[index] += particleRate;
       let spawnCount = Math.floor(this.bottomSeepBudgets[index]);
       this.bottomSeepBudgets[index] -= spawnCount;
-      if (Math.random() < this.bottomSeepBudgets[index]) {
+      if (random() < this.bottomSeepBudgets[index]) {
         spawnCount += 1;
         this.bottomSeepBudgets[index] = Math.max(0, this.bottomSeepBudgets[index] - 1);
       }
@@ -1612,7 +1617,7 @@ export class AbiogenesisSim {
   private addBottomSeepSourceCloud(seep: BottomSeepEmitter, count: number, activity: number): void {
     if (count <= 0) return;
     const strataMap = isStrataVentMap(this.settings);
-    const origin = this.bottomSeepPoint(seep, Math.random());
+    const origin = this.bottomSeepPoint(seep, random());
     const energy = count * (0.3 + activity * 0.11 + seep.output * 0.16);
     const radius = clamp(8 + Math.sqrt(energy) * 2.2 + seep.spread * 0.14, 10, this.settings.foodCloudMaxRadius * 0.56);
     const cloud: FoodCloud = {
@@ -1634,9 +1639,9 @@ export class AbiogenesisSim {
   private createBottomSeepFoodParticle(seep: BottomSeepEmitter, activity: number): ChemicalParticle {
     const strataMap = isStrataVentMap(this.settings);
     const particleShare = Math.max(0.001, seep.denseFraction + seep.floatyFraction);
-    const kind = Math.random() < seep.denseFraction / particleShare ? "dense" : "floaty";
+    const kind = random() < seep.denseFraction / particleShare ? "dense" : "floaty";
     const profile = foodProfile(kind);
-    const origin = this.bottomSeepPoint(seep, Math.random());
+    const origin = this.bottomSeepPoint(seep, random());
     const direction = -Math.PI / 2 + Math.sin(this.state.elapsedTicks * 0.006 + seep.pulsePhase) * 0.24 + randomBetween(-0.18, 0.18);
     const spread = Math.max(6, seep.spread);
     const lateral = randomBetween(-0.5, 0.5) * spread * (seep.kind === "diffuseSeepBand" ? 0.42 : 0.22);
@@ -1655,9 +1660,9 @@ export class AbiogenesisSim {
         profile.initialVy * (kind === "dense" ? 0.7 : 0.55) +
         (kind === "dense" ? profile.settlingSpeed * (strataMap ? 0.34 : 0.55) : strataMap ? -0.006 : 0.004) +
         randomBetween(strataMap ? -0.012 : -0.01, strataMap ? 0.01 : 0.012),
-      age: FRESH_FOOD_TICKS * (0.4 + Math.random() * 0.8),
-      energy: clamp(0.3 + activity * 0.12 + Math.random() * 0.2, 0.24, 0.7),
-      size: profile.size * (0.78 + Math.random() * 0.48),
+      age: FRESH_FOOD_TICKS * (0.4 + random() * 0.8),
+      energy: clamp(0.3 + activity * 0.12 + random() * 0.2, 0.24, 0.7),
+      size: profile.size * (0.78 + random() * 0.48),
       kind,
       buoyancy: kind === "dense" ? clamp(profile.buoyancy * (strataMap ? 0.78 : 0.8), 0.02, 0.24) : clamp(profile.buoyancy * (strataMap ? 0.92 : 0.72), 0.48, 0.94),
       settlingSpeed: profile.settlingSpeed * (kind === "dense" ? (strataMap ? 0.9 : 1.18) : strataMap ? 0.58 : 1.02),
@@ -1710,8 +1715,8 @@ export class AbiogenesisSim {
     if (count <= 0) return;
     const denseShare = this.settings.denseFoodFraction;
     const energy = count * (0.36 + denseShare * 0.26);
-    const fromLeft = Math.random() < 0.5;
-    const y = this.settings.worldHeight * (0.18 + Math.random() * 0.62);
+    const fromLeft = random() < 0.5;
+    const y = this.settings.worldHeight * (0.18 + random() * 0.62);
     const x = fromLeft ? -18 : this.settings.worldWidth + 18;
     const radius = clamp(12 + Math.sqrt(energy) * 2.5, 14, this.settings.foodCloudMaxRadius * 0.72);
     const cloud: FoodCloud = {
@@ -1752,7 +1757,7 @@ export class AbiogenesisSim {
 
   private createEmitterFoodParticle(emitter: FoodEmitter, activity: number): ChemicalParticle {
     const strataMap = isStrataVentMap(this.settings);
-    const kind = Math.random() < emitter.denseFraction ? "dense" : "floaty";
+    const kind = random() < emitter.denseFraction ? "dense" : "floaty";
     const profile = foodProfile(kind);
     const spread = Math.max(4, emitter.spread);
     const lateralScale =
@@ -1773,9 +1778,9 @@ export class AbiogenesisSim {
         profile.initialVy +
         (kind === "dense" ? profile.settlingSpeed * (strataMap ? 0.38 : 0.6) : strataMap ? -0.002 : 0) +
         randomBetween(strataMap ? -0.008 : -0.015, strataMap ? 0.014 : 0.015),
-      age: emitter.kind === "diffuseSeep" || emitter.kind === "baseCrack" ? FRESH_FOOD_TICKS * Math.random() * 0.5 : 0,
-      energy: clamp(0.38 + activity * 0.12 + Math.random() * 0.24, 0.28, 0.8),
-      size: profile.size * (0.82 + Math.random() * 0.56),
+      age: emitter.kind === "diffuseSeep" || emitter.kind === "baseCrack" ? FRESH_FOOD_TICKS * random() * 0.5 : 0,
+      energy: clamp(0.38 + activity * 0.12 + random() * 0.24, 0.28, 0.8),
+      size: profile.size * (0.82 + random() * 0.56),
       kind,
       buoyancy: clamp((profile.buoyancy + activity * profile.activityBuoyancy * emitter.pulseCoupling) * (strataMap ? (kind === "dense" ? 0.94 : 1.04) : 1), 0, 1),
       settlingSpeed: profile.settlingSpeed * (emitter.kind === "baseCrack" || emitter.kind === "diffuseSeep" ? (strataMap ? 0.78 : 1.12) : strataMap ? 0.68 : 1),
@@ -1811,14 +1816,14 @@ export class AbiogenesisSim {
     const visual = this.ventSpec(vent.id - 1);
     const kind = pickFoodKind(this.settings.denseFoodFraction);
     const profile = foodProfile(kind);
-    const openingIndex = Math.floor(Math.random() * visual.openings);
+    const openingIndex = Math.floor(random() * visual.openings);
     const mouthRadius = Math.max(4, vent.radius);
     const openingOffset = (openingIndex - (visual.openings - 1) / 2) * mouthRadius * 0.42;
     const mouthX = ventMouthX(vent, this.settings.worldWidth, this.ventSpecs, this.settings);
     return {
       id: this.state.counters.nextChemicalParticleId++,
       x: mouthX + openingOffset + randomBetween(-0.5, 0.5) * mouthRadius * visual.spread * 0.5,
-      y: vent.y + Math.random() * 7,
+      y: vent.y + random() * 7,
       vx:
         visual.direction * (strataMap ? 0.105 + activity * 0.05 : 0.13 + activity * 0.07 + this.settings.ventOutput * 0.012) +
         visual.lean * (strataMap ? 0.46 : 0.55) +
@@ -1831,8 +1836,8 @@ export class AbiogenesisSim {
         profile.initialVy +
         randomBetween(strataMap ? -0.004 : -0.02, strataMap ? 0.014 : 0.02),
       age: 0,
-      energy: clamp(0.58 + activity * 0.17 + volcanicBoost * 0.12 + Math.random() * 0.28, 0.42, 1),
-      size: profile.size * (0.9 + Math.random() * (0.7 + visual.spread * 0.14)),
+      energy: clamp(0.58 + activity * 0.17 + volcanicBoost * 0.12 + random() * 0.28, 0.42, 1),
+      size: profile.size * (0.9 + random() * (0.7 + visual.spread * 0.14)),
       kind,
       buoyancy: clamp(
         profile.buoyancy +
@@ -1851,15 +1856,15 @@ export class AbiogenesisSim {
   private createOffscreenFoodParticle(): ChemicalParticle {
     const kind = pickFoodKind(this.settings.denseFoodFraction);
     const profile = foodProfile(kind);
-    const marineSnow = kind === "dense" && Math.random() < 0.42;
-    const lowerBias = Math.random() ** (kind === "dense" ? 0.92 : 0.72);
-    const y = marineSnow ? -18 - Math.random() * 36 : this.settings.worldHeight * (0.12 + lowerBias * (kind === "dense" ? 0.62 : 0.74));
-    const probeX = marineSnow ? this.settings.worldWidth * (0.34 + Math.random() * 0.32) : this.settings.worldWidth * (0.44 + Math.random() * 0.24);
+    const marineSnow = kind === "dense" && random() < 0.42;
+    const lowerBias = random() ** (kind === "dense" ? 0.92 : 0.72);
+    const y = marineSnow ? -18 - random() * 36 : this.settings.worldHeight * (0.12 + lowerBias * (kind === "dense" ? 0.62 : 0.74));
+    const probeX = marineSnow ? this.settings.worldWidth * (0.34 + random() * 0.32) : this.settings.worldWidth * (0.44 + random() * 0.24);
     const flow = this.sampleFlow(probeX, y);
-    const side = Math.abs(flow.vx) < 0.012 ? (Math.random() < 0.5 ? -1 : 1) : flow.vx > 0 ? -1 : 1;
-    const x = marineSnow ? probeX : side < 0 ? -28 - Math.random() * 32 : this.settings.worldWidth + 28 + Math.random() * 32;
+    const side = Math.abs(flow.vx) < 0.012 ? (random() < 0.5 ? -1 : 1) : flow.vx > 0 ? -1 : 1;
+    const x = marineSnow ? probeX : side < 0 ? -28 - random() * 32 : this.settings.worldWidth + 28 + random() * 32;
     const inboundSpeed = marineSnow ? randomBetween(-0.03, 0.03) : 0.13 + this.settings.offscreenFoodInflow * 0.024 + Math.abs(flow.vx) * 1.35;
-    const age = kind === "dense" ? FRESH_FOOD_TICKS * (0.8 + Math.random() * 1.35) : FRESH_FOOD_TICKS * (0.08 + Math.random() * 0.65);
+    const age = kind === "dense" ? FRESH_FOOD_TICKS * (0.8 + random() * 1.35) : FRESH_FOOD_TICKS * (0.08 + random() * 0.65);
 
     return {
       id: this.state.counters.nextChemicalParticleId++,
@@ -1868,8 +1873,8 @@ export class AbiogenesisSim {
       vx: marineSnow ? inboundSpeed + flow.vx * 0.22 : side < 0 ? inboundSpeed : -inboundSpeed,
       vy: flow.vy * profile.flowCoupling * 0.7 + profile.initialVy + (marineSnow ? profile.settlingSpeed * 2.6 : 0.004) + randomBetween(-0.02, 0.02),
       age,
-      energy: clamp(0.36 + Math.random() * 0.46, 0.28, 0.9),
-      size: profile.size * (0.9 + Math.random() * 0.7),
+      energy: clamp(0.36 + random() * 0.46, 0.28, 0.9),
+      size: profile.size * (0.9 + random() * 0.7),
       kind,
       buoyancy: profile.buoyancy,
       settlingSpeed: profile.settlingSpeed,
@@ -2018,7 +2023,7 @@ export class AbiogenesisSim {
         if (particle.y >= bottomY) {
           particle.y = bottomY;
           particle.vy = Math.min(0, particle.vy) * 0.18;
-          const sweptChannel = !strataMap && depositBias < 0.75 && Math.abs(flowVx) > 0.025 && Math.random() < 0.45;
+          const sweptChannel = !strataMap && depositBias < 0.75 && Math.abs(flowVx) > 0.025 && random() < 0.45;
           const strongVentLift = strataMap && (inVentCore || habitat.kind === "channel") && ventLift > 0.1 && particle.buoyancy > 0.5;
           if ((particle.kind === "dense" || !upwardFlow || particle.buoyancy < 0.3 || weight > 0.72) && !sweptChannel && !strongVentLift) {
             particle.settled = true;
@@ -2344,10 +2349,10 @@ export class AbiogenesisSim {
     for (const vent of this.state.vents) {
       const visual = this.ventSpec(vent.id - 1);
       vent.pulseTimer = 120;
-      vent.pulseStrength = 1 + visual.jet * 0.36 + Math.random() * 0.32;
+      vent.pulseStrength = 1 + visual.jet * 0.36 + random() * 0.32;
       vent.targetActivity = clamp(Math.max(vent.targetActivity, visual.activity + 0.58), 0.32, 2.15);
 
-      const burstCount = Math.round((24 + visual.jet * 20 + visual.openings * 5 + Math.random() * 12) * Math.max(1, this.settings.ventOutput * 0.55));
+      const burstCount = Math.round((24 + visual.jet * 20 + visual.openings * 5 + random() * 12) * Math.max(1, this.settings.ventOutput * 0.55));
       for (let index = 0; index < burstCount; index += 1) {
         this.state.chemicalParticles.push(this.createVentFoodParticle(vent, effectiveActivity(vent), volcanicEventIntensity(this.volcanicEventTimer)));
       }
@@ -2565,7 +2570,7 @@ export class AbiogenesisSim {
     if (!prey) return;
 
     ensureEnergyFields(prey, this.settings);
-    if (Math.random() > predationSuccessChance(predator, prey)) {
+    if (random() > predationSuccessChance(predator, prey)) {
       predator.energy -= this.settings.failedPredationEnergyCost;
       const dx = prey.x - predator.x;
       const dy = prey.y - predator.y;
@@ -2802,7 +2807,7 @@ export class AbiogenesisSim {
   }
 
   private splitCell(parent: Protocell): Protocell[] {
-    const angle = Math.random() * Math.PI * 2;
+    const angle = random() * Math.PI * 2;
     const inheritedEnergy = 50;
     const daughterBaseSizeA = mutateSize(parent.baseSize);
     const daughterBaseSizeB = mutateSize(parent.baseSize);
@@ -2911,7 +2916,7 @@ export class AbiogenesisSim {
   }
 
   private applyInheritanceMutation(cell: Protocell): { feature: CellFeatureKind; gained: boolean } | null {
-    if (Math.random() >= this.settings.evolutionaryJumpRate) return null;
+    if (random() >= this.settings.evolutionaryJumpRate) return null;
 
     const jump = applyEvolutionaryJump(cell.features);
     if (jump.feature === "parasitism") {
@@ -2941,7 +2946,7 @@ export class AbiogenesisSim {
         const height = this.settings.worldHeight;
         const radius = Math.max(18, zone.radius * Math.min(width, height));
         const angle = randomBetween(-Math.PI, Math.PI);
-        const distance = Math.sqrt(Math.random()) * radius * (zone.kind === "ventCore" ? 0.24 : 0.4);
+        const distance = Math.sqrt(random()) * radius * (zone.kind === "ventCore" ? 0.24 : 0.4);
         return {
           x: clamp(zone.x * width + Math.cos(angle) * distance, FOUNDER_SIZE + 2, width - FOUNDER_SIZE - 2),
           y: clamp(zone.y * height + Math.sin(angle) * distance * 0.72, FOUNDER_SIZE + 2, height - FOUNDER_SIZE - 2)
@@ -2952,7 +2957,7 @@ export class AbiogenesisSim {
     const slot = count === 1 ? 0.5 : (index + 0.5) / count;
     const spawnX = x ?? this.settings.worldWidth * (0.2 + slot * 0.6 + randomBetween(-0.02, 0.02));
     const floorY = substrateSurfaceY(spawnX, this.settings.worldWidth, this.settings.worldHeight, this.settings);
-    const spawnY = y ?? Math.min(floorY - FOUNDER_SIZE - 8, this.settings.worldHeight * (0.42 + Math.random() * 0.12));
+    const spawnY = y ?? Math.min(floorY - FOUNDER_SIZE - 8, this.settings.worldHeight * (0.42 + random() * 0.12));
     return { x: spawnX, y: spawnY };
   }
 
@@ -2973,7 +2978,7 @@ export class AbiogenesisSim {
 
   private seedCarnivory(): void {
     if (this.state.protocells.length === 0) return;
-    const cell = this.state.protocells[Math.floor(Math.random() * this.state.protocells.length)];
+    const cell = this.state.protocells[Math.floor(random() * this.state.protocells.length)];
     this.applyDirectedUpgradeToCell(cell, "carnivorous");
   }
 
@@ -2985,14 +2990,14 @@ export class AbiogenesisSim {
     );
     const movers = this.state.protocells.filter((cell) => cell.features.movement && !cell.features.movement.rhythmicBeating?.enabled);
     const pool = ready.length ? ready : movers.length ? movers : this.state.protocells;
-    const cell = pool[Math.floor(Math.random() * pool.length)];
+    const cell = pool[Math.floor(random() * pool.length)];
     this.applyDirectedUpgradeToCell(cell, "rhythmicBeating");
   }
 
   private seedCellWall(): void {
     const candidates = this.state.protocells.filter((cell) => !cell.features.carnivorous);
     if (candidates.length === 0) return;
-    const cell = candidates[Math.floor(Math.random() * candidates.length)];
+    const cell = candidates[Math.floor(random() * candidates.length)];
     this.applyDirectedUpgradeToCell(cell, "cellWall");
   }
 
@@ -3000,8 +3005,8 @@ export class AbiogenesisSim {
     if (this.state.protocells.length === 0) return;
     const predators = this.state.protocells.filter((cell) => cell.features.carnivorous);
     const cell = predators.length
-      ? predators[Math.floor(Math.random() * predators.length)]
-      : this.state.protocells[Math.floor(Math.random() * this.state.protocells.length)];
+      ? predators[Math.floor(random() * predators.length)]
+      : this.state.protocells[Math.floor(random() * this.state.protocells.length)];
     if (!cell.features.carnivorous) this.applyDirectedUpgradeToCell(cell, "carnivorous");
     this.applyDirectedUpgradeToCell(cell, "lyticBreach");
   }
@@ -3009,7 +3014,7 @@ export class AbiogenesisSim {
   private seedParasitism(): void {
     const candidates = this.state.protocells.filter((cell) => !cell.features.carnivorous);
     if (candidates.length === 0) return;
-    const cell = candidates[Math.floor(Math.random() * candidates.length)];
+    const cell = candidates[Math.floor(random() * candidates.length)];
     this.applyDirectedUpgradeToCell(cell, "parasitism");
   }
 
@@ -3030,19 +3035,19 @@ export class AbiogenesisSim {
       cell.parasiteLevel = 0;
     } else if (cell.parasiteLevel > 0) {
       let level = clamp(Math.floor(cell.parasiteLevel), 1, maxParasiteLevel);
-      if (Math.random() < this.settings.parasiteLevelUpChance) level += 1;
-      if (Math.random() < this.settings.parasiteLevelDownChance) level -= 1;
+      if (random() < this.settings.parasiteLevelUpChance) level += 1;
+      if (random() < this.settings.parasiteLevelDownChance) level -= 1;
       cell.parasiteLevel = clamp(level, 0, maxParasiteLevel);
     }
 
     if (cell.parasiteResistance <= 0) {
-      if (Math.random() < this.settings.parasiteResistanceInitialMutationChance) cell.parasiteResistance = 1;
+      if (random() < this.settings.parasiteResistanceInitialMutationChance) cell.parasiteResistance = 1;
       return;
     }
 
     let resistance = clamp(Math.floor(cell.parasiteResistance), 1, maxResistance);
-    if (Math.random() < this.settings.parasiteResistanceLevelUpChance) resistance += 1;
-    if (Math.random() < this.settings.parasiteResistanceLevelDownChance) resistance -= 1;
+    if (random() < this.settings.parasiteResistanceLevelUpChance) resistance += 1;
+    if (random() < this.settings.parasiteResistanceLevelDownChance) resistance -= 1;
     cell.parasiteResistance = clamp(resistance, 0, maxResistance);
   }
 
@@ -3581,15 +3586,25 @@ function normalizeSpeciesRecord(id: SpeciesId, input: unknown): SpeciesRecord {
       descendants: Array.isArray(relationships.descendants)
         ? [...new Set(relationships.descendants.filter((descendant): descendant is string => typeof descendant === "string"))]
         : [],
-      preyConsumedTotal: Math.max(
-        sumRelationshipCounts(preyConsumed),
-        finiteNumber(relationships.preyConsumedTotal, 0, 0, Number.MAX_SAFE_INTEGER)
-      ),
-      eatenByTotal: Math.max(
-        sumRelationshipCounts(eatenBy),
-        finiteNumber(relationships.eatenByTotal, 0, 0, Number.MAX_SAFE_INTEGER)
-      ),
-      compacted: Boolean(relationships.compacted)
+      // Optional bookkeeping fields are only kept when the save carried them, so a
+      // loaded world is structurally identical to the one that was saved.
+      ...(relationships.preyConsumedTotal !== undefined
+        ? {
+            preyConsumedTotal: Math.max(
+              sumRelationshipCounts(preyConsumed),
+              finiteNumber(relationships.preyConsumedTotal, 0, 0, Number.MAX_SAFE_INTEGER)
+            )
+          }
+        : {}),
+      ...(relationships.eatenByTotal !== undefined
+        ? {
+            eatenByTotal: Math.max(
+              sumRelationshipCounts(eatenBy),
+              finiteNumber(relationships.eatenByTotal, 0, 0, Number.MAX_SAFE_INTEGER)
+            )
+          }
+        : {}),
+      ...(relationships.compacted !== undefined ? { compacted: Boolean(relationships.compacted) } : {})
     }
   };
 }
@@ -3868,7 +3883,7 @@ function normalizeProtocell(input: unknown, settings: AbiogenesisSettings): Prot
   const loadedHeading = isRecord(input.features) && isRecord(input.features.movement)
     ? optionalFiniteNumber(input.features.movement.headingOffset)
     : undefined;
-  const orientation = loadedOrientation ?? loadedHeading ?? Math.random() * Math.PI * 2;
+  const orientation = loadedOrientation ?? loadedHeading ?? random() * Math.PI * 2;
   const morphology = isRecord(input.morphology)
     ? normalizeMorphology({ ...computeMorphology(membrane, baseSize), ...input.morphology }, membrane, baseSize)
     : computeMorphology(membrane, baseSize);
@@ -4354,7 +4369,7 @@ function createFounderCell(
     y,
     vx: randomBetween(-0.05, 0.05),
     vy: randomBetween(-0.05, 0.05),
-    orientation: Math.random() * Math.PI * 2,
+    orientation: random() * Math.PI * 2,
     angularVelocity: 0,
     size: baseSize,
     baseSize,
@@ -4390,7 +4405,7 @@ function mutateColorGenome(parent: ColorGenome | undefined, shiftMultiplier = 1,
   let next = { r: r.value, g: g.value, b: b.value };
 
   if (forceMutation && !r.changed && !g.changed && !b.changed) {
-    const channel = Math.floor(Math.random() * 3);
+    const channel = Math.floor(random() * 3);
     const forced = mutateColorChannel(channel === 0 ? base.r : channel === 1 ? base.g : base.b, shiftMultiplier, true);
     next = {
       r: channel === 0 ? forced.value : next.r,
@@ -4434,7 +4449,7 @@ function normalizeColorGenome(input: unknown, lineageSeed?: unknown): ColorGenom
 }
 
 function mutateColorChannel(value: number, shiftMultiplier = 1, forceMutation = false): { value: number; changed: boolean } {
-  if (!forceMutation && Math.random() >= COLOR_CHANNEL_MUTATION_CHANCE) {
+  if (!forceMutation && random() >= COLOR_CHANNEL_MUTATION_CHANCE) {
     return {
       value: Math.round(clamp(value, MIN_COLOR_CHANNEL, MAX_COLOR_CHANNEL)),
       changed: false
@@ -4442,7 +4457,7 @@ function mutateColorChannel(value: number, shiftMultiplier = 1, forceMutation = 
   }
 
   const magnitude = randomBetween(1, COLOR_CHANNEL_MUTATION_STEP) * Math.max(0.1, shiftMultiplier);
-  let direction = Math.random() < 0.5 ? -1 : 1;
+  let direction = random() < 0.5 ? -1 : 1;
   if (forceMutation && value >= MAX_COLOR_CHANNEL - 0.5) direction = -1;
   if (forceMutation && value <= MIN_COLOR_CHANNEL + 0.5) direction = 1;
   const next = Math.round(clamp(value + direction * magnitude, MIN_COLOR_CHANNEL, MAX_COLOR_CHANNEL));
@@ -4476,7 +4491,7 @@ function hslToRgb(hue: number, saturation: number, lightness: number): ColorGeno
 }
 
 function seededHue(seed: unknown): number {
-  const value = typeof seed === "number" && Number.isFinite(seed) ? seed : Math.random() * 997;
+  const value = typeof seed === "number" && Number.isFinite(seed) ? seed : random() * 997;
   return wrapAngleDegrees((Math.sin(value * 12.9898) * 43758.5453) % 360);
 }
 
@@ -4906,7 +4921,7 @@ function ventFlowScale(ventOutput: number): number {
 }
 
 function pickFoodKind(denseFoodFraction: number): "floaty" | "dense" {
-  return Math.random() < denseFoodFraction ? "dense" : "floaty";
+  return random() < denseFoodFraction ? "dense" : "floaty";
 }
 
 function foodProfile(kind: "floaty" | "dense"): {
@@ -4921,11 +4936,11 @@ function foodProfile(kind: "floaty" | "dense"): {
 } {
   if (kind === "dense") {
     return {
-      buoyancy: clamp(0.04 + Math.random() * 0.18, 0.02, 0.28),
-      settlingSpeed: 0.095 + Math.random() * 0.135,
-      flowCoupling: 0.34 + Math.random() * 0.24,
-      size: 1.55 + Math.random() * 0.72,
-      initialVy: 0.05 + Math.random() * 0.12,
+      buoyancy: clamp(0.04 + random() * 0.18, 0.02, 0.28),
+      settlingSpeed: 0.095 + random() * 0.135,
+      flowCoupling: 0.34 + random() * 0.24,
+      size: 1.55 + random() * 0.72,
+      initialVy: 0.05 + random() * 0.12,
       activityBuoyancy: 0.004,
       outputBuoyancy: 0.035,
       eventBuoyancy: 0.018
@@ -4933,11 +4948,11 @@ function foodProfile(kind: "floaty" | "dense"): {
   }
 
   return {
-    buoyancy: clamp(0.68 + Math.random() * 0.24, 0.58, 0.98),
-    settlingSpeed: 0.006 + Math.random() * 0.012,
-    flowCoupling: 0.96 + Math.random() * 0.28,
-    size: 0.95 + Math.random() * 0.58,
-    initialVy: -0.012 + Math.random() * 0.026,
+    buoyancy: clamp(0.68 + random() * 0.24, 0.58, 0.98),
+    settlingSpeed: 0.006 + random() * 0.012,
+    flowCoupling: 0.96 + random() * 0.28,
+    size: 0.95 + random() * 0.58,
+    initialVy: -0.012 + random() * 0.026,
     activityBuoyancy: 0.02,
     outputBuoyancy: 0.12,
     eventBuoyancy: 0.12
@@ -5050,7 +5065,7 @@ function shouldPrecompactSettledParticle(
       : compactionPressure >= 2
         ? 0.55
         : 0.12 + compactionPressure * 0.16 + weight * 0.08;
-  return Math.random() < clamp(pressureChance * speedPenalty, 0.05, 1);
+  return random() < clamp(pressureChance * speedPenalty, 0.05, 1);
 }
 
 function shouldDepositParticle(
@@ -5075,7 +5090,7 @@ function shouldDepositParticle(
   const baseChance = compactSettledParticles
     ? 0.08 + compactionPressure * 0.035 + weight * 0.08
     : 0.012;
-  return Math.random() < clamp(baseChance * landingBias, 0.012, 0.9) * clamp(depositBias, 0.35, 2.35);
+  return random() < clamp(baseChance * landingBias, 0.012, 0.9) * clamp(depositBias, 0.35, 2.35);
 }
 
 function volcanicEventIntensity(timer: number): number {
@@ -5326,24 +5341,24 @@ function sampleHabitatZones(
 }
 
 function mutateSize(size: number): number {
-  const drift = 0.05 + Math.random() * 0.05;
-  const direction = Math.random() < 0.5 ? -1 : 1;
+  const drift = 0.05 + random() * 0.05;
+  const direction = random() < 0.5 ? -1 : 1;
   return clamp(size * (1 + direction * drift), MIN_PROTOCELL_SIZE, MAX_PROTOCELL_SIZE);
 }
 
 function mutateBuoyancy(buoyancy: number, mutationRate: number): number {
-  if (Math.random() >= mutationRate) return buoyancy;
-  return clamp(buoyancy + (Math.random() < 0.5 ? -0.03 : 0.03), 0, 1);
+  if (random() >= mutationRate) return buoyancy;
+  return clamp(buoyancy + (random() < 0.5 ? -0.03 : 0.03), 0, 1);
 }
 
 function mutateMembrane(membrane: number[]): number[] {
   const next = normalizeMembrane(membrane);
 
-  const changes = 1 + Math.floor(Math.random() * 4);
+  const changes = 1 + Math.floor(random() * 4);
   for (let index = 0; index < changes; index += 1) {
-    const membraneIndex = Math.floor(Math.random() * next.length);
-    const amount = 0.03 + Math.random() * 0.05;
-    const direction = Math.random() < 0.5 ? -1 : 1;
+    const membraneIndex = Math.floor(random() * next.length);
+    const amount = 0.03 + random() * 0.05;
+    const direction = random() < 0.5 ? -1 : 1;
     next[membraneIndex] = clamp(next[membraneIndex] + direction * amount, 0.72, 1.32);
     const left = (membraneIndex - 1 + next.length) % next.length;
     const right = (membraneIndex + 1) % next.length;
@@ -5352,8 +5367,8 @@ function mutateMembrane(membrane: number[]): number[] {
     next[right] = clamp(next[right] + direction * neighborAmount, 0.72, 1.32);
   }
 
-  if (Math.random() < 0.22) {
-    const membraneIndex = Math.floor(Math.random() * next.length);
+  if (random() < 0.22) {
+    const membraneIndex = Math.floor(random() * next.length);
     next[membraneIndex] = clamp(lerp(next[membraneIndex], 1, 0.18), 0.72, 1.32);
   }
 
@@ -5472,14 +5487,8 @@ function normalizeRandomWord(value: unknown, fallback: number): number {
   return Number.isFinite(number) ? Math.trunc(number) >>> 0 : Math.trunc(fallback) >>> 0;
 }
 
-function withScopedMathRandom<T>(random: () => number, operation: () => T): T {
-  const previousRandom = Math.random;
-  Math.random = random;
-  try {
-    return operation();
-  } finally {
-    Math.random = previousRandom;
-  }
+function withScopedMathRandom<T>(source: () => number, operation: () => T): T {
+  return withRandomSource(source, operation);
 }
 
 function cloneState(state: AbiogenesisState): AbiogenesisState {
@@ -5558,7 +5567,7 @@ function isTankHistoryEventType(value: unknown): value is TankHistoryEvent["type
 }
 
 function randomBetween(min: number, max: number): number {
-  return min + (max - min) * Math.random();
+  return min + (max - min) * random();
 }
 
 function wrapAngle(angle: number): number {

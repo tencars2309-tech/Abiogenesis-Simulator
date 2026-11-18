@@ -12,6 +12,7 @@ import type {
 const FOUNDER_SPECIES_ID = "species_0";
 const DOMINANT_FRACTION_THRESHOLD = 0.25;
 const PREDATION_MILESTONES = [25, 100, 500, 1000];
+const ARCHIVED_RELATIONSHIP_PARTNER_LIMIT = 24;
 const COLOR_NAMES = ["Pale", "Amber", "Crimson", "Blue", "Violet", "Teal", "Silver", "Gold"];
 const SPECIES_COLORS = ["#b8fff0", "#ffb45f", "#d83a7c", "#8fd4ff", "#b68cff", "#80f0bd", "#d7fff7", "#f8df72"];
 
@@ -23,6 +24,17 @@ type SpeciesAggregation = {
   generation: number;
   complexity: number;
 };
+
+type TaxonomyRuntimeIndex = {
+  nonExtinctIds: Set<SpeciesId>;
+  populatedIds: Set<SpeciesId>;
+  extinctCount: number;
+};
+
+// The full species archive remains in the save state. This transient index keeps
+// routine stats refreshes proportional to living/recent species instead of the
+// entire historical tree.
+const taxonomyRuntimeIndexes = new WeakMap<AbiogenesisState, TaxonomyRuntimeIndex>();
 
 export function ensureTaxonomyState(state: AbiogenesisState, settings: AbiogenesisSettings): void {
   state.species ??= {};
@@ -45,6 +57,8 @@ export function ensureTaxonomyState(state: AbiogenesisState, settings: Abiogenes
   for (const cell of state.protocells) {
     if (!cell.speciesId || !state.species[cell.speciesId]) cell.speciesId = FOUNDER_SPECIES_ID;
   }
+
+  taxonomyRuntimeIndex(state);
 }
 
 export function founderSpeciesId(): SpeciesId {
@@ -151,6 +165,7 @@ export function maybeAssignDaughterSpecies(
     settings
   });
   state.species[species.id] = species;
+  registerSpecies(state, species);
   parentSpecies.relationships.descendants.push(species.id);
   daughter.speciesId = species.id;
 
@@ -181,40 +196,64 @@ export function updateSpeciesStats(state: AbiogenesisState, settings: Abiogenesi
   ensureTaxonomyState(state, settings);
   if (state.elapsedTicks % settings.speciesStatsUpdateInterval > 0) return;
 
-  const aggregates: Record<SpeciesId, SpeciesAggregation> = {};
+  const aggregates = new Map<SpeciesId, SpeciesAggregation>();
   for (const cell of state.protocells) {
     if (!cell.speciesId || !state.species[cell.speciesId]) cell.speciesId = FOUNDER_SPECIES_ID;
-    const bucket = aggregates[cell.speciesId] ?? { count: 0, energy: 0, size: 0, generation: 0, complexity: 0 };
+    const bucket = aggregates.get(cell.speciesId) ?? { count: 0, energy: 0, size: 0, generation: 0, complexity: 0 };
     bucket.count += 1;
     bucket.energy += cell.energy;
     bucket.size += cell.size;
     bucket.generation += cell.generation;
     bucket.complexity += cellComplexity(cell);
-    aggregates[cell.speciesId] = bucket;
+    aggregates.set(cell.speciesId, bucket);
   }
 
   const population = Math.max(1, state.protocells.length);
+  const runtimeIndex = taxonomyRuntimeIndex(state);
   let dominantSpeciesId: SpeciesId | undefined;
   let dominantCount = 0;
 
-  for (const species of Object.values(state.species)) {
-    const aggregate = aggregates[species.id];
-    const count = aggregate?.count ?? 0;
+  runtimeIndex.populatedIds.clear();
+  for (const [speciesId, aggregate] of aggregates) {
+    const species = state.species[speciesId];
+    if (!species) continue;
+    const count = aggregate.count;
     species.population = count;
     species.peakPopulation = Math.max(species.peakPopulation, count);
     species.currentFraction = count / population;
 
-    if (count > 0 && aggregate) {
-      species.lastSeenTimeYears = state.elapsedTicks;
-      species.extinct = false;
-      species.extinctAtTimeYears = undefined;
-      species.stats.avgEnergy = aggregate.energy / count;
-      species.stats.avgSize = aggregate.size / count;
-      species.stats.avgGeneration = aggregate.generation / count;
-      species.stats.avgComplexity = aggregate.complexity / count;
-    } else if (!species.extinct && state.elapsedTicks - species.lastSeenTimeYears >= settings.speciesExtinctionGraceTicks) {
+    if (species.extinct) runtimeIndex.extinctCount = Math.max(0, runtimeIndex.extinctCount - 1);
+    species.lastSeenTimeYears = state.elapsedTicks;
+    species.extinct = false;
+    species.extinctAtTimeYears = undefined;
+    species.stats.avgEnergy = aggregate.energy / count;
+    species.stats.avgSize = aggregate.size / count;
+    species.stats.avgGeneration = aggregate.generation / count;
+    species.stats.avgComplexity = aggregate.complexity / count;
+    runtimeIndex.nonExtinctIds.add(species.id);
+    runtimeIndex.populatedIds.add(species.id);
+
+    if (count > dominantCount) {
+      dominantCount = count;
+      dominantSpeciesId = species.id;
+    }
+  }
+
+  for (const speciesId of [...runtimeIndex.nonExtinctIds]) {
+    if (aggregates.has(speciesId)) continue;
+    const species = state.species[speciesId];
+    if (!species) {
+      runtimeIndex.nonExtinctIds.delete(speciesId);
+      continue;
+    }
+    species.population = 0;
+    species.currentFraction = 0;
+    if (state.elapsedTicks - species.lastSeenTimeYears >= settings.speciesExtinctionGraceTicks) {
       species.extinct = true;
       species.extinctAtTimeYears = state.elapsedTicks;
+      compactSpeciesRelationships(species);
+      runtimeIndex.nonExtinctIds.delete(species.id);
+      runtimeIndex.extinctCount += 1;
       addHistoryEvent(state, settings, {
         timeYears: state.elapsedTicks,
         type: "species_extinct",
@@ -223,11 +262,6 @@ export function updateSpeciesStats(state: AbiogenesisState, settings: Abiogenesi
         description: `${species.name} disappeared from the tank.`,
         data: { peakPopulation: species.peakPopulation }
       });
-    }
-
-    if (count > dominantCount) {
-      dominantCount = count;
-      dominantSpeciesId = species.id;
     }
   }
 
@@ -259,12 +293,20 @@ export function recordSpeciesPredation(
   const preySpecies = state.species[prey.speciesId || FOUNDER_SPECIES_ID];
   if (!predatorSpecies || !preySpecies) return;
 
-  const previous = predatorSpecies.relationships.preyConsumed[preySpecies.id] ?? 0;
-  const next = previous + 1;
-  predatorSpecies.relationships.preyConsumed[preySpecies.id] = next;
-  preySpecies.relationships.eatenBy[predatorSpecies.id] = (preySpecies.relationships.eatenBy[predatorSpecies.id] ?? 0) + 1;
+  const predatorRelationships = predatorSpecies.relationships;
+  const preyRelationships = preySpecies.relationships;
+  predatorRelationships.preyConsumedTotal = relationshipTotal(
+    predatorRelationships.preyConsumedTotal,
+    predatorRelationships.preyConsumed
+  ) + 1;
+  preyRelationships.eatenByTotal = relationshipTotal(preyRelationships.eatenByTotal, preyRelationships.eatenBy) + 1;
 
-  if (previous === 0) {
+  const previous = predatorRelationships.preyConsumed[preySpecies.id] ?? 0;
+  const next = previous + 1;
+  predatorRelationships.preyConsumed[preySpecies.id] = next;
+  preyRelationships.eatenBy[predatorSpecies.id] = (preyRelationships.eatenBy[predatorSpecies.id] ?? 0) + 1;
+
+  if (previous === 0 && !predatorRelationships.compacted) {
     addHistoryEvent(state, settings, {
       timeYears: state.elapsedTicks,
       type: "first_predation",
@@ -325,11 +367,59 @@ export function recordArmsRaceEvent(
 }
 
 export function activeSpeciesCount(state: AbiogenesisState): number {
-  return Object.values(state.species ?? {}).filter((species) => !species.extinct && species.population > 0).length;
+  return taxonomyRuntimeIndex(state).populatedIds.size;
 }
 
 export function extinctSpeciesCount(state: AbiogenesisState): number {
-  return Object.values(state.species ?? {}).filter((species) => species.extinct).length;
+  return taxonomyRuntimeIndex(state).extinctCount;
+}
+
+function taxonomyRuntimeIndex(state: AbiogenesisState): TaxonomyRuntimeIndex {
+  const existing = taxonomyRuntimeIndexes.get(state);
+  if (existing) return existing;
+
+  const species = Object.values(state.species ?? {});
+  for (const record of species) {
+    if (record.extinct) compactSpeciesRelationships(record);
+  }
+  const index: TaxonomyRuntimeIndex = {
+    nonExtinctIds: new Set(species.filter((record) => !record.extinct).map((record) => record.id)),
+    populatedIds: new Set(species.filter((record) => !record.extinct && record.population > 0).map((record) => record.id)),
+    extinctCount: species.filter((record) => record.extinct).length
+  };
+  taxonomyRuntimeIndexes.set(state, index);
+  return index;
+}
+
+function registerSpecies(state: AbiogenesisState, species: SpeciesRecord): void {
+  const index = taxonomyRuntimeIndex(state);
+  if (species.extinct) index.extinctCount += 1;
+  else index.nonExtinctIds.add(species.id);
+  if (!species.extinct && species.population > 0) index.populatedIds.add(species.id);
+}
+
+function compactSpeciesRelationships(species: SpeciesRecord): void {
+  const relationships = species.relationships;
+  relationships.preyConsumedTotal = relationshipTotal(relationships.preyConsumedTotal, relationships.preyConsumed);
+  relationships.eatenByTotal = relationshipTotal(relationships.eatenByTotal, relationships.eatenBy);
+  relationships.preyConsumed = topRelationshipCounts(relationships.preyConsumed);
+  relationships.eatenBy = topRelationshipCounts(relationships.eatenBy);
+  relationships.compacted = true;
+}
+
+function relationshipTotal(storedTotal: number | undefined, counts: Record<SpeciesId, number>): number {
+  if (Number.isFinite(storedTotal)) return Math.max(0, storedTotal!);
+  return Object.values(counts).reduce((total, count) => total + Math.max(0, count), 0);
+}
+
+function topRelationshipCounts(counts: Record<SpeciesId, number>): Record<SpeciesId, number> {
+  const entries = Object.entries(counts);
+  if (entries.length <= ARCHIVED_RELATIONSHIP_PARTNER_LIMIT) return counts;
+  return Object.fromEntries(
+    entries
+      .sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]))
+      .slice(0, ARCHIVED_RELATIONSHIP_PARTNER_LIMIT)
+  );
 }
 
 function createSpeciesRecord(options: {
@@ -372,7 +462,10 @@ function createSpeciesRecord(options: {
     relationships: {
       preyConsumed: {},
       eatenBy: {},
-      descendants: []
+      descendants: [],
+      preyConsumedTotal: 0,
+      eatenByTotal: 0,
+      compacted: false
     }
   };
 }

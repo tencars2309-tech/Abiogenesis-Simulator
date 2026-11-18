@@ -453,6 +453,33 @@ test("saved random state resumes an identical nontrivial simulation", () => {
   assert.deepEqual(resumed.getSerializableSnapshot(), uninterrupted.getSerializableSnapshot());
 });
 
+test("the same seed produces an identical world without touching Math.random", () => {
+  const build = (): AbiogenesisSim => {
+    const sim = new AbiogenesisSim(lightweightSettings({ ventOutput: 0.3, chemicalHazeEnabled: true }), 0x5eed1234);
+    sim.applyCommand({ type: "seedProtocells", count: 10, x: 320, y: 150 });
+    sim.applyCommand({ type: "pulseVents" });
+    return sim;
+  };
+  const first = build();
+  const second = build();
+
+  // Any unseeded randomness inside a step would make the world irreproducible.
+  const originalRandom = Math.random;
+  Math.random = () => {
+    throw new Error("simulation step called the global Math.random");
+  };
+  try {
+    for (let tick = 0; tick < 1000; tick += 1) {
+      first.step(1);
+      second.step(1);
+    }
+  } finally {
+    Math.random = originalRandom;
+  }
+
+  assert.deepEqual(first.getSerializableSnapshot(), second.getSerializableSnapshot());
+});
+
 function archivedSpeciesRecord(
   prototype: SpeciesRecord,
   index: number,
