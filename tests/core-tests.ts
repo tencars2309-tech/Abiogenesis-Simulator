@@ -12,6 +12,7 @@ import {
   resolveEnvironmentSimulationPack
 } from "../src/abiogenesis/sim";
 import { updateSpeciesStats } from "../src/abiogenesis/taxonomy";
+import { CLASSIC_VENTS, classicFloorY, generatePoreSites, ventMouthYFromGeometry } from "../src/world/classicGeometry";
 import type {
   AbiogenesisSettings,
   AbiogenesisState,
@@ -452,6 +453,26 @@ test("saved random state resumes an identical nontrivial simulation", () => {
   }
 
   assert.deepEqual(resumed.getSerializableSnapshot(), uninterrupted.getSerializableSnapshot());
+});
+
+test("classic geometry: pore sites are deterministic and sit on their chimney walls", () => {
+  const width = 1280;
+  const height = 720;
+  const first = generatePoreSites(CLASSIC_VENTS, width, height, 42);
+  const second = generatePoreSites(CLASSIC_VENTS, width, height, 42);
+  assert.deepEqual(first, second, "same seed must give the same pores");
+  assert.notDeepEqual(first, generatePoreSites(CLASSIC_VENTS, width, height, 43), "a different seed must move the pores");
+  assert.ok(first.length >= CLASSIC_VENTS.length * 2);
+  for (const pore of first) {
+    const vent = CLASSIC_VENTS[pore.ventIndex];
+    const mouthY = ventMouthYFromGeometry(vent, width, height);
+    const baseY = mouthY + vent.height * height;
+    assert.ok(pore.y >= mouthY - 1 && pore.y <= baseY + 1, `pore ${pore.id} must lie between its chimney's mouth and base`);
+    assert.ok(Math.abs(pore.x - vent.x * width) <= vent.radius * width + Math.abs(vent.lean * width) + 1, `pore ${pore.id} must hug its chimney`);
+    assert.ok(Math.abs(Math.hypot(pore.nx, pore.ny) - 1) < 1e-9, "pore normals are unit vectors");
+  }
+  // The floor the sim collides with is the floor the renderer draws.
+  assert.ok(classicFloorY(640, width, height) > height * 0.6 && classicFloorY(640, width, height) < height * 0.95);
 });
 
 test("the same seed produces an identical world without touching Math.random", () => {

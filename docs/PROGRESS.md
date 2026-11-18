@@ -20,3 +20,4 @@ Working log for `docs/UPSCALE_PLAN.md`. Newest entries at the bottom. Branch: `p
 - 2026-11-17 Phase 0 done: WP-00 `b31e2b8` `419629f`, WP-01 `99469b5`, WP-02 `7172bdc`, WP-03 `eb86cd7`, WP-04 `2148881`, WP-05 `79a3071`.
 - 2026-11-17 WP-13 done `74d482f`. Classic 11.8 -> 3.98 ms/tick, wallpaper 3.5 -> 23 fps at 1080p.
 - 2026-11-17 WP-14 closed early (small exact wins, 22.2 -> 21.1 ms crowded); remaining target moved to WP-40/44.
+- 2026-11-17 WP-10 done: src/world/classicGeometry.ts is the single source for vents, terrain, eddies, floor, chimneys; adds chimneyOutline, floorPolyline, generatePoreSites (own PRNG). sim + old renderer import it. A/B identical.

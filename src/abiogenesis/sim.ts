@@ -14,6 +14,15 @@ import {
   updateBodyOrientation
 } from "./features";
 import { SpatialGrid } from "./spatialGrid";
+import {
+  CLASSIC_EDDY_ZONES as EDDY_ZONES,
+  CLASSIC_TERRAIN_FEATURES as TERRAIN_FEATURES,
+  CLASSIC_VENTS as DEFAULT_VENTS,
+  chimneySurfacePoint,
+  classicFloorY,
+  ventBaseYFromGeometry,
+  ventMouthYFromGeometry
+} from "../world/classicGeometry";
 import { mulberry32Next, mulberry32Value, random, withRandomSource } from "../runtime/rng";
 import {
   EDDY_OP_STRIDE,
@@ -188,59 +197,6 @@ const DEFAULT_SETTINGS: AbiogenesisSettings = {
   speciesStatsUpdateInterval: 60,
   maxHistoryEvents: 500
 };
-
-const DEFAULT_VENTS: EnvironmentVentSpec[] = [
-  { x: 0.49, baseY: 0.83, height: 0.28, radius: 0.034, activity: 1.16, direction: -0.08, spread: 0.78, jet: 1.24, openings: 5, lean: -0.018, pulseStrength: 0.68, pulseInterval: 250 },
-  { x: 0.58, baseY: 0.85, height: 0.2, radius: 0.029, activity: 0.9, direction: 0.22, spread: 1.02, jet: 0.96, openings: 4, lean: 0.018, pulseStrength: 0.46, pulseInterval: 340 },
-  { x: 0.38, baseY: 0.86, height: 0.17, radius: 0.024, activity: 0.72, direction: -0.34, spread: 0.9, jet: 0.82, openings: 3, lean: -0.012, pulseStrength: 0.54, pulseInterval: 420 },
-  { x: 0.68, baseY: 0.87, height: 0.13, radius: 0.027, activity: 0.48, direction: -0.12, spread: 1.38, jet: 0.48, openings: 3, lean: 0.008, pulseStrength: 0.34, pulseInterval: 660 },
-  { x: 0.76, baseY: 0.86, height: 0.15, radius: 0.021, activity: 0.55, direction: 0.26, spread: 0.74, jet: 0.66, openings: 2, lean: 0.014, pulseStrength: 0.38, pulseInterval: 520 },
-  { x: 0.23, baseY: 0.88, height: 0.12, radius: 0.019, activity: 0.46, direction: -0.42, spread: 0.66, jet: 0.58, openings: 2, lean: -0.008, pulseStrength: 0.78, pulseInterval: 620 },
-  { x: 0.86, baseY: 0.85, height: 0.18, radius: 0.026, activity: 0.78, direction: 0.38, spread: 0.86, jet: 0.98, openings: 3, lean: 0.026, pulseStrength: 0.58, pulseInterval: 390 },
-  { x: 0.31, baseY: 0.85, height: 0.105, radius: 0.024, activity: 0.42, direction: 0.08, spread: 1.35, jet: 0.42, openings: 2, lean: -0.003, pulseStrength: 0.28, pulseInterval: 760 }
-];
-
-const TERRAIN_FEATURES = [
-  { type: "ridge", x: 0.18, y: 0.77, rx: 0.18, ry: 0.06, strength: 0.9, angle: -0.18 },
-  { type: "ridge", x: 0.42, y: 0.735, rx: 0.21, ry: 0.052, strength: 0.82, angle: 0.1 },
-  { type: "ridge", x: 0.72, y: 0.755, rx: 0.24, ry: 0.058, strength: 0.86, angle: 0.18 },
-  { type: "basin", x: 0.5, y: 0.895, rx: 0.2, ry: 0.105, strength: 1.05, angle: 0 },
-  { type: "basin", x: 0.19, y: 0.91, rx: 0.12, ry: 0.076, strength: 0.72, angle: 0 },
-  { type: "basin", x: 0.79, y: 0.91, rx: 0.15, ry: 0.084, strength: 0.78, angle: 0 },
-  { type: "basin", x: 0.62, y: 0.93, rx: 0.105, ry: 0.055, strength: 0.58, angle: 0 },
-  { type: "channel", x: 0.36, y: 0.76, rx: 0.05, ry: 0.24, strength: 1.0, angle: -0.36 },
-  { type: "channel", x: 0.53, y: 0.745, rx: 0.052, ry: 0.24, strength: 0.92, angle: 0.12 },
-  { type: "channel", x: 0.69, y: 0.775, rx: 0.046, ry: 0.19, strength: 0.72, angle: 0.4 },
-  { type: "channel", x: 0.84, y: 0.79, rx: 0.038, ry: 0.15, strength: 0.66, angle: -0.28 },
-  { type: "boulder", x: 0.12, y: 0.84, rx: 0.08, ry: 0.06, strength: 0.86, angle: -0.12 },
-  { type: "boulder", x: 0.34, y: 0.81, rx: 0.065, ry: 0.048, strength: 0.72, angle: 0.22 },
-  { type: "boulder", x: 0.57, y: 0.88, rx: 0.1, ry: 0.066, strength: 0.96, angle: 0.12 },
-  { type: "boulder", x: 0.88, y: 0.845, rx: 0.085, ry: 0.058, strength: 0.76, angle: 0.08 },
-  { type: "overhang", x: 0.28, y: 0.725, rx: 0.16, ry: 0.055, strength: 0.86, angle: -0.2 },
-  { type: "overhang", x: 0.7, y: 0.725, rx: 0.18, ry: 0.05, strength: 0.78, angle: 0.16 },
-  { type: "overhang", x: 0.52, y: 0.78, rx: 0.13, ry: 0.044, strength: 0.62, angle: 0.02 },
-  { type: "alcove", x: 0.21, y: 0.835, rx: 0.11, ry: 0.092, strength: 0.9, angle: -0.08 },
-  { type: "alcove", x: 0.76, y: 0.845, rx: 0.125, ry: 0.096, strength: 0.86, angle: 0.1 },
-  { type: "alcove", x: 0.58, y: 0.805, rx: 0.095, ry: 0.068, strength: 0.68, angle: 0.16 },
-  { type: "eddy", x: 0.31, y: 0.6, rx: 0.14, ry: 0.13, strength: 0.62, angle: 1 },
-  { type: "eddy", x: 0.61, y: 0.56, rx: 0.16, ry: 0.14, strength: -0.58, angle: -1 },
-  { type: "eddy", x: 0.79, y: 0.68, rx: 0.11, ry: 0.11, strength: -0.48, angle: -0.6 },
-  { type: "eddy", x: 0.46, y: 0.78, rx: 0.1, ry: 0.085, strength: 0.38, angle: 0.7 },
-  { type: "remnant", x: 0.26, y: 0.76, rx: 0.035, ry: 0.12, strength: 0.62, angle: -0.32 },
-  { type: "remnant", x: 0.44, y: 0.78, rx: 0.03, ry: 0.105, strength: 0.5, angle: 0.2 },
-  { type: "remnant", x: 0.64, y: 0.795, rx: 0.028, ry: 0.095, strength: 0.42, angle: -0.18 },
-  { type: "remnant", x: 0.86, y: 0.78, rx: 0.034, ry: 0.115, strength: 0.54, angle: 0.24 }
-] as const;
-
-const EDDY_ZONES = [
-  { x: 0.25, y: 0.62, radius: 0.16, strength: 0.55, phase: 0.4 },
-  { x: 0.42, y: 0.55, radius: 0.15, strength: -0.46, phase: 2.1 },
-  { x: 0.62, y: 0.58, radius: 0.18, strength: 0.5, phase: 4.2 },
-  { x: 0.78, y: 0.7, radius: 0.12, strength: -0.56, phase: 5.3 },
-  { x: 0.5, y: 0.8, radius: 0.13, strength: 0.42, phase: 1.6 },
-  { x: 0.34, y: 0.78, radius: 0.11, strength: -0.34, phase: 3.4 },
-  { x: 0.86, y: 0.64, radius: 0.1, strength: 0.36, phase: 6.1 }
-] as const;
 
 const DEFAULT_HABITAT_ZONES: HabitatZone[] = [
   {
@@ -5079,21 +5035,7 @@ function substrateSurfaceY(x: number, width: number, height: number, settings?: 
     return imageMappedSubstrateSurfaceY(x, settings);
   }
 
-  const floorTop = height * 0.69;
-  const nx = x / Math.max(1, width);
-  const centralBasin = Math.exp(-((nx - 0.51) ** 2) / 0.014) * 46;
-  const leftPocket = Math.exp(-((nx - 0.18) ** 2) / 0.005) * 28;
-  const rightPocket = Math.exp(-((nx - 0.79) ** 2) / 0.0065) * 34;
-  const midPocket = Math.exp(-((nx - 0.63) ** 2) / 0.0038) * 17;
-  const leftRidge = -Math.exp(-((nx - 0.3) ** 2) / 0.003) * 36;
-  const centerRidge = -Math.exp(-((nx - 0.43) ** 2) / 0.004) * 22;
-  const rightRidge = -Math.exp(-((nx - 0.7) ** 2) / 0.0038) * 32;
-  const shelf =
-    -Math.exp(-((nx - 0.09) ** 2) / 0.01) * 16 -
-    Math.exp(-((nx - 0.9) ** 2) / 0.012) * 18 -
-    Math.exp(-((nx - 0.55) ** 2) / 0.0022) * 12;
-  const roughness = Math.sin(x * 0.014) * 8 + Math.cos(x * 0.031) * 9 + Math.sin(x * 0.0065) * 14 + Math.sin(x * 0.067) * 3;
-  return clamp(floorTop + centralBasin + leftPocket + rightPocket + midPocket + leftRidge + centerRidge + rightRidge + shelf + roughness + 2, height * 0.655, height * 0.91);
+  return classicFloorY(x, width, height);
 }
 
 function imageMappedSubstrateSurfaceY(x: number, settings: AbiogenesisSettings): number {
@@ -5128,36 +5070,6 @@ function ventMouthX(vent: Vent, width: number, ventSpecs: readonly VentSpec[] = 
   if (settings && usesImageMappedEnvironment(settings)) return vent.x;
   const visual = ventSpecs[vent.id - 1];
   return vent.x + (visual?.lean ?? 0) * width;
-}
-
-function ventBaseYFromGeometry(vent: VentSpec, width: number, height: number): number {
-  const x = vent.x * width;
-  return Math.min(vent.baseY * height, substrateSurfaceY(x, width, height) - 3);
-}
-
-function ventMouthYFromGeometry(vent: VentSpec, width: number, height: number): number {
-  const baseY = ventBaseYFromGeometry(vent, width, height);
-  return baseY - vent.height * height;
-}
-
-function chimneySurfacePoint(
-  vent: VentSpec,
-  width: number,
-  height: number,
-  side: number,
-  topToBase: number,
-  inset = 0.82
-): { x: number; y: number } {
-  const u = clamp(topToBase, 0, 1);
-  const baseX = vent.x * width;
-  const baseY = ventBaseYFromGeometry(vent, width, height);
-  const topX = baseX + vent.lean * width;
-  const topY = baseY - vent.height * height;
-  const half = vent.radius * width;
-  const centerX = topX + (baseX - topX) * u;
-  const y = topY + (baseY - topY) * u;
-  const sideWidth = half * (0.42 + u * 0.48 + Math.sin(u * Math.PI) * 0.05) * inset;
-  return { x: centerX + Math.sign(side || 1) * sideWidth, y };
 }
 
 function addDirectSwellFlow(
