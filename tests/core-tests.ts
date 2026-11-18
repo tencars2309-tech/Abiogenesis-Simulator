@@ -8,6 +8,12 @@ import {
 import { canPredatorEat, predationSuccessChance } from "../src/abiogenesis/features";
 import { keyDistance, transferGene } from "../src/abiogenesis/bio/genome";
 import {
+  CONTROLLER_INPUTS,
+  CONTROLLER_WEIGHT_COUNT,
+  createControllerState,
+  evaluateController
+} from "../src/abiogenesis/bio/controller";
+import {
   AbiogenesisSim,
   isImageMappedEnvironmentVariant,
   resolveEnvironmentSimulationPack
@@ -499,6 +505,56 @@ test("interactions: keys, graded predation odds and gene transfer (WP-43)", () =
   const donor = { genes: [{ k: "body" as const, v: [5, 0.2] }, { k: "flagellum" as const, v: [1, 0.1] }] };
   assert.ok(transferGene(recipient, donor, () => 0.1));
   assert.deepEqual(recipient.genes.map((gene) => gene.k), ["body", "flagellum"], "only non-essential genes transfer");
+});
+
+test("controllers: bounded outputs, and a world with brains resumes exactly (WP-41)", () => {
+  const state = createControllerState();
+  const zero = new Array(CONTROLLER_WEIGHT_COUNT).fill(0);
+  const inputs = new Float64Array(CONTROLLER_INPUTS).fill(0.7);
+  evaluateController(zero, inputs, state);
+  assert.ok(state.every((value) => value === 0), "a zero-weight controller does nothing");
+  const random = new Array(CONTROLLER_WEIGHT_COUNT).fill(0).map((_, index) => Math.sin(index * 12.9898) * 3);
+  evaluateController(random, inputs, state);
+  assert.ok(state.every((value) => value >= -1 && value <= 1), "outputs stay within tanh range");
+
+  const build = (): AbiogenesisSim => {
+    const sim = new AbiogenesisSim(lightweightSettings({ abiogenesisRate: 0 }), 99);
+    sim.applyCommand({ type: "seedProtocells", count: 6, x: 320, y: 150 });
+    sim.applyCommand({ type: "dropUpgrade", upgradeType: "movement", x: 320, y: 150 });
+    for (const cell of sim.state.protocells) {
+      cell.genome!.genes.push({ k: "controller", v: random.slice() });
+      cell.features.movement ??= {
+        flagella: [{ angle: 1, force: 0.12 }],
+        interval: 60,
+        cooldown: 10,
+        mutationRate: 0.05,
+        impulseFlash: 0,
+        pulseMode: "synchronous",
+        pulsePattern: [0],
+        patternIndex: 0,
+        headingOffset: 0,
+        headingDrift: 0.02,
+        pulseJitter: 0.05,
+        tumbleChance: 0.02,
+        tumbleStrength: 0.8
+      };
+      cell.controller = cell.genome!.genes[cell.genome!.genes.length - 1].v;
+      cell.ctl = createControllerState();
+    }
+    return sim;
+  };
+  // Normalize the hand-edited world through a load so genome-derived fields (upkeep) are consistent.
+  const uninterrupted = new AbiogenesisSim(lightweightSettings({ abiogenesisRate: 0 }), 2);
+  uninterrupted.rebuildSimulationFromState(build().getSerializableSnapshot());
+  for (let tick = 0; tick < 60; tick += 1) uninterrupted.step(1);
+  const resumed = new AbiogenesisSim(lightweightSettings({ abiogenesisRate: 0 }), 1);
+  resumed.rebuildSimulationFromState(uninterrupted.getSerializableSnapshot());
+  for (let tick = 0; tick < 120; tick += 1) {
+    uninterrupted.step(1);
+    resumed.step(1);
+  }
+  assert.ok(uninterrupted.state.protocells.some((cell) => cell.ctl && cell.ctl.some((value) => value !== 0)), "controllers ran");
+  assert.deepEqual(resumed.getSerializableSnapshot(), uninterrupted.getSerializableSnapshot());
 });
 
 test("the same seed produces an identical world without touching Math.random", () => {

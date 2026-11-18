@@ -25,6 +25,16 @@ import {
   type GenomeLimits
 } from "./bio/genome";
 import {
+  ACT,
+  CONTROLLER_INPUTS,
+  CONTROLLER_PERIOD,
+  CONTROLLER_STATE_SIZE,
+  SENSE,
+  controllerOutput,
+  createControllerState,
+  evaluateController
+} from "./bio/controller";
+import {
   CLASSIC_EDDY_ZONES as EDDY_ZONES,
   CLASSIC_TERRAIN_FEATURES as TERRAIN_FEATURES,
   CLASSIC_VENTS as DEFAULT_VENTS,
@@ -516,6 +526,7 @@ export class AbiogenesisSim {
   private ventLiftFlowScale = 1;
   private readonly protocellFlowScratch: FlowSample = { vx: 0, vy: 0 };
   private poreSites: PoreSite[] = [];
+  private readonly controllerInputs = new Float64Array(CONTROLLER_INPUTS);
   private poreSiteKey = "";
   /** WP-44: crowding stress multiplier on upkeep, refreshed once per tick. */
   private crowdingMultiplier = 1;
@@ -2672,12 +2683,25 @@ export class AbiogenesisSim {
       cell.vx += (flow.vx * coupling + randomBetween(-0.5, 0.5) * jitter) * dt;
       cell.vy += (flow.vy * verticalCoupling * upwardLift + sinkRate + randomBetween(-0.5, 0.5) * jitter * 0.7) * dt;
 
+      // WP-41: evolved behaviour. The controller only modulates abilities the cell
+      // already has (flagella force, steering, buoyancy, attacking).
+      let thrustGate = 1;
+      if (cell.controller && cell.ctl) {
+        if ((this.state.elapsedTicks + cell.id) % CONTROLLER_PERIOD === 0) {
+          this.senseForController(cell, flow);
+          evaluateController(cell.controller, this.controllerInputs, cell.ctl);
+        }
+        thrustGate = 0.25 + 0.625 * (controllerOutput(cell.ctl, ACT.thrust) + 1);
+        cell.angularVelocity = clamp(cell.angularVelocity + controllerOutput(cell.ctl, ACT.turn) * 0.03 * dt, -0.45, 0.45);
+        cell.vy += controllerOutput(cell.ctl, ACT.buoyancy) * 0.006 * dt;
+      }
+
       updateBodyOrientation(cell, dt);
       applyMovementPulse(
         cell,
         dt,
-        MOVEMENT_IMPULSE_SCALE,
-        this.settings.movementImpulseCostMultiplier,
+        MOVEMENT_IMPULSE_SCALE * thrustGate,
+        this.settings.movementImpulseCostMultiplier * thrustGate,
         this.settings.movementMinImpulseCost
       );
       if (cell.energy <= 0) {
@@ -2711,7 +2735,10 @@ export class AbiogenesisSim {
         touchingSubstrate = true;
       }
 
-      if (isCarnivore) this.tryPredation(cell, deadIds, retiredIds);
+      if (isCarnivore) {
+        // A predator with an evolved controller only strikes when it "decides" to.
+        if (!cell.ctl || controllerOutput(cell.ctl, ACT.engulf) > -0.2) this.tryPredation(cell, deadIds, retiredIds);
+      }
       else {
         if (cell.parasiteLevel > 0) this.tryParasitism(cell, dt, deadIds, retiredIds);
         this.absorbFood(cell, eatenFoodIds);
@@ -2812,6 +2839,48 @@ export class AbiogenesisSim {
       attachGenome(cell, this.settings, cell.genome);
       this.state.genesTransferred = (this.state.genesTransferred ?? 0) + 1;
     }
+  }
+
+  /** WP-41: fill controllerInputs for a cell (see SENSE in bio/controller.ts). */
+  private senseForController(cell: Protocell, flow: FlowSample): void {
+    const inputs = this.controllerInputs;
+    inputs.fill(0);
+    const height = Math.max(1, this.settings.worldHeight);
+    const axisX = Math.cos(cell.orientation);
+    const axisY = Math.sin(cell.orientation);
+    const probe = cell.size * 3 + 6;
+    const countFood = (x: number, y: number): number => {
+      let count = 0;
+      this.foodGrid.forEachRadius(x, y, probe, () => {
+        count += 1;
+      });
+      return count;
+    };
+    const ahead = countFood(cell.x + axisX * probe, cell.y + axisY * probe);
+    const behind = countFood(cell.x - axisX * probe, cell.y - axisY * probe);
+    inputs[SENSE.foodGradient] = clamp((ahead - behind) / 4, -1, 1);
+    inputs[SENSE.foodLocal] = clamp((ahead + behind) / 8, 0, 1);
+    const depth = clamp(cell.y / height, 0, 1);
+    inputs[SENSE.depth] = depth;
+    inputs[SENSE.light] = Math.exp(-depth * 3.2);
+    let threat = 0;
+    let prey = 0;
+    let contact = 0;
+    const touch = cell.size * 2.2;
+    this.cellGrid.forEachRadius(cell.x, cell.y, 36, (other) => {
+      if (other.id === cell.id) return;
+      if (other.features.carnivorous && other.size > cell.size) threat += 1;
+      else if (other.size < cell.size) prey += 1;
+      const dx = other.x - cell.x;
+      const dy = other.y - cell.y;
+      if (dx * dx + dy * dy < touch * touch) contact = 1;
+    });
+    inputs[SENSE.threat] = clamp(threat / 3, 0, 1);
+    inputs[SENSE.prey] = clamp(prey / 6, 0, 1);
+    inputs[SENSE.contact] = contact;
+    inputs[SENSE.energy] = clamp(cell.energy / Math.max(1, cell.maxEnergy), 0, 1);
+    inputs[SENSE.flowUp] = clamp(-flow.vy * 3, -1, 1);
+    inputs[SENSE.memory] = controllerOutput(cell.ctl, ACT.thrust);
   }
 
   private recordCellDeath(cellId: number, deadIds: Set<number>, cause: ProtocellDeathCause): boolean {
@@ -3183,7 +3252,8 @@ export class AbiogenesisSim {
       geneUpkeep: phenotype.geneUpkeep,
       sizeCostFactor: phenotype.sizeCostFactor,
       receptor: phenotype.receptor,
-      parasiteKey: phenotype.parasiteKey
+      parasiteKey: phenotype.parasiteKey,
+      ...(phenotype.controller ? { controller: phenotype.controller, ctl: createControllerState() } : {})
     };
     ensureBodyOrientation(cell, parent.orientation);
     ensureEnergyFields(cell, this.settings);
@@ -3276,6 +3346,10 @@ export class AbiogenesisSim {
     cell.sizeCostFactor = phenotype.sizeCostFactor;
     cell.receptor = phenotype.receptor;
     cell.parasiteKey = phenotype.parasiteKey;
+    if (phenotype.controller) {
+      cell.controller = phenotype.controller;
+      cell.ctl = createControllerState();
+    }
     ensureEnergyFields(cell, this.settings);
     this.state.protocells.push(cell);
     this.state.spontaneousOrigins = (this.state.spontaneousOrigins ?? 0) + 1;
@@ -4284,6 +4358,8 @@ function normalizeProtocell(input: unknown, settings: AbiogenesisSettings): Prot
     morphology,
     features: normalizeCellFeatures(input.features, settings)
   };
+  // WP-41: controller state persists so a resumed world continues exactly.
+  if (Array.isArray(input.ctl)) cell.ctl = input.ctl.map((value) => finiteNumber(value, 0, -1, 1));
   // WP-40: keep a saved genome; saves from before genomes get one built from the phenotype.
   attachGenome(cell, settings, normalizeGenome(input.genome));
   ensureEnergyFields(cell, settings);
@@ -4327,6 +4403,9 @@ function attachGenome(cell: Protocell, settings: AbiogenesisSettings, genome?: G
   cell.geneUpkeep = expressed.geneUpkeep;
   cell.receptor = expressed.receptor;
   cell.parasiteKey = expressed.parasiteKey;
+  cell.controller = expressed.controller ?? undefined;
+  if (cell.controller && (!Array.isArray(cell.ctl) || cell.ctl.length !== CONTROLLER_STATE_SIZE)) cell.ctl = createControllerState();
+  if (!cell.controller) delete cell.ctl;
   cell.sizeCostFactor = Math.pow(cell.baseSize / FOUNDER_SIZE, finiteNumber(settings.metabolicSizeExponent, 2.25, 0, 4));
 }
 

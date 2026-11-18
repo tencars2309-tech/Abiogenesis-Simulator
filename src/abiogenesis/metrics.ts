@@ -1,3 +1,4 @@
+import { CONTROLLER_HIDDEN, CONTROLLER_INPUTS, SENSE } from "./bio/controller";
 import type { AbiogenesisState, ProtocellDeathCause } from "./state";
 
 /** Mean and population variance of one per-cell quantity (both 0 for an empty population). */
@@ -60,6 +61,10 @@ export type EvolutionMetrics = {
   guildFractions: number[];
   /** Mean mutator multiplier (evolved mutation rate). */
   mutatorMean: number;
+  /** WP-41: fraction of cells with an expressed controller. */
+  controllerFraction: number;
+  /** WP-41: mean |weight| from the food-gradient input into the hidden layer, among controller cells (chemotaxis wiring). */
+  foodGradientWiring: number;
 };
 
 class Accumulator {
@@ -109,6 +114,8 @@ export function computeEvolutionMetrics(state: AbiogenesisState): EvolutionMetri
   const enzymeTotals = [0, 0, 0, 0, 0];
   const guildCounts = [0, 0, 0, 0, 0];
   let mutatorTotal = 0;
+  let controllers = 0;
+  let gradientWiringTotal = 0;
 
   for (let index = 0; index < population; index += 1) {
     const cell = cells[index];
@@ -125,6 +132,14 @@ export function computeEvolutionMetrics(state: AbiogenesisState): EvolutionMetri
       }
     }
     mutatorTotal += mutator;
+    if (cell.controller) {
+      controllers += 1;
+      let wiring = 0;
+      for (let hidden = 0; hidden < CONTROLLER_HIDDEN; hidden += 1) {
+        wiring += Math.abs(cell.controller[hidden * (CONTROLLER_INPUTS + 1) + SENSE.foodGradient] ?? 0);
+      }
+      gradientWiringTotal += wiring / CONTROLLER_HIDDEN;
+    }
     let guild = 0;
     for (let pathway = 0; pathway < 5; pathway += 1) {
       enzymeTotals[pathway] += best[pathway];
@@ -207,6 +222,8 @@ export function computeEvolutionMetrics(state: AbiogenesisState): EvolutionMetri
     ),
     enzymeEfficiencyMean: enzymeTotals.map((total) => (population ? total / population : 0)),
     guildFractions: guildCounts.map((count) => fraction(count)),
-    mutatorMean: population ? mutatorTotal / population : 0
+    mutatorMean: population ? mutatorTotal / population : 0,
+    controllerFraction: fraction(controllers),
+    foodGradientWiring: controllers ? gradientWiringTotal / controllers : 0
   };
 }

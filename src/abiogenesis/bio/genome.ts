@@ -33,6 +33,7 @@
 
 import type { AbiogenesisSettings, CellFeatures, Gene, GeneKind, Genome, MovementTrait, Protocell } from "../state";
 import { cloneMovementTrait, normalizeCarnivorousTrait } from "../features";
+import { createDeNovoControllerWeights } from "./controller";
 
 export const ENZYME = {
   /** Grazing on food particles, clouds, haze and deposits (the founders' way of eating). */
@@ -336,8 +337,9 @@ function deNovoGene(rng: Rng): Gene {
   if (roll < 0.7) return { k: "wall", v: [0.6 + rng() * 0.6, 1] };
   if (roll < 0.8) return { k: "resistance", v: [0.6 + rng() * 0.6] };
   if (roll < 0.86) return { k: "parasite", v: [0.6 + rng() * 0.6, Math.floor(rng() * 65536)] };
-  if (roll < 0.94) return { k: "adhesion", v: [rng() * 0.2, rng() * 0.2] };
-  return { k: "detox", v: [rng() * 0.2] };
+  if (roll < 0.91) return { k: "adhesion", v: [rng() * 0.2, rng() * 0.2] };
+  if (roll < 0.95) return { k: "detox", v: [rng() * 0.2] };
+  return { k: "controller", v: createDeNovoControllerWeights(rng) };
 }
 
 export function normalizeMembraneValues(input: unknown, count: number): number[] {
@@ -383,6 +385,8 @@ export type ExpressedPhenotype = {
   receptor: number;
   /** 16-bit attachment key of the strongest parasite gene. */
   parasiteKey: number;
+  /** Weights of the first expressed controller gene (WP-41), or null. */
+  controller: number[] | null;
   geneUpkeep: number;
   sizeCostFactor: number;
 };
@@ -411,6 +415,7 @@ export function expressGenome(
   let parasite = 0;
   let resistance = 0;
   let receptor = -1;
+  let controller: number[] | null = null;
   let parasiteKey = 0;
   let upkeep = 0;
 
@@ -476,6 +481,7 @@ export function expressGenome(
         upkeep += DETOX_UPKEEP * clamp(finite(v[0], 0), 0, 1);
         break;
       case "controller": {
+        if (!controller) controller = v;
         let total = 0;
         for (const weight of v) total += Math.abs(weight);
         upkeep += CONTROLLER_WEIGHT_UPKEEP * total;
@@ -538,6 +544,7 @@ export function expressGenome(
     enzymes,
     receptor: Math.max(0, receptor),
     parasiteKey,
+    controller,
     geneUpkeep: Math.max(0, upkeep - FOUNDER_UPKEEP),
     sizeCostFactor: Math.pow(baseSize / limits.founderSize, exponent)
   };

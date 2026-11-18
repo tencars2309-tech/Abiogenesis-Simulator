@@ -515,6 +515,10 @@ export type Protocell = {
   receptor?: number;
   /** WP-43: 16-bit parasite attachment key, from the strongest parasite gene. */
   parasiteKey?: number;
+  /** WP-41: controller weights (shared with the controller gene), when the genome has one. */
+  controller?: number[];
+  /** WP-41: controller hidden state then outputs (persists so saves resume exactly). */
+  ctl?: number[];
 };
 
 export type UpgradeParticle = {
