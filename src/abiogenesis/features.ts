@@ -278,8 +278,20 @@ export function lyticBreachLevel(cell: Protocell): number {
   return clamp(Math.floor(cell.features.lyticBreach?.level ?? 0), 0, DEFAULT_DEFENSE_MUTATION_SETTINGS.maxLyticBreachLevel);
 }
 
+/**
+ * WP-43: engulfment is a contest, not a switch. A bigger, more specialised
+ * predator usually wins; a wall the predator can't fully breach lowers the odds
+ * steeply instead of granting immunity outright.
+ */
 export function predationSuccessChance(predator: Protocell, prey: Protocell): number {
-  return canPredatorEat(predator, prey) ? 1 : 0;
+  if (!canPredatorEat(predator, prey)) return 0;
+  const sizeRatio = predator.size / Math.max(0.1, prey.size);
+  const sizeAdvantage = clamp((sizeRatio - 1) / 0.5, 0, 1);
+  const level = carnivoryLevel(predator);
+  const base = 0.2 + 0.55 * sizeAdvantage + 0.06 * (level - 1);
+  const wallGap = cellWallLevel(prey) - lyticBreachLevel(predator);
+  const armour = wallGap <= 0 ? 1 : wallGap === 1 ? 0.35 : 0.1;
+  return clamp(base * armour, 0, 0.95);
 }
 
 function mutateArmsRaceTraits(features: CellFeatures, baseMutationRate: number, settings: DefenseTraitMutationSettings, rng: () => number): void {
@@ -493,11 +505,13 @@ export function canPredatorEat(predator: Protocell, prey: Protocell): boolean {
     return carnivoryLevel(predator) > carnivoryLevel(prey);
   }
 
+  // A wall more than two levels beyond the predator's breach makes the prey
+  // effectively immune; smaller gaps only lower the odds (predationSuccessChance).
   const wallLevel = Math.max(0, Math.floor(prey.features.cellWall?.level ?? 0));
   if (wallLevel <= 0) return true;
 
   const breachLevel = Math.max(0, Math.floor(predator.features.lyticBreach?.level ?? 0));
-  return breachLevel >= wallLevel;
+  return wallLevel - breachLevel <= 2;
 }
 
 function getActiveFlagella(movement: MovementTrait): Flagellum[] {

@@ -19,7 +19,9 @@ import {
   featureKinds,
   genomeFromPhenotype,
   mutateGenome,
+  keyDistance,
   normalizeGenome,
+  transferGene,
   type GenomeLimits
 } from "./bio/genome";
 import {
@@ -130,6 +132,8 @@ const DEFAULT_SETTINGS: AbiogenesisSettings = {
   abiogenesisRate: 1 / 4000,
   populationSoftCap: 2500,
   crowdingCostStrength: 1.5,
+  parasiteKeyTolerance: 4,
+  horizontalTransferRate: 1 / 30000,
   replicationFoodTarget: 10,
   founderProtocellEnergy: 40,
   maxProtocellEnergy: 100,
@@ -2652,6 +2656,7 @@ export class AbiogenesisSim {
       cell.energy -= this.cellMetabolicCost(cell) * dt;
       if (cell.energy <= 0) {
         this.recordCellDeath(cell.id, deadIds, "starvation");
+        this.releaseDetritus(cell.x, cell.y, bodyBiomass(cell));
         continue;
       }
 
@@ -2677,6 +2682,7 @@ export class AbiogenesisSim {
       );
       if (cell.energy <= 0) {
         this.recordCellDeath(cell.id, deadIds, "movementCost");
+        this.releaseDetritus(cell.x, cell.y, bodyBiomass(cell));
         continue;
       }
       const movementSlip = clamp(((cell.features.movement?.impulseFlash ?? 0) - 0.45) / 0.55, 0, 1);
@@ -2719,8 +2725,13 @@ export class AbiogenesisSim {
       // Only carnivores can lose energy here (attack / failed-attack costs);
       // feeding and parasitism only add energy. recordCellDeath is idempotent.
       if (deadIds.has(cell.id) || cell.energy <= 0) {
-        this.recordCellDeath(cell.id, deadIds, "predatorExhaustion");
+        if (this.recordCellDeath(cell.id, deadIds, "predatorExhaustion")) this.releaseDetritus(cell.x, cell.y, bodyBiomass(cell));
         continue;
+      }
+
+      // WP-43: occasional horizontal gene transfer from a touching neighbour.
+      if (this.settings.horizontalTransferRate > 0 && random() < this.settings.horizontalTransferRate * dt) {
+        this.tryGeneTransfer(cell, deadIds);
       }
 
       updateVisualGrowthSize(cell, this.settings);
@@ -2753,6 +2764,56 @@ export class AbiogenesisSim {
    * repeats). Parent retirement on division is not a death, and the lab's
    * clearProtocells command is deliberately not counted.
    */
+  /**
+   * WP-43: dead cells lyse. Their biomass returns to the water as sinking detritus
+   * (dense food particles), feeding scavengers and the floor deposits. Energy units
+   * are converted at the food energy value, at most a few particles per death.
+   */
+  private releaseDetritus(x: number, y: number, energyUnits: number): void {
+    const count = Math.min(4, Math.floor(energyUnits / Math.max(1, this.settings.foodEnergyValue) + random()));
+    for (let index = 0; index < count; index += 1) {
+      const profile = foodProfile("dense");
+      this.state.chemicalParticles.push({
+        id: this.state.counters.nextChemicalParticleId++,
+        x: x + randomBetween(-2, 2),
+        y: y + randomBetween(-2, 2),
+        vx: randomBetween(-0.03, 0.03),
+        vy: profile.settlingSpeed * 0.4,
+        age: 0,
+        energy: 0.6,
+        size: profile.size * 0.85,
+        kind: "dense",
+        buoyancy: profile.buoyancy * 0.6,
+        settlingSpeed: profile.settlingSpeed,
+        flowCoupling: profile.flowCoupling,
+        settled: false
+      });
+    }
+  }
+
+  /** WP-43: copy one non-essential gene from the nearest touching cell; it is expressed in the recipient's daughters. */
+  private tryGeneTransfer(cell: Protocell, deadIds: Set<number>): void {
+    if (!cell.genome) return;
+    const reach = cell.size * 2.4;
+    let donor: Protocell | null = null;
+    let bestDistanceSq = reach * reach;
+    this.cellGrid.forEachRadius(cell.x, cell.y, reach + MAX_PROTOCELL_SIZE, (other) => {
+      if (other.id === cell.id || deadIds.has(other.id) || !other.genome) return;
+      const dx = other.x - cell.x;
+      const dy = other.y - cell.y;
+      const distanceSq = dx * dx + dy * dy;
+      if (distanceSq >= bestDistanceSq) return;
+      donor = other;
+      bestDistanceSq = distanceSq;
+    });
+    const source = donor as Protocell | null;
+    if (!source?.genome) return;
+    if (transferGene(cell.genome, source.genome, random)) {
+      attachGenome(cell, this.settings, cell.genome);
+      this.state.genesTransferred = (this.state.genesTransferred ?? 0) + 1;
+    }
+  }
+
   private recordCellDeath(cellId: number, deadIds: Set<number>, cause: ProtocellDeathCause): boolean {
     if (deadIds.has(cellId)) return false;
     deadIds.add(cellId);
@@ -2852,6 +2913,8 @@ export class AbiogenesisSim {
     updateVisualGrowthSize(predator, this.settings);
     this.recordCellDeath(prey.id, deadIds, "predation");
     this.state.counters.predationEvents += 1;
+    // WP-43: sloppy feeding. What the predator does not assimilate becomes detritus.
+    this.releaseDetritus(prey.x, prey.y, Math.max(0, prey.energy - gained) + bodyBiomass(prey) * (1 - this.settings.predatorDigestionEfficiency));
   }
 
   private tryParasitism(
@@ -2874,7 +2937,11 @@ export class AbiogenesisSim {
         candidate.id === parasite.id ||
         deadIds.has(candidate.id) ||
         retiredIds.has(candidate.id) ||
-        candidate.energy <= this.settings.parasiteMinHostEnergy
+        candidate.energy <= this.settings.parasiteMinHostEnergy ||
+        // WP-43: the parasite's key must fit the host's surface receptor (lock and key).
+        (parasite.parasiteKey !== undefined &&
+          candidate.receptor !== undefined &&
+          keyDistance(parasite.parasiteKey, candidate.receptor) > this.settings.parasiteKeyTolerance)
       ) return;
       const dx = candidate.x - parasite.x;
       const dy = candidate.y - parasite.y;
@@ -3114,7 +3181,9 @@ export class AbiogenesisSim {
       features: phenotype.features,
       genome,
       geneUpkeep: phenotype.geneUpkeep,
-      sizeCostFactor: phenotype.sizeCostFactor
+      sizeCostFactor: phenotype.sizeCostFactor,
+      receptor: phenotype.receptor,
+      parasiteKey: phenotype.parasiteKey
     };
     ensureBodyOrientation(cell, parent.orientation);
     ensureEnergyFields(cell, this.settings);
@@ -3205,6 +3274,8 @@ export class AbiogenesisSim {
     cell.parasiteResistance = phenotype.parasiteResistance;
     cell.geneUpkeep = phenotype.geneUpkeep;
     cell.sizeCostFactor = phenotype.sizeCostFactor;
+    cell.receptor = phenotype.receptor;
+    cell.parasiteKey = phenotype.parasiteKey;
     ensureEnergyFields(cell, this.settings);
     this.state.protocells.push(cell);
     this.state.spontaneousOrigins = (this.state.spontaneousOrigins ?? 0) + 1;
@@ -3529,6 +3600,7 @@ function createInitialState(
     },
     deathsByCause: {},
     spontaneousOrigins: 0,
+    genesTransferred: 0,
     vents,
     foodEmitters: createDefaultFoodEmitters(settings, vents),
     bottomSeeps: createDefaultBottomSeeps(settings),
@@ -3687,6 +3759,8 @@ function normalizeLoadedSettings(input: unknown): AbiogenesisSettings {
   settings.abiogenesisRate = finiteNumber(settings.abiogenesisRate, DEFAULT_SETTINGS.abiogenesisRate, 0, 1);
   settings.populationSoftCap = finiteNumber(settings.populationSoftCap, DEFAULT_SETTINGS.populationSoftCap, 50, 100_000);
   settings.crowdingCostStrength = finiteNumber(settings.crowdingCostStrength, DEFAULT_SETTINGS.crowdingCostStrength, 0, 20);
+  settings.parasiteKeyTolerance = Math.round(finiteNumber(settings.parasiteKeyTolerance, DEFAULT_SETTINGS.parasiteKeyTolerance, 0, 16));
+  settings.horizontalTransferRate = finiteNumber(settings.horizontalTransferRate, DEFAULT_SETTINGS.horizontalTransferRate, 0, 1);
   settings.maxParasiteResistance = Math.round(finiteNumber(settings.maxParasiteResistance, DEFAULT_SETTINGS.maxParasiteResistance, 0, 100));
   settings.foodCloudActivationParticleCount = Math.round(finiteNumber(settings.foodCloudActivationParticleCount, DEFAULT_SETTINGS.foodCloudActivationParticleCount, 0, 1_000_000));
   settings.foodCloudMergeThreshold = Math.round(finiteNumber(settings.foodCloudMergeThreshold, DEFAULT_SETTINGS.foodCloudMergeThreshold, 1, 1_000_000));
@@ -3720,6 +3794,7 @@ function normalizeLoadedState(
     counters: normalizeLoadedCounters(raw.counters, base.counters),
     deathsByCause: normalizeLoadedDeathsByCause(raw.deathsByCause),
     spontaneousOrigins: Math.floor(finiteNumber(raw.spontaneousOrigins, 0, 0, Number.MAX_SAFE_INTEGER)),
+    genesTransferred: Math.floor(finiteNumber(raw.genesTransferred, 0, 0, Number.MAX_SAFE_INTEGER)),
     vents: Array.isArray(raw.vents) ? raw.vents.map((vent, index) => normalizeVent(vent, base.vents[index] ?? base.vents[0])) : base.vents,
     foodEmitters: Array.isArray(raw.foodEmitters)
       ? raw.foodEmitters.map((emitter) => normalizeFoodEmitter(emitter)).filter((emitter): emitter is FoodEmitter => Boolean(emitter))
@@ -4227,6 +4302,11 @@ function featureInnovation(parent: Protocell, daughter: Protocell): FeatureJumpR
   return null;
 }
 
+/** Structural biomass of a cell body, in energy units (released as detritus when it dies). */
+function bodyBiomass(cell: Protocell): number {
+  return 0.8 * cell.baseSize * cell.baseSize;
+}
+
 /** Shared limits for genome expression (the sim's size and membrane bounds). */
 const GENOME_LIMITS: GenomeLimits = {
   founderSize: FOUNDER_SIZE,
@@ -4245,6 +4325,8 @@ function attachGenome(cell: Protocell, settings: AbiogenesisSettings, genome?: G
   cell.genome = attached;
   const expressed = expressGenome(attached, settings, GENOME_LIMITS, cell.features.movement);
   cell.geneUpkeep = expressed.geneUpkeep;
+  cell.receptor = expressed.receptor;
+  cell.parasiteKey = expressed.parasiteKey;
   cell.sizeCostFactor = Math.pow(cell.baseSize / FOUNDER_SIZE, finiteNumber(settings.metabolicSizeExponent, 2.25, 0, 4));
 }
 

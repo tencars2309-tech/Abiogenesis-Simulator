@@ -142,6 +142,10 @@ export type AbiogenesisSettings = {
   populationSoftCap: number;
   /** WP-44: upkeep multiplier = 1 + strength * (population / softCap)^4. */
   crowdingCostStrength: number;
+  /** WP-43: a parasite infects hosts whose receptor differs from its key by at most this many bits (of 16). */
+  parasiteKeyTolerance: number;
+  /** WP-43: chance per cell per tick of copying one gene from a touching neighbour. */
+  horizontalTransferRate: number;
   replicationFoodTarget: number;
   founderProtocellEnergy: number;
   maxProtocellEnergy: number;
@@ -507,6 +511,10 @@ export type Protocell = {
   geneUpkeep?: number;
   /** Size scaling of base metabolism, (baseSize / founder size) ^ exponent (computed at expression). */
   sizeCostFactor?: number;
+  /** WP-43: 16-bit surface identity, from the receptor gene. */
+  receptor?: number;
+  /** WP-43: 16-bit parasite attachment key, from the strongest parasite gene. */
+  parasiteKey?: number;
 };
 
 export type UpgradeParticle = {
@@ -577,6 +585,8 @@ export type AbiogenesisState = {
    */
   /** WP-44: protocells that arose spontaneously in vent pores (not seeded, not born). */
   spontaneousOrigins?: number;
+  /** WP-43: genes copied between neighbouring cells. */
+  genesTransferred?: number;
   deathsByCause?: Partial<Record<ProtocellDeathCause, number>>;
   vents: Vent[];
   foodEmitters: FoodEmitter[];

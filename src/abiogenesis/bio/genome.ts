@@ -25,7 +25,7 @@
 //   enzyme     0 pathway (see ENZYME), 1 efficiency (0..1), 2 temperature optimum (0..1), 3 cost multiplier
 //   wall       0 level value (floor = level), 1 cost multiplier
 //   breach     0 level value, 1 cost multiplier
-//   parasite   0 level value
+//   parasite   0 level value, 1 16-bit attachment key (infects hosts whose receptor is within a few bits; WP-43)
 //   resistance 0 level value
 //   adhesion   0 surface stickiness, 1 kin stickiness (WP-45)
 //   detox      0 oxygen tolerance (WP-42)
@@ -163,7 +163,7 @@ export function genomeFromPhenotype(cell: Protocell, settings: AbiogenesisSettin
   }
   if (cell.features.cellWall) genes.push({ k: "wall", v: [cell.features.cellWall.level + 0.5, cell.features.cellWall.costMultiplier] });
   if (cell.features.lyticBreach) genes.push({ k: "breach", v: [cell.features.lyticBreach.level + 0.5, cell.features.lyticBreach.costMultiplier] });
-  if ((cell.parasiteLevel ?? 0) > 0) genes.push({ k: "parasite", v: [cell.parasiteLevel + 0.5] });
+  if ((cell.parasiteLevel ?? 0) > 0) genes.push({ k: "parasite", v: [cell.parasiteLevel + 0.5, cell.parasiteKey ?? ((Math.abs(Math.floor(finite(cell.lineageId, 0))) * 40503) ^ 0x9e37) & 0xffff] });
   if ((cell.parasiteResistance ?? 0) > 0) genes.push({ k: "resistance", v: [cell.parasiteResistance + 0.5] });
   return { genes: genes.slice(0, MAX_GENES) };
 }
@@ -306,6 +306,9 @@ function pointMutate(gene: Gene, limits: GenomeLimits, rng: Rng): boolean {
       v[1] = clamp(finite(v[1], 1) + gaussian(rng) * 0.04, 0.5, 2);
       return false;
     case "parasite":
+      v[0] = clamp(v[0] + gaussian(rng) * 0.35, 0, 6);
+      if (rng() < 0.5) v[1] = (Math.floor(finite(v[1], 0)) ^ (1 << Math.floor(rng() * 16))) & 0xffff;
+      return false;
     case "resistance":
       v[0] = clamp(v[0] + gaussian(rng) * 0.35, 0, 6);
       return false;
@@ -332,7 +335,7 @@ function deNovoGene(rng: Rng): Gene {
   if (roll < 0.56) return { k: "enzyme", v: [Math.floor(rng() * ENZYME_PATHWAY_COUNT), 0.08 + rng() * 0.12, rng(), 1] };
   if (roll < 0.7) return { k: "wall", v: [0.6 + rng() * 0.6, 1] };
   if (roll < 0.8) return { k: "resistance", v: [0.6 + rng() * 0.6] };
-  if (roll < 0.86) return { k: "parasite", v: [0.6 + rng() * 0.6] };
+  if (roll < 0.86) return { k: "parasite", v: [0.6 + rng() * 0.6, Math.floor(rng() * 65536)] };
   if (roll < 0.94) return { k: "adhesion", v: [rng() * 0.2, rng() * 0.2] };
   return { k: "detox", v: [rng() * 0.2] };
 }
@@ -376,6 +379,10 @@ export type ExpressedPhenotype = {
   parasiteResistance: number;
   /** Best expressed efficiency per enzyme pathway (index = ENZYME code). */
   enzymes: number[];
+  /** 16-bit surface identity (first receptor gene). */
+  receptor: number;
+  /** 16-bit attachment key of the strongest parasite gene. */
+  parasiteKey: number;
   geneUpkeep: number;
   sizeCostFactor: number;
 };
@@ -403,6 +410,8 @@ export function expressGenome(
   let breachCost = 1;
   let parasite = 0;
   let resistance = 0;
+  let receptor = -1;
+  let parasiteKey = 0;
   let upkeep = 0;
 
   for (const gene of genome.genes) {
@@ -449,7 +458,13 @@ export function expressGenome(
         }
         break;
       case "parasite":
-        parasite = Math.max(parasite, finite(v[0], 0));
+        if (finite(v[0], 0) > parasite) {
+          parasite = finite(v[0], 0);
+          parasiteKey = Math.floor(finite(v[1], 0)) & 0xffff;
+        }
+        break;
+      case "receptor":
+        if (receptor < 0) receptor = Math.floor(finite(v[0], 0)) & 0xffff;
         break;
       case "resistance":
         resistance = Math.max(resistance, finite(v[0], 0));
@@ -521,6 +536,8 @@ export function expressGenome(
     parasiteLevel: carnivorous ? 0 : clamp(Math.floor(parasite), 0, Math.max(0, Math.floor(settings.maxParasiteLevel))),
     parasiteResistance: clamp(Math.floor(resistance), 0, Math.max(0, Math.floor(settings.maxParasiteResistance))),
     enzymes,
+    receptor: Math.max(0, receptor),
+    parasiteKey,
     geneUpkeep: Math.max(0, upkeep - FOUNDER_UPKEEP),
     sizeCostFactor: Math.pow(baseSize / limits.founderSize, exponent)
   };
@@ -530,6 +547,26 @@ export function expressGenome(
 const FOUNDER_UPKEEP = 5 * GENE_UPKEEP + ENZYME_UPKEEP;
 
 /** Features a phenotype has, for detecting gains and losses between parent and daughter. */
+/** Number of differing bits between two 16-bit keys. */
+export function keyDistance(a: number, b: number): number {
+  let x = (a ^ b) & 0xffff;
+  let count = 0;
+  while (x) {
+    x &= x - 1;
+    count += 1;
+  }
+  return count;
+}
+
+/** Copy one random non-essential gene from a donor into a recipient genome (horizontal transfer). */
+export function transferGene(recipient: Genome, donor: Genome, rng: Rng): boolean {
+  if (recipient.genes.length >= MAX_GENES) return false;
+  const candidates = donor.genes.filter((gene) => !ESSENTIAL.has(gene.k));
+  if (candidates.length === 0) return false;
+  recipient.genes.push(cloneGene(candidates[Math.floor(rng() * candidates.length)]));
+  return true;
+}
+
 export function featureKinds(cell: Pick<Protocell, "features" | "parasiteLevel">): Set<string> {
   const kinds = new Set<string>();
   if (cell.features.movement) kinds.add("movement");

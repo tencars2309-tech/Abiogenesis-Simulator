@@ -943,6 +943,8 @@ export class Renderer {
       abiogenesisRate: 0,
       populationSoftCap: 2500,
       crowdingCostStrength: 1.5,
+      parasiteKeyTolerance: 4,
+      horizontalTransferRate: 0,
       backgroundImagePath: IMAGE_BACKGROUND_ENVIRONMENT.backgroundImagePath,
       backgroundImageScale: 1,
       worldWidth: this.width,

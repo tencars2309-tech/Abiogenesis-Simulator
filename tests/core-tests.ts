@@ -5,7 +5,8 @@ import {
   createFixedStepClock,
   resetFixedStepClock
 } from "../src/abiogenesis/fixedStepClock";
-import { canPredatorEat } from "../src/abiogenesis/features";
+import { canPredatorEat, predationSuccessChance } from "../src/abiogenesis/features";
+import { keyDistance, transferGene } from "../src/abiogenesis/bio/genome";
 import {
   AbiogenesisSim,
   isImageMappedEnvironmentVariant,
@@ -473,6 +474,31 @@ test("classic geometry: pore sites are deterministic and sit on their chimney wa
   }
   // The floor the sim collides with is the floor the renderer draws.
   assert.ok(classicFloorY(640, width, height) > height * 0.6 && classicFloorY(640, width, height) < height * 0.95);
+});
+
+test("interactions: keys, graded predation odds and gene transfer (WP-43)", () => {
+  assert.equal(keyDistance(0b1010, 0b1010), 0);
+  assert.equal(keyDistance(0xffff, 0x0000), 16);
+  assert.equal(keyDistance(0b1011, 0b0010), 2);
+
+  const sim = new AbiogenesisSim(lightweightSettings({ abiogenesisRate: 0 }), 7);
+  sim.applyCommand({ type: "seedProtocells", count: 2, x: 300, y: 140 });
+  const [predator, prey] = sim.state.protocells;
+  predator.features.carnivorous = { enabled: true, level: 1, costMultiplier: 1 };
+  predator.size = 6;
+  prey.size = 3;
+  const open = predationSuccessChance(predator, prey);
+  assert.ok(open > 0.5 && open < 1, `a much larger predator usually wins (got ${open})`);
+  prey.features.cellWall = { level: 1, costMultiplier: 1 };
+  const walled = predationSuccessChance(predator, prey);
+  assert.ok(walled > 0 && walled < open, `a wall one level beyond the breach lowers the odds without immunity (got ${walled})`);
+  prey.features.cellWall = { level: 3, costMultiplier: 1 };
+  assert.equal(predationSuccessChance(predator, prey), 0, "a wall three levels beyond the breach is immune");
+
+  const recipient = { genes: [{ k: "body" as const, v: [3.7, 0.5] }] };
+  const donor = { genes: [{ k: "body" as const, v: [5, 0.2] }, { k: "flagellum" as const, v: [1, 0.1] }] };
+  assert.ok(transferGene(recipient, donor, () => 0.1));
+  assert.deepEqual(recipient.genes.map((gene) => gene.k), ["body", "flagellum"], "only non-essential genes transfer");
 });
 
 test("the same seed produces an identical world without touching Math.random", () => {
