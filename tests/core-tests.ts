@@ -28,6 +28,7 @@ import {
   STRATA_VENT_MAP_ENVIRONMENT,
   type ImageBackgroundEnvironmentDefinition
 } from "../src/variants/imageBackgroundEnvironment/environment";
+import { registerGoldenFlowTests } from "./golden-flow";
 
 declare const __ABIogenesis_SOAK__: boolean;
 
@@ -663,6 +664,8 @@ test(`${__ABIogenesis_SOAK__ ? "soak" : "normal"} simulation maintains finite-st
   assert.equal(sim.state.elapsedTicks, totalTicks);
   assertSimulationInvariants(sim.getSerializableSnapshot());
 });
+
+registerGoldenFlowTests(test);
 
 const suiteStartedAt = performance.now();
 for (const { name, run } of tests) {

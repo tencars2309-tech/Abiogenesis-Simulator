@@ -1,0 +1,33 @@
+{
+  "comment": "Pins invariant 1 (classic flow physics is frozen) in docs/UPSCALE_PLAN.md section 0. Regenerate ONLY deliberately with `node scripts/run-core-tests.mjs --update-golden` after the owner approves a change to classic flow.",
+  "seed": "0x0c1a551c",
+  "settings": {
+    "environmentVariant": "classic",
+    "worldWidth": 1280,
+    "worldHeight": 720
+  },
+  "ticks": 3000,
+  "finalHash": "4106c0087d485189fc50e6840ac3696907e4190dea53d5ad233049a20c0f32aa",
+  "checkpoints": [
+    {
+      "tick": 100,
+      "hash": "9640f75a8ea8c22abe84aba825d58c42198a730616927230f30d976b6deb4693",
+      "meanFlowSpeed": "0.269580"
+    },
+    {
+      "tick": 500,
+      "hash": "cffac711a7c66d2f44272c2cacfc60204dcff4e4b11344b0059d84f578cd5df8",
+      "meanFlowSpeed": "0.220562"
+    },
+    {
+      "tick": 1500,
+      "hash": "c5a16b71e535623c699848924107c4722827badf8116259947b18032642dfc1e",
+      "meanFlowSpeed": "0.177612"
+    },
+    {
+      "tick": 3000,
+      "hash": "4106c0087d485189fc50e6840ac3696907e4190dea53d5ad233049a20c0f32aa",
+      "meanFlowSpeed": "0.181693"
+    }
+  ]
+}

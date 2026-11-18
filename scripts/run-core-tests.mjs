@@ -18,7 +18,11 @@ try {
     format: "esm",
     sourcemap: "inline",
     define: {
-      __ABIogenesis_SOAK__: JSON.stringify(process.argv.includes("--soak"))
+      __ABIogenesis_SOAK__: JSON.stringify(process.argv.includes("--soak")),
+      // Rewrites tests/golden/flow-classic.json instead of checking it. See
+      // invariant 1 in docs/UPSCALE_PLAN.md: use only for an owner-approved
+      // change to classic flow physics.
+      __ABIogenesis_UPDATE_GOLDEN__: JSON.stringify(process.argv.includes("--update-golden"))
     }
   });
   await import(`${pathToFileURL(outputFile).href}?run=${Date.now()}`);
