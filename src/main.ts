@@ -16,14 +16,9 @@ import {
 } from "./abiogenesis";
 import { advanceFixedStepClock, createFixedStepClock, resetFixedStepClock } from "./abiogenesis/fixedStepClock";
 import { Renderer } from "./renderer";
-import { Simulation } from "./simulation";
 import { LabUI, type SaveGameActionResult, type SaveGameListResult, type SavedSimulationSummary } from "./ui";
 import type { UpgradeType } from "./types";
 
-const ENABLE_SNAPSHOT_DEBUG = false;
-const ENABLE_SNAPSHOT_RENDER_DEBUG = false;
-const ENABLE_REFACTORED_SIM_INSET_DEBUG = false;
-const REFACTORED_SIM_DEBUG_SEED_CELLS = 8;
 const WALLPAPER_DEFAULT_FPS = 30;
 const NORMAL_AUTOSAVE_INTERVAL_MS = 60_000;
 const WALLPAPER_AUTOSAVE_INTERVAL_MS = 15_000;
@@ -128,7 +123,6 @@ if (wallpaperMode) {
   document.body.classList.toggle("frame-viewer-mode", frameViewerMode);
 }
 
-const simulation = new Simulation();
 const renderer = new Renderer(worldCanvas);
 const initialCanvasSize = getWorldCanvasSize();
 const refactoredSim = new AbiogenesisSim({
@@ -146,13 +140,6 @@ if (startupEnvironmentVariant) {
   refactoredSim.applyCommand({ type: "setEnvironmentVariant", value: startupEnvironmentVariant });
 }
 applyRefactoredWorldSize();
-let snapshotDebugRenderer: Renderer | null = null;
-let snapshotDebugCanvas: HTMLCanvasElement | null = null;
-let snapshotDebugLabel: HTMLDivElement | null = null;
-let refactoredDebugSim: AbiogenesisSim | null = null;
-let refactoredDebugRenderer: Renderer | null = null;
-let refactoredDebugCanvas: HTMLCanvasElement | null = null;
-let refactoredDebugLabel: HTMLDivElement | null = null;
 const deepTimeValue = document.querySelector<HTMLElement>("#deepTimeValue");
 const deepTimeRate = document.querySelector<HTMLElement>("#deepTimeRate");
 const wallpaperHudTicks = document.querySelector<HTMLElement>("#wallpaperHudTicks");
@@ -473,7 +460,7 @@ function refactoredStatsForUi(): AbiogenesisUiStats {
   };
 }
 
-const ui = new LabUI(simulation, {
+const ui = new LabUI({
   isPaused: isSelectedSimulationPaused,
   togglePause: toggleSelectedSimulationPause,
   pulseVents: () => refactoredSim.applyCommand({ type: "pulseVents" }),
@@ -570,7 +557,6 @@ if (liveControlHostEnabled) {
 }
 
 let frame = 0;
-let lastSnapshotDebugAt = 0;
 let lastWallpaperRenderAt = 0;
 let lastWallpaperHudAt = 0;
 let lastWallpaperStatsLogAt = 0;
@@ -785,7 +771,7 @@ function syncAfterLoadedSimulation(): void {
   resetDeepTimeFromSimulation();
   renderer.unpinSpyglass();
   ui.syncSpyglassCard();
-  ui.update(simulation.stats, null);
+  ui.update();
 }
 
 async function saveLocalBridgeSimulation(reason: string): Promise<void> {
@@ -885,7 +871,7 @@ function pollLiveCommands(now: number): void {
       }
 
       if (appliedAny && !wallpaperMode) {
-        ui.update(simulation.stats, null);
+        ui.update();
       }
       liveControlWarningShown = false;
     })
@@ -1381,7 +1367,7 @@ function resetSimulationFromScratch(): void {
   resetDeepTimeFromSimulation();
   renderer.unpinSpyglass();
   ui.syncSpyglassCard();
-  ui.update(simulation.stats, null);
+  ui.update();
   console.info("[Abiogenesis] Simulation reset from scratch.");
 }
 
@@ -1406,143 +1392,6 @@ function enterWallpaperModeFromUi(): void {
     params.set("cloud", "auto");
   }
   window.location.assign(`${window.location.pathname}?${params.toString()}${window.location.hash}`);
-}
-
-function insetWidth(): number {
-  return Math.round(Math.min(360, Math.max(240, window.innerWidth * 0.24)));
-}
-
-function insetHeight(width: number): number {
-  return Math.round(width * 0.5625);
-}
-
-function insetTop(slot: number): number {
-  const width = insetWidth();
-  return 14 + slot * (insetHeight(width) + 34);
-}
-
-function installSnapshotRenderDebug(): void {
-  if (!ENABLE_SNAPSHOT_RENDER_DEBUG) return;
-
-  snapshotDebugCanvas = document.createElement("canvas");
-  snapshotDebugCanvas.setAttribute("aria-hidden", "true");
-  snapshotDebugCanvas.id = "snapshotRenderDebug";
-  document.body.appendChild(snapshotDebugCanvas);
-  snapshotDebugRenderer = new Renderer(snapshotDebugCanvas);
-
-  snapshotDebugLabel = document.createElement("div");
-  snapshotDebugLabel.textContent = "Snapshot Render Debug";
-  document.body.appendChild(snapshotDebugLabel);
-  styleSnapshotRenderDebug();
-}
-
-function styleSnapshotRenderDebug(): void {
-  if (!snapshotDebugCanvas) return;
-
-  const width = insetWidth();
-  const height = insetHeight(width);
-  Object.assign(snapshotDebugCanvas.style, {
-    position: "fixed",
-    right: "14px",
-    top: `${insetTop(0)}px`,
-    width: `${width}px`,
-    height: `${height}px`,
-    border: "1px solid rgba(205, 255, 246, 0.42)",
-    borderRadius: "6px",
-    boxShadow: "0 10px 34px rgba(0, 10, 18, 0.38)",
-    opacity: "0.92",
-    pointerEvents: "none",
-    zIndex: "1200"
-  });
-
-  if (!snapshotDebugLabel) return;
-  Object.assign(snapshotDebugLabel.style, {
-    position: "fixed",
-    right: "22px",
-    top: `${insetTop(0) + height + 6}px`,
-    color: "rgba(224, 255, 249, 0.86)",
-    font: "10px/1.3 ui-monospace, SFMono-Regular, Consolas, monospace",
-    letterSpacing: "0.04em",
-    textTransform: "uppercase",
-    pointerEvents: "none",
-    textShadow: "0 1px 8px rgba(0, 12, 18, 0.8)",
-    zIndex: "1201"
-  });
-}
-
-function updateSnapshotDebugLabel(snapshot: AbiogenesisRenderSnapshot): void {
-  if (!snapshotDebugLabel) return;
-  snapshotDebugLabel.textContent = `Snapshot Render Debug - ${snapshot.protocells.length} cells - ${snapshot.foodParticles.length} food`;
-}
-
-function installRefactoredSimInsetDebug(): void {
-  if (!ENABLE_REFACTORED_SIM_INSET_DEBUG) return;
-
-  refactoredDebugCanvas = document.createElement("canvas");
-  refactoredDebugCanvas.setAttribute("aria-hidden", "true");
-  refactoredDebugCanvas.id = "refactoredSimInsetDebug";
-  document.body.appendChild(refactoredDebugCanvas);
-
-  refactoredDebugLabel = document.createElement("div");
-  refactoredDebugLabel.textContent = "Refactored Sim Debug";
-  document.body.appendChild(refactoredDebugLabel);
-  styleRefactoredSimInsetDebug();
-
-  const width = insetWidth();
-  const height = insetHeight(width);
-  refactoredDebugSim = new AbiogenesisSim({
-    worldWidth: width,
-    worldHeight: height,
-    ventOutput: 5,
-    offscreenFoodInflow: 1.5,
-    denseFoodFraction: 0.3
-  });
-  refactoredDebugSim.applyCommand({ type: "pulseVents" });
-  if (REFACTORED_SIM_DEBUG_SEED_CELLS > 0) {
-    refactoredDebugSim.applyCommand({ type: "seedProtocells", count: REFACTORED_SIM_DEBUG_SEED_CELLS });
-  }
-
-  refactoredDebugRenderer = new Renderer(refactoredDebugCanvas, { useCanvasClientSize: true });
-}
-
-function styleRefactoredSimInsetDebug(): void {
-  if (!refactoredDebugCanvas) return;
-
-  const width = insetWidth();
-  const height = insetHeight(width);
-  const slot = ENABLE_SNAPSHOT_RENDER_DEBUG ? 1 : 0;
-  Object.assign(refactoredDebugCanvas.style, {
-    position: "fixed",
-    right: "14px",
-    top: `${insetTop(slot)}px`,
-    width: `${width}px`,
-    height: `${height}px`,
-    border: "1px solid rgba(255, 195, 128, 0.42)",
-    borderRadius: "6px",
-    boxShadow: "0 10px 34px rgba(0, 10, 18, 0.38)",
-    opacity: "0.92",
-    pointerEvents: "none",
-    zIndex: "1210"
-  });
-
-  if (!refactoredDebugLabel) return;
-  Object.assign(refactoredDebugLabel.style, {
-    position: "fixed",
-    right: "22px",
-    top: `${insetTop(slot) + height + 6}px`,
-    color: "rgba(255, 226, 190, 0.9)",
-    font: "10px/1.3 ui-monospace, SFMono-Regular, Consolas, monospace",
-    letterSpacing: "0.04em",
-    textTransform: "uppercase",
-    pointerEvents: "none",
-    textShadow: "0 1px 8px rgba(0, 12, 18, 0.8)",
-    zIndex: "1211"
-  });
-}
-
-function updateRefactoredDebugLabel(snapshot: AbiogenesisRenderSnapshot): void {
-  if (!refactoredDebugLabel) return;
-  refactoredDebugLabel.textContent = `Refactored Sim Debug - ${snapshot.protocells.length} cells - ${snapshot.foodParticles.length} food`;
 }
 
 function formatYearsBeforePresent(yearsBeforePresent: number): string {
@@ -1754,31 +1603,8 @@ function loop(now: number): void {
     console.error("[Abiogenesis] Refactored sim render failed.", error);
   }
 
-  if ((ENABLE_SNAPSHOT_DEBUG || ENABLE_SNAPSHOT_RENDER_DEBUG) && now - lastSnapshotDebugAt >= 2000) {
-    lastSnapshotDebugAt = now;
-    const result = renderer.validateCurrentSnapshot();
-    if (!result.ok) {
-      console.warn("[Abiogenesis snapshot debug] Snapshot validation warnings:", result.warnings, result.counts);
-    } else {
-      console.debug("[Abiogenesis snapshot debug] Snapshot counts match:", result.counts);
-    }
-  }
-
-  if (ENABLE_SNAPSHOT_RENDER_DEBUG && snapshotDebugRenderer) {
-    const snapshot = renderer.getCurrentAbiogenesisSnapshot();
-    snapshotDebugRenderer.renderAbiogenesisSnapshot(snapshot);
-    updateSnapshotDebugLabel(snapshot);
-  }
-
-  if (ENABLE_REFACTORED_SIM_INSET_DEBUG && refactoredDebugSim && refactoredDebugRenderer) {
-    refactoredDebugSim.step(1);
-    const snapshot = refactoredDebugSim.getSnapshot();
-    refactoredDebugRenderer.renderAbiogenesisSnapshot(snapshot, { entityScale: 2.8, debugEntityMarkers: true });
-    updateRefactoredDebugLabel(snapshot);
-  }
-
   if (!wallpaperMode && (currentFrame % 8 === 0 || refactoredSim.settings.paused)) {
-    ui.update(simulation.stats, null);
+    ui.update();
   }
   scheduleMainLoop();
 }
@@ -1794,10 +1620,6 @@ function scheduleMainLoop(): void {
 window.addEventListener("resize", () => {
   renderer.resize();
   applyRefactoredWorldSize();
-  snapshotDebugRenderer?.resize();
-  refactoredDebugRenderer?.resize();
-  styleSnapshotRenderDebug();
-  styleRefactoredSimInsetDebug();
 });
 worldCanvas.addEventListener("pointermove", (event) => {
   if (wallpaperMode) return;
@@ -1910,8 +1732,6 @@ window.addEventListener("beforeunload", () => {
   if (!frameViewerMode) persistWallpaperState("beforeunload");
 });
 
-installSnapshotRenderDebug();
-installRefactoredSimInsetDebug();
 void startAbiogenesis();
 
 async function startAbiogenesis(): Promise<void> {

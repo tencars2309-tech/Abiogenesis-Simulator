@@ -164,15 +164,6 @@ input:focus-visible {
   grid-column: 1 / -1;
 }
 
-.genome-panel {
-  min-height: 0;
-  display: flex;
-  flex: 1 1 auto;
-  flex-direction: column;
-  gap: 11px;
-}
-
-.species-panel,
 .taxonomy-panel,
 .environment-panel,
 .upgrade-panel,
@@ -296,25 +287,6 @@ input:focus-visible {
   line-height: 1.35;
 }
 
-.species-select {
-  width: 100%;
-  min-height: 36px;
-  padding: 0 10px;
-  border: 1px solid var(--line);
-  border-radius: 7px;
-  color: var(--text);
-  background: rgba(255, 255, 255, 0.075);
-}
-
-.species-count {
-  display: grid;
-  grid-template-columns: 112px minmax(0, 1fr) 30px;
-  align-items: center;
-  gap: 9px;
-  color: var(--muted);
-  font-size: 0.78rem;
-}
-
 .swell-control {
   display: grid;
   grid-template-columns: 104px minmax(0, 1fr) 62px;
@@ -356,12 +328,6 @@ input:focus-visible {
 .magnifier-active #world,
 .spyglass-active #world {
   cursor: crosshair;
-}
-
-.species-count output {
-  color: var(--text);
-  font-variant-numeric: tabular-nums;
-  text-align: right;
 }
 
 .upgrade-chip {
@@ -602,53 +568,6 @@ input:focus-visible {
   line-height: 1.35;
 }
 
-.inspect-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.inspect-header strong {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-}
-
-.inspect-header strong::before {
-  width: 10px;
-  height: 10px;
-  content: "";
-  border-radius: 50%;
-  background: var(--lineage-color);
-  box-shadow: 0 0 9px var(--lineage-color);
-}
-
-.inspect-header span {
-  color: var(--accent);
-  font-size: 0.72rem;
-  text-transform: uppercase;
-}
-
-.inspect-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 6px;
-}
-
-.inspect-grid span {
-  min-width: 0;
-  color: var(--muted);
-}
-
-.inspect-grid b {
-  display: block;
-  margin-top: 2px;
-  color: var(--text);
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-}
-
 .spyglass-card {
   position: fixed;
   z-index: 6;
@@ -738,29 +657,6 @@ input:focus-visible {
 .spyglass-row {
   display: grid;
   gap: 2px;
-}
-
-.genome-controls {
-  min-height: 0;
-  display: grid;
-  gap: 8px;
-  overflow: auto;
-  padding-right: 3px;
-}
-
-.genome-controls label {
-  display: grid;
-  grid-template-columns: 122px minmax(0, 1fr) 42px;
-  align-items: center;
-  gap: 9px;
-  color: var(--muted);
-  font-size: 0.78rem;
-}
-
-.genome-controls output {
-  color: var(--text);
-  font-variant-numeric: tabular-nums;
-  text-align: right;
 }
 
 input[type="range"] {
@@ -1011,12 +907,7 @@ input[type="range"] {
     grid-column: auto;
   }
 
-  .genome-controls label {
-    grid-template-columns: 108px minmax(0, 1fr) 40px;
-  }
-
   .legend-grid,
-  .inspect-grid,
   .spyglass-grid {
     grid-template-columns: 1fr;
   }
