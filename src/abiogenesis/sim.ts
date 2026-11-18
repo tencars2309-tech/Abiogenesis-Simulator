@@ -5494,6 +5494,8 @@ function createFounderCell(
     features: {}
   };
   attachGenome(cell, settings, createFounderGenome(GENOME_LIMITS, membrane, random));
+  // Phenotype follows the founder genome's body gene (buoyancy varies by founder).
+  cell.buoyancy = cell.genome!.genes.find((gene) => gene.k === "body")?.v[1] ?? cell.buoyancy;
   assignFounderSpecies(cell, state, settings);
   return cell;
 }

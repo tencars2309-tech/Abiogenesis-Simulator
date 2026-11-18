@@ -43,7 +43,7 @@ export const METABOLISM = {
   /** C mass per unit of unassimilated grazed energy. */
   grazeLeakCarbon: 0.02,
   /** Specialisation trade-off: grazing efficiency lost per unit of engulf efficiency. */
-  engulfGrazePenalty: 0.6,
+  engulfGrazePenalty: 1.5,
   /** Width of an enzyme's thermal optimum (in temperature-field units). */
   thermalWidth: 0.22,
   /** O concentration every cell tolerates without detox genes. */
