@@ -25,7 +25,8 @@ const option = (name) => {
 };
 
 function run(command, commandArgs, label) {
-  const result = spawnSync(command, commandArgs, { cwd: root, stdio: "inherit", shell: process.platform === "win32" });
+  // No shell: process.execPath may contain spaces ("C:\Program Files\nodejs\node.exe").
+  const result = spawnSync(command, commandArgs, { cwd: root, stdio: "inherit" });
   if (result.status !== 0) throw new Error(`${label} failed (exit ${result.status})`);
 }
 

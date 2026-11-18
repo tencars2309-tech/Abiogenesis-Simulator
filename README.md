@@ -1,6 +1,49 @@
-# Living Wallpaper Lab
+# Living Wallpaper Lab: Abyss
 
-A browser-based abiogenesis and evolution simulator built with Vite, TypeScript, and HTML Canvas.
+A living deep-sea vent wallpaper. Single cells evolve from a real genome under real ecological pressure: vent chemistry, light, predators, parasites, colonies, symbiosis and deep time. Built with Vite, TypeScript and raw WebGL2. The design and job history are in `docs/UPSCALE_PLAN.md` and `docs/PROGRESS.md`.
+
+## Quick start: the wallpaper
+
+```powershell
+npm.cmd install
+npm.cmd run pack:lively                 # builds dist-lively/abyss-lively.zip
+```
+
+In Lively Wallpaper click **+** (Add wallpaper) and drop `dist-lively/abyss-lively.zip`. The Customize panel exposes glow, colour saturation, motion trails, evolution speed, frame-rate cap, daylight (your clock / fast sim days / always day), the calm zone for desktop icons, milestone captions, the deep-time readout and low power.
+
+To start from your existing lab world instead of a fresh tank:
+
+```powershell
+node scripts/pack-lively.mjs --seed-save "$env:LOCALAPPDATA\AbiogenesisWallpaper\saves\latest_save.json"
+```
+
+The wallpaper is one self-contained file (`dist-wallpaper/index.html`, built by `npm.cmd run build:wallpaper`) that opens straight from disk: no server. The simulation runs in a Web Worker; the world saves to IndexedDB every 2 minutes and whenever the wallpaper is paused or hidden.
+
+Useful URL parameters when opening the file in a browser: `fps` (render cap, default 30), `speed` (sim speed), `daylight=clock|sim|off`, `captions=0`, `readout=1`, `lowPower=1`, `renderer=canvas` (old 2D renderer), `worker=false`, `seedCells=N` (fresh worlds), and look overrides `glow`, `saturation`, `trails` (0-100).
+
+### What is simulated
+
+- **Classic flow physics**, frozen exactly as the original (pinned by a golden test).
+- **Chemistry fields** at the flow-grid resolution: temperature, reductant from the vents, oxygen from the surface, dissolved organic carbon from life, plus a light gradient and day/night.
+- **Genomes**: body, membrane, mutation-rate, receptor, flagella, motor, enzymes, walls, breach, parasite keys, adhesion, detox and a small sense-to-act controller network. Novelty comes from duplication and divergence, deletion, silencing, enzyme pathway switches and rare de-novo genes. Nothing is unlocked by script.
+- **Metabolism**: grazing, chemosynthesis (reductant + oxidant), photosynthesis (releases oxygen), dissolved-carbon uptake, oxygen toxicity and detox, thermal optima.
+- **Interactions**: graded predation, lock-and-key parasites, horizontal gene transfer, lysis into detritus, colonies with shared energy, rare endosymbiosis.
+- **Habitat and deep time**: chimney pores as refuges, sediment decay, stromatolite mats, drifting vent activity, marine snow, spontaneous origin of life in pores.
+- **Milestones** are detected, never caused, and shown as documentary captions.
+
+### Checks
+
+```powershell
+npx tsc --noEmit
+node scripts/run-core-tests.mjs          # includes the golden flow test
+node scripts/evolve.mjs --smoke          # headless evolution gate
+node scripts/evolve.mjs --seed 1 --ticks 100000 --out runs/seed1   # long headless run with metrics
+node scripts/shot.mjs --url "file:///.../dist-wallpaper/index.html" --sizes 1920x1080 --at 10 --timing 5
+```
+
+## The lab (development UI)
+
+The sections below describe the original lab UI and its tools, which still work for experiments.
 
 ## Run Normal Mode
 
