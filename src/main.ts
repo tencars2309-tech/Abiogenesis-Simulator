@@ -16,7 +16,7 @@ import {
 } from "./abiogenesis";
 import { advanceFixedStepClock, createFixedStepClock, resetFixedStepClock } from "./abiogenesis/fixedStepClock";
 import { Renderer } from "./renderer";
-import { LabUI, type SaveGameActionResult, type SaveGameListResult, type SavedSimulationSummary } from "./ui";
+import { LabUI, type AbiogenesisControls, type SaveGameActionResult, type SaveGameListResult, type SavedSimulationSummary } from "./ui";
 import type { UpgradeType } from "./types";
 
 const WALLPAPER_DEFAULT_FPS = 30;
@@ -171,7 +171,7 @@ let lastLiveFramePublishAt = Number.NEGATIVE_INFINITY;
 let lastLiveRecordingPollAt = Number.NEGATIVE_INFINITY;
 let lastLiveRecordingRequestId: number | null = readLiveRecordingCursor();
 let lastLiveCommandId: number | null = readLiveCommandCursor();
-type AbiogenesisUiStats = ReturnType<Renderer["getAbiogenesisStats"]>;
+type AbiogenesisUiStats = ReturnType<AbiogenesisControls["getAbiogenesisStats"]>;
 type LiveCommandEnvelope = { id: number; queuedAt?: string; command: AbiogenesisCommand };
 type LiveCommandResponse = { ok: boolean; latestId: number; commands: LiveCommandEnvelope[] };
 type LiveRecordingEnvelope = { id: number; queuedAt?: string; durationMs: number; fps: number };
