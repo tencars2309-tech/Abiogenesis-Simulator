@@ -6,6 +6,38 @@
 
 ---
 
+## Status (2026-11-17): implemented
+
+Every job below has landed on `plan/abyss-upscale`. Details, measurements and deviations are in `docs/PROGRESS.md`.
+
+| Job | Status | Notes |
+|---|---|---|
+| WP-00..05 baseline | done | build fixed, seeded RNG, real-time clock, harnesses, golden flow test |
+| WP-10 shared geometry | done | `src/world/classicGeometry.ts` |
+| WP-11 sim worker + codec | done | extensions: `bio`, `env`, `habitat`, `events`, `milestones` |
+| WP-12 lean wallpaper | done | single `file://` page, IndexedDB |
+| WP-13 flow perf | done | 11.8 → 3.98 ms/tick, bit-exact |
+| WP-14 cell perf | done | exact wins + cheaper cell physics (crowded 24 → 18 ms) |
+| WP-20 WebGL2 renderer | done | GPU ~3 ms at 1440p with all layers |
+| WP-30 env fields | done | T, R, O, C, light |
+| WP-31 habitat | done | pores, sediment, mats |
+| WP-32 forcing | done | day/night, vent drift, marine snow, volcanic recovery, epochs |
+| WP-40 genome | done | |
+| WP-41 controller | done | |
+| WP-42 metabolism | done | |
+| WP-43 interactions | done | |
+| WP-44 population | done | spontaneous origins, crowding soft cap. Save compaction not done: saves ~1-2 MB, fine for IndexedDB |
+| WP-45 colonies | done | |
+| WP-46 endosymbiosis | done | |
+| WP-47 toxins | not done | optional |
+| WP-48 milestones + captions | done | |
+| WP-50..56 render layers | done | |
+| WP-60 Lively | done | `npm run pack:lively`, `--seed-save` |
+| WP-70 tuning | first pass | size/division trade-off, predator specialisation, floating plankton. More tuning needs long real-world runs |
+| WP-71 soak | partial | 30-minute headless soak (see PROGRESS); a true 72 h soak needs the real machine |
+| WP-72 dead code | done | −4,650 lines |
+| WP-73 lab on GL | not done | optional |
+
 ## 0. Read this first (for the implementing agent)
 
 You are turning the "Living Wallpaper Lab" abiogenesis simulator into a desktop wallpaper that is (a) visually stunning and (b) a serious, emergent ecology/evolution simulation. Three tracks run mostly in parallel: **Engine**, **World & Biology**, **Renderer**. Read sections 1–4 before touching code. Every job in section 8 lists the files it owns, its dependencies and its acceptance checks.
