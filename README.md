@@ -350,3 +350,14 @@ PC local save bridge files are stored on the computer running Lively:
 - `src/main.ts` wires startup, animation, wallpaper mode, and persistence.
 - `src/abiogenesis/save.ts` owns snapshot save/load and wallpaper stats logging.
 - `server/cloud-runner.ts` runs the headless cloud simulation and serves the wallpaper viewer.
+
+## Screenshot harness
+
+`scripts/shot.mjs` drives headless Chrome (Edge as a fallback) over the DevTools protocol with no npm dependencies. With the dev server running (`npm run dev`):
+
+```sh
+node scripts/shot.mjs                                  # 1920x1080 and 2560x1440 at 5 s and 30 s
+node scripts/shot.mjs --sizes 1920x1080 --at 5 --timing 20
+```
+
+Options: `--url`, `--sizes WxH,...`, `--at 5,30` (seconds after load), `--out` (default `runs/shots/<timestamp>`), `--timing <seconds>` (rAF frame-interval p50/p95/max, fps and JS heap per size, written to `timing.json`), `--chrome <path>`. PNGs are named `<W>x<H>-<t>s.png`. Headless frame timings are for relative comparisons; absolute numbers differ from a visible Lively window.
