@@ -143,6 +143,98 @@ export const LINEAGE = {
   lightnessRange: 0.14
 } as const;
 
+// --- cells & particles (WP-53/54) ---
+
+/**
+ * Guild palette in bio.guild / enzyme order: 0 graze (heterotroph), 1 chemolith,
+ * 2 photo, 3 engulf, 4 osmotroph. Pre-boost values (the 1.4x saturation formula is
+ * applied on top). Mixotrophs blend these by sharpened enzyme weights.
+ */
+export const GUILD_PALETTE: ReadonlyArray<readonly [number, number, number]> = [
+  [0.44, 0.72, 0.7], // heterotroph / grazer: cyan-teal
+  [0.86, 0.66, 0.36], // chemolithotroph: amber-gold
+  [0.5, 0.8, 0.42], // phototroph: green
+  [0.86, 0.4, 0.56], // engulfer: magenta-red
+  [0.58, 0.54, 0.9] // osmotroph: blue-violet
+];
+
+export const GUILD_BLEND = {
+  /** Enzyme weights are raised to this power before blending (keeps a clear dominant hue). */
+  sharpness: 3,
+  /** Per-guild emphasis before sharpening: predators graze too, so engulf is boosted to read as an engulfer. */
+  emphasis: [1, 1, 1, 1.35, 1] as const,
+  /** Symbiont tint when the symbiont's guild is unknown (warm green). */
+  symbiontDefaultRgb: [0.66, 0.84, 0.4] as const
+} as const;
+
+/** Small-size cell look: soft glowing body, one-sided rim highlight, visible nucleus. */
+export const CELL_LOOK = {
+  /** Body fill coverage alpha (per 1/60 s, over-blended). */
+  fillAlpha: 0.52,
+  /** Body luminance at the centre and at the membrane (x cell colour): a lit, translucent body. */
+  fillCenterLum: 0.46,
+  fillEdgeLum: 0.22,
+  /** Slow per-cell brightness breathing (+-fraction) so resting cells still look alive. */
+  breathe: 0.07,
+  /** Light direction in world space (screen y down): from above, slightly left. */
+  lightDir: [-0.45, -0.89] as const,
+  /** Extra body brightness on the lit side (fraction of colour). */
+  litSideLum: 0.2,
+  /** Rim alpha on the shadowed side as a fraction of the lit side. */
+  rimShadowFactor: 0.08,
+  /** Nucleus: brightness (x colour, mixed toward white) and minimum radius in device px. */
+  nucleusLum: 0.95,
+  nucleusWhiteMix: 0.35,
+  nucleusAlpha: 0.8,
+  nucleusMinPx: 0.75,
+  /** Organelle dots (dim). */
+  organelleAlpha: 0.32,
+  /** Symbionts: up to this many tinted dots, radius and orbit (fraction of r), alpha. */
+  symbiontMax: 4,
+  symbiontRadius: 0.17,
+  symbiontOrbit: 0.48,
+  symbiontAlpha: 0.78,
+  /** Flagella: beat-amplitude multiplier at zero and full drive (thrust or impulse flash). */
+  flagellumIdleAmp: 0.55,
+  flagellumDriveAmp: 1.7
+} as const;
+
+/** Colony membrane bridges (WP-45 colonies). */
+export const COLONY_BRIDGES = {
+  /** Bridge drawn only when the centre gap is below (rA + rB) x this. */
+  maxGapScale: 1.9,
+  /** Neck half-width at the waist as a fraction of the smaller radius. */
+  waist: 0.42,
+  fillAlpha: 0.5,
+  rimAlpha: 0.32
+} as const;
+
+/** Detritus (dense food, lysis remains) and settled particles. */
+export const DETRITUS = {
+  /** Warmer, dimmer specks than food. */
+  rgb: [0.62, 0.55, 0.4] as const,
+  alpha: 0.15,
+  sizeScale: 1.0,
+  /** Settled particles are drawn with MAX blending (no pile-up); steady-state brightness. */
+  settledFoodRgb: [0.3, 0.52, 0.42] as const,
+  settledRgb: [0.36, 0.31, 0.22] as const,
+  settledAlpha: 0.3
+} as const;
+
+/** Food clouds (merged food masses when food is abundant): very faint soft blobs. */
+export const FOOD_CLOUDS = {
+  /** Additive peak per 1/60 s (the trail multiplies the steady state by ~3). */
+  alpha: 0.010,
+  /** Blob radius = cloud radius x this. */
+  radiusScale: 1.35,
+  plumeRgb: [0.42, 0.78, 0.64] as const,
+  sedimentRgb: [0.6, 0.54, 0.4] as const,
+  mixedRgb: [0.5, 0.68, 0.54] as const,
+  bloomRgb: [0.48, 0.82, 0.48] as const
+} as const;
+
+// --- end cells & particles (WP-53/54) ---
+
 // ---------------------------------------------------------------- water (26)
 
 export const WATER = {
