@@ -1,5 +1,4 @@
 import {
-  applyEvolutionaryJump,
   applyMovementPulse,
   addMovementFlagellum,
   activateRhythmicBeating,
@@ -8,20 +7,31 @@ import {
   createInitialCarnivorousTrait,
   createInitialMovementTrait,
   ensureBodyOrientation,
-  mutateInheritedFeatures,
   normalizeCarnivorousTrait,
   predationSuccessChance,
-  updateBodyOrientation
+  updateBodyOrientation,
+  type FeatureJumpResult
 } from "./features";
 import { SpatialGrid } from "./spatialGrid";
+import {
+  createFounderGenome,
+  expressGenome,
+  featureKinds,
+  genomeFromPhenotype,
+  mutateGenome,
+  normalizeGenome,
+  type GenomeLimits
+} from "./bio/genome";
 import {
   CLASSIC_EDDY_ZONES as EDDY_ZONES,
   CLASSIC_TERRAIN_FEATURES as TERRAIN_FEATURES,
   CLASSIC_VENTS as DEFAULT_VENTS,
   chimneySurfacePoint,
   classicFloorY,
+  generatePoreSites,
   ventBaseYFromGeometry,
-  ventMouthYFromGeometry
+  ventMouthYFromGeometry,
+  type PoreSite
 } from "../world/classicGeometry";
 import { mulberry32Next, mulberry32Value, random, withRandomSource } from "../runtime/rng";
 import {
@@ -62,6 +72,7 @@ import {
   updateSpeciesStats
 } from "./taxonomy";
 import type {
+  Genome,
   AbiogenesisCommand,
   AbiogenesisCounters,
   AbiogenesisRenderSnapshot,
@@ -115,6 +126,10 @@ const DEFAULT_SETTINGS: AbiogenesisSettings = {
   cellFlowCoupling: 0.28,
   evolutionaryJumpRate: 0.008,
   baseMutationRate: 0.18,
+  metabolicSizeExponent: 2.25,
+  abiogenesisRate: 1 / 4000,
+  populationSoftCap: 2500,
+  crowdingCostStrength: 1.5,
   replicationFoodTarget: 10,
   founderProtocellEnergy: 40,
   maxProtocellEnergy: 100,
@@ -496,6 +511,10 @@ export class AbiogenesisSim {
   private ventLiftJet = new Float64Array(0);
   private ventLiftFlowScale = 1;
   private readonly protocellFlowScratch: FlowSample = { vx: 0, vy: 0 };
+  private poreSites: PoreSite[] = [];
+  private poreSiteKey = "";
+  /** WP-44: crowding stress multiplier on upkeep, refreshed once per tick. */
+  private crowdingMultiplier = 1;
   private readonly randomSource = (): number => this.nextRandom();
 
   constructor(options: Partial<AbiogenesisSettings> = {}, randomSeed = createSimulationRandomSeed()) {
@@ -538,6 +557,7 @@ export class AbiogenesisSim {
     this.rebuildSpatialGrids();
     this.updateUpgradeParticles(dt);
     this.updateProtocells(dt);
+    this.maybeSpontaneousOrigin(dt);
     updateSpeciesStats(this.state, this.settings);
     this.statsRefreshTimer -= dt;
     if (this.statsRefreshTimer <= 0) {
@@ -2619,6 +2639,9 @@ export class AbiogenesisSim {
     const retiredIds = new Set<number>();
     const eatenFoodIds = new Set<number>();
     const nextCells: Protocell[] = [];
+    // WP-44: smooth density stress so the tank cannot balloon past what a wallpaper can afford.
+    const crowding = this.state.protocells.length / Math.max(1, this.settings.populationSoftCap);
+    this.crowdingMultiplier = 1 + this.settings.crowdingCostStrength * crowding * crowding * crowding * crowding;
 
     for (const cell of this.state.protocells) {
       // A predator earlier in iteration order may already have consumed this cell.
@@ -2741,7 +2764,10 @@ export class AbiogenesisSim {
 
   private cellMetabolicCost(cell: Protocell): number {
     const movement = cell.features.movement;
-    let cost = this.settings.baseMetabolicRate * (cell.morphology.maintenanceMultiplier ?? 1);
+    // WP-40: base metabolism scales allometrically with body size (founder size = 1),
+    // and every gene beyond the founder genome costs a little upkeep.
+    let cost = this.settings.baseMetabolicRate * (cell.morphology.maintenanceMultiplier ?? 1) * (cell.sizeCostFactor ?? 1);
+    cost += cell.geneUpkeep ?? 0;
 
     if (movement?.flagella.length) {
       cost += this.settings.flagellumMaintenanceCost * movement.flagella.length;
@@ -2755,7 +2781,7 @@ export class AbiogenesisSim {
 
     cost += armsRaceMaintenanceCostFor(cell, this.settings);
     cost += parasitismMaintenanceCostFor(cell, this.settings);
-    return Math.max(0, cost);
+    return Math.max(0, cost * this.crowdingMultiplier);
   }
 
   private canDivide(cell: Protocell): boolean {
@@ -3022,36 +3048,45 @@ export class AbiogenesisSim {
     if (cell.foodEatenSinceDivision > 0) updateVisualGrowthSize(cell, this.settings);
   }
 
+  // WP-40: daughters inherit a mutated copy of the parent's genome and express it.
+  // Size, buoyancy, membrane and every feature now change only through gene
+  // mutations (point, duplication, deletion, silencing, pathway switch, de novo).
   private splitCell(parent: Protocell): Protocell[] {
     const angle = random() * Math.PI * 2;
-    const inheritedEnergy = 50;
-    const daughterBaseSizeA = mutateSize(parent.baseSize);
-    const daughterBaseSizeB = mutateSize(parent.baseSize);
-    const first = this.createInheritedCell(parent, daughterBaseSizeA, inheritedEnergy, angle);
-    const second = this.createInheritedCell(parent, daughterBaseSizeB, inheritedEnergy, angle + Math.PI);
-
-    this.mutateParasitismTraits(first);
-    this.mutateParasitismTraits(second);
-    const firstJump = this.applyInheritanceMutation(first);
-    const secondJump = this.applyInheritanceMutation(second);
-    if (firstJump?.gained) first.colorGenome = mutateColorGenome(first.colorGenome, COLOR_INNOVATION_SHIFT_MULTIPLIER, true);
-    if (secondJump?.gained) second.colorGenome = mutateColorGenome(second.colorGenome, COLOR_INNOVATION_SHIFT_MULTIPLIER, true);
-    ensureEnergyFields(first, this.settings);
-    ensureEnergyFields(second, this.settings);
+    if (!parent.genome) attachGenome(parent, this.settings);
+    // The trait surcharge on top of the base division threshold is the cost of
+    // dividing; the rest is split evenly between the daughters.
+    const surcharge = Math.max(0, parent.maxEnergy - this.settings.maxProtocellEnergy);
+    const inheritedEnergy = Math.max(1, (parent.energy - surcharge) / 2);
+    const first = this.createInheritedCell(parent, inheritedEnergy, angle);
+    const second = this.createInheritedCell(parent, inheritedEnergy, angle + Math.PI);
+    const firstInnovation = featureInnovation(parent, first);
+    const secondInnovation = featureInnovation(parent, second);
+    if (firstInnovation?.gained) first.colorGenome = mutateColorGenome(first.colorGenome, COLOR_INNOVATION_SHIFT_MULTIPLIER, true);
+    if (secondInnovation?.gained) second.colorGenome = mutateColorGenome(second.colorGenome, COLOR_INNOVATION_SHIFT_MULTIPLIER, true);
+    this.countInnovation(firstInnovation);
+    this.countInnovation(secondInnovation);
     this.recordArmsRaceTraitOrigins(parent, first);
     this.recordArmsRaceTraitOrigins(parent, second);
-    maybeAssignDaughterSpecies(this.state, this.settings, parent, first, firstJump);
-    maybeAssignDaughterSpecies(this.state, this.settings, parent, second, secondJump);
+    maybeAssignDaughterSpecies(this.state, this.settings, parent, first, firstInnovation);
+    maybeAssignDaughterSpecies(this.state, this.settings, parent, second, secondInnovation);
 
     this.state.counters.births += 2;
     return [first, second];
   }
 
-  private createInheritedCell(parent: Protocell, baseSize: number, energy: number, angle: number): Protocell {
-    const size = baseSize;
-    const membrane = mutateMembrane(parent.membrane);
-    const largestSize = Math.max(baseSize, parent.baseSize);
-    const offset = largestSize * 0.62;
+  private countInnovation(innovation: FeatureJumpResult | null): void {
+    if (!innovation) return;
+    this.state.counters.evolutionaryJumpEvents += 1;
+    if (innovation.gained) this.state.counters.featureGainEvents += 1;
+    else this.state.counters.featureLossEvents += 1;
+  }
+
+  private createInheritedCell(parent: Protocell, energy: number, angle: number): Protocell {
+    const { genome } = mutateGenome(parent.genome!, this.settings, GENOME_LIMITS, random);
+    const phenotype = expressGenome(genome, this.settings, GENOME_LIMITS, parent.features.movement);
+    const baseSize = phenotype.baseSize;
+    const offset = Math.max(baseSize, parent.baseSize) * 0.62;
     const cell: Protocell = {
       id: this.state.counters.nextProtocellId++,
       x: parent.x + Math.cos(angle) * offset,
@@ -3060,9 +3095,9 @@ export class AbiogenesisSim {
       vy: parent.vy * 0.45,
       orientation: wrapAngle(parent.orientation + randomBetween(-0.18, 0.18)),
       angularVelocity: parent.angularVelocity * 0.35 + randomBetween(-0.012, 0.012),
-      size,
+      size: baseSize,
       baseSize,
-      buoyancy: mutateBuoyancy(parent.buoyancy, this.settings.baseMutationRate),
+      buoyancy: phenotype.buoyancy,
       energy,
       maxEnergy: parent.maxEnergy,
       energyUnitsConsumed: parent.energyUnitsConsumed * 0.48,
@@ -3072,11 +3107,14 @@ export class AbiogenesisSim {
       lineageId: parent.lineageId,
       speciesId: parent.speciesId,
       colorGenome: mutateColorGenome(parent.colorGenome),
-      parasiteLevel: parent.parasiteLevel,
-      parasiteResistance: parent.parasiteResistance,
-      membrane,
-      morphology: computeMorphology(membrane, size),
-      features: mutateInheritedFeatures(parent.features, this.settings.baseMutationRate, this.settings)
+      parasiteLevel: phenotype.parasiteLevel,
+      parasiteResistance: phenotype.parasiteResistance,
+      membrane: phenotype.membrane,
+      morphology: computeMorphology(phenotype.membrane, baseSize),
+      features: phenotype.features,
+      genome,
+      geneUpkeep: phenotype.geneUpkeep,
+      sizeCostFactor: phenotype.sizeCostFactor
     };
     ensureBodyOrientation(cell, parent.orientation);
     ensureEnergyFields(cell, this.settings);
@@ -3131,17 +3169,54 @@ export class AbiogenesisSim {
     }
   }
 
-  private applyInheritanceMutation(cell: Protocell): { feature: CellFeatureKind; gained: boolean } | null {
-    if (random() >= this.settings.evolutionaryJumpRate) return null;
+  /**
+   * WP-44: life keeps originating. Protocells form spontaneously in chimney
+   * micropores at a tiny rate that does not depend on the population. In a busy
+   * tank they are quietly outcompeted; in an empty one, life re-originates.
+   * Off (rate 0) in the golden flow test.
+   */
+  private maybeSpontaneousOrigin(dt: number): void {
+    const rate = this.settings.abiogenesisRate;
+    if (!(rate > 0)) return;
+    if (random() >= rate * dt) return;
 
-    const jump = applyEvolutionaryJump(cell.features);
-    if (jump.feature === "parasitism") {
-      jump.gained = this.applyParasitismEvolutionaryJump(cell);
+    let spawn: { x: number; y: number };
+    if (usesImageMappedEnvironment(this.settings)) {
+      spawn = this.protocellSpawnPoint(0, 1);
+    } else {
+      const pores = this.poreSitesForWorld();
+      const pore = pores[Math.floor(random() * pores.length)];
+      spawn = pore
+        ? { x: pore.x + pore.nx * (FOUNDER_SIZE + 2), y: pore.y + pore.ny * (FOUNDER_SIZE + 2) }
+        : this.protocellSpawnPoint(0, 1);
     }
-    this.state.counters.evolutionaryJumpEvents += 1;
-    if (jump.gained) this.state.counters.featureGainEvents += 1;
-    else this.state.counters.featureLossEvents += 1;
-    return jump;
+    const cell = createFounderCell(this.state, this.settings, spawn.x, spawn.y);
+    // Each origin is chemically distinct: a strongly varied copy of the minimal genome.
+    const varied = mutateGenome(cell.genome!, { ...this.settings, baseMutationRate: this.settings.baseMutationRate * 6 }, GENOME_LIMITS, random).genome;
+    const phenotype = expressGenome(varied, this.settings, GENOME_LIMITS);
+    cell.genome = varied;
+    cell.baseSize = phenotype.baseSize;
+    cell.size = phenotype.baseSize;
+    cell.buoyancy = phenotype.buoyancy;
+    cell.membrane = phenotype.membrane;
+    cell.morphology = computeMorphology(phenotype.membrane, phenotype.baseSize);
+    cell.features = phenotype.features;
+    cell.parasiteLevel = phenotype.parasiteLevel;
+    cell.parasiteResistance = phenotype.parasiteResistance;
+    cell.geneUpkeep = phenotype.geneUpkeep;
+    cell.sizeCostFactor = phenotype.sizeCostFactor;
+    ensureEnergyFields(cell, this.settings);
+    this.state.protocells.push(cell);
+    this.state.spontaneousOrigins = (this.state.spontaneousOrigins ?? 0) + 1;
+  }
+
+  private poreSitesForWorld(): PoreSite[] {
+    const key = `${this.settings.worldWidth}x${this.settings.worldHeight}:${this.state.randomSeed}`;
+    if (this.poreSiteKey !== key) {
+      this.poreSites = generatePoreSites(DEFAULT_VENTS, this.settings.worldWidth, this.settings.worldHeight, this.state.randomSeed);
+      this.poreSiteKey = key;
+    }
+    return this.poreSites;
   }
 
   private seedProtocells(count: number, x?: number, y?: number): void {
@@ -3243,34 +3318,14 @@ export class AbiogenesisSim {
     return true;
   }
 
-  private mutateParasitismTraits(cell: Protocell): void {
-    const maxParasiteLevel = Math.max(1, Math.floor(this.settings.maxParasiteLevel));
-    const maxResistance = Math.max(1, Math.floor(this.settings.maxParasiteResistance));
-
-    if (cell.features.carnivorous) {
-      cell.parasiteLevel = 0;
-    } else if (cell.parasiteLevel > 0) {
-      let level = clamp(Math.floor(cell.parasiteLevel), 1, maxParasiteLevel);
-      if (random() < this.settings.parasiteLevelUpChance) level += 1;
-      if (random() < this.settings.parasiteLevelDownChance) level -= 1;
-      cell.parasiteLevel = clamp(level, 0, maxParasiteLevel);
-    }
-
-    if (cell.parasiteResistance <= 0) {
-      if (random() < this.settings.parasiteResistanceInitialMutationChance) cell.parasiteResistance = 1;
-      return;
-    }
-
-    let resistance = clamp(Math.floor(cell.parasiteResistance), 1, maxResistance);
-    if (random() < this.settings.parasiteResistanceLevelUpChance) resistance += 1;
-    if (random() < this.settings.parasiteResistanceLevelDownChance) resistance -= 1;
-    cell.parasiteResistance = clamp(resistance, 0, maxResistance);
-  }
-
   private applyDirectedUpgradeToCell(cell: Protocell, type: UpgradeType): boolean {
     ensureEnergyFields(cell, this.settings);
     const finishUpgrade = (applied: boolean): boolean => {
-      if (applied) cell.colorGenome = mutateColorGenome(cell.colorGenome, COLOR_INNOVATION_SHIFT_MULTIPLIER, true);
+      if (applied) {
+        cell.colorGenome = mutateColorGenome(cell.colorGenome, COLOR_INNOVATION_SHIFT_MULTIPLIER, true);
+        // WP-40: write the lab's edit into the genome so daughters inherit it.
+        attachGenome(cell, this.settings, genomeFromPhenotype(cell, this.settings, GENOME_LIMITS, cell.genome));
+      }
       return applied;
     };
 
@@ -3473,6 +3528,7 @@ function createInitialState(
       featureLossEvents: 0
     },
     deathsByCause: {},
+    spontaneousOrigins: 0,
     vents,
     foodEmitters: createDefaultFoodEmitters(settings, vents),
     bottomSeeps: createDefaultBottomSeeps(settings),
@@ -3627,6 +3683,10 @@ function normalizeLoadedSettings(input: unknown): AbiogenesisSettings {
   settings.maxCellWallLevel = Math.round(finiteNumber(settings.maxCellWallLevel, DEFAULT_SETTINGS.maxCellWallLevel, 1, 100));
   settings.maxLyticBreachLevel = Math.round(finiteNumber(settings.maxLyticBreachLevel, DEFAULT_SETTINGS.maxLyticBreachLevel, 1, 100));
   settings.maxParasiteLevel = Math.round(finiteNumber(settings.maxParasiteLevel, DEFAULT_SETTINGS.maxParasiteLevel, 0, 100));
+  settings.metabolicSizeExponent = finiteNumber(settings.metabolicSizeExponent, DEFAULT_SETTINGS.metabolicSizeExponent, 0, 4);
+  settings.abiogenesisRate = finiteNumber(settings.abiogenesisRate, DEFAULT_SETTINGS.abiogenesisRate, 0, 1);
+  settings.populationSoftCap = finiteNumber(settings.populationSoftCap, DEFAULT_SETTINGS.populationSoftCap, 50, 100_000);
+  settings.crowdingCostStrength = finiteNumber(settings.crowdingCostStrength, DEFAULT_SETTINGS.crowdingCostStrength, 0, 20);
   settings.maxParasiteResistance = Math.round(finiteNumber(settings.maxParasiteResistance, DEFAULT_SETTINGS.maxParasiteResistance, 0, 100));
   settings.foodCloudActivationParticleCount = Math.round(finiteNumber(settings.foodCloudActivationParticleCount, DEFAULT_SETTINGS.foodCloudActivationParticleCount, 0, 1_000_000));
   settings.foodCloudMergeThreshold = Math.round(finiteNumber(settings.foodCloudMergeThreshold, DEFAULT_SETTINGS.foodCloudMergeThreshold, 1, 1_000_000));
@@ -3659,6 +3719,7 @@ function normalizeLoadedState(
     stats: normalizeLoadedStats(raw.stats, base.stats),
     counters: normalizeLoadedCounters(raw.counters, base.counters),
     deathsByCause: normalizeLoadedDeathsByCause(raw.deathsByCause),
+    spontaneousOrigins: Math.floor(finiteNumber(raw.spontaneousOrigins, 0, 0, Number.MAX_SAFE_INTEGER)),
     vents: Array.isArray(raw.vents) ? raw.vents.map((vent, index) => normalizeVent(vent, base.vents[index] ?? base.vents[0])) : base.vents,
     foodEmitters: Array.isArray(raw.foodEmitters)
       ? raw.foodEmitters.map((emitter) => normalizeFoodEmitter(emitter)).filter((emitter): emitter is FoodEmitter => Boolean(emitter))
@@ -4148,9 +4209,43 @@ function normalizeProtocell(input: unknown, settings: AbiogenesisSettings): Prot
     morphology,
     features: normalizeCellFeatures(input.features, settings)
   };
+  // WP-40: keep a saved genome; saves from before genomes get one built from the phenotype.
+  attachGenome(cell, settings, normalizeGenome(input.genome));
   ensureEnergyFields(cell, settings);
   updateVisualGrowthSize(cell, settings);
   return cell;
+}
+
+const INNOVATION_KINDS: CellFeatureKind[] = ["carnivorous", "parasitism", "rhythmicBeating", "movement"];
+
+/** The first heritable feature a daughter gained (or else lost) relative to its parent. */
+function featureInnovation(parent: Protocell, daughter: Protocell): FeatureJumpResult | null {
+  const before = featureKinds(parent);
+  const after = featureKinds(daughter);
+  for (const kind of INNOVATION_KINDS) if (after.has(kind) && !before.has(kind)) return { feature: kind, gained: true };
+  for (const kind of INNOVATION_KINDS) if (before.has(kind) && !after.has(kind)) return { feature: kind, gained: false };
+  return null;
+}
+
+/** Shared limits for genome expression (the sim's size and membrane bounds). */
+const GENOME_LIMITS: GenomeLimits = {
+  founderSize: FOUNDER_SIZE,
+  minSize: MIN_PROTOCELL_SIZE,
+  maxSize: MAX_PROTOCELL_SIZE,
+  membranePoints: MEMBRANE_POINT_COUNT
+};
+
+/**
+ * Give a cell a genome (the provided one, or one rebuilt from its phenotype) and
+ * refresh the genome-derived cost fields. Does not change the cell's phenotype:
+ * expression only happens at birth, so lab edits and old saves stay as they are.
+ */
+function attachGenome(cell: Protocell, settings: AbiogenesisSettings, genome?: Genome): void {
+  const attached = genome ?? genomeFromPhenotype(cell, settings, GENOME_LIMITS, cell.genome);
+  cell.genome = attached;
+  const expressed = expressGenome(attached, settings, GENOME_LIMITS, cell.features.movement);
+  cell.geneUpkeep = expressed.geneUpkeep;
+  cell.sizeCostFactor = Math.pow(cell.baseSize / FOUNDER_SIZE, finiteNumber(settings.metabolicSizeExponent, 2.25, 0, 4));
 }
 
 function normalizeCellFeatures(input: unknown, settings: AbiogenesisSettings): Protocell["features"] {
@@ -4624,6 +4719,7 @@ function createFounderCell(
     morphology: computeMorphology(membrane, baseSize),
     features: {}
   };
+  attachGenome(cell, settings, createFounderGenome(GENOME_LIMITS, membrane, random));
   assignFounderSpecies(cell, state, settings);
   return cell;
 }
@@ -5674,41 +5770,6 @@ function sampleHabitatZones(
     vx,
     vy
   };
-}
-
-function mutateSize(size: number): number {
-  const drift = 0.05 + random() * 0.05;
-  const direction = random() < 0.5 ? -1 : 1;
-  return clamp(size * (1 + direction * drift), MIN_PROTOCELL_SIZE, MAX_PROTOCELL_SIZE);
-}
-
-function mutateBuoyancy(buoyancy: number, mutationRate: number): number {
-  if (random() >= mutationRate) return buoyancy;
-  return clamp(buoyancy + (random() < 0.5 ? -0.03 : 0.03), 0, 1);
-}
-
-function mutateMembrane(membrane: number[]): number[] {
-  const next = normalizeMembrane(membrane);
-
-  const changes = 1 + Math.floor(random() * 4);
-  for (let index = 0; index < changes; index += 1) {
-    const membraneIndex = Math.floor(random() * next.length);
-    const amount = 0.03 + random() * 0.05;
-    const direction = random() < 0.5 ? -1 : 1;
-    next[membraneIndex] = clamp(next[membraneIndex] + direction * amount, 0.72, 1.32);
-    const left = (membraneIndex - 1 + next.length) % next.length;
-    const right = (membraneIndex + 1) % next.length;
-    const neighborAmount = amount * randomBetween(0.18, 0.42);
-    next[left] = clamp(next[left] + direction * neighborAmount, 0.72, 1.32);
-    next[right] = clamp(next[right] + direction * neighborAmount, 0.72, 1.32);
-  }
-
-  if (random() < 0.22) {
-    const membraneIndex = Math.floor(random() * next.length);
-    next[membraneIndex] = clamp(lerp(next[membraneIndex], 1, 0.18), 0.72, 1.32);
-  }
-
-  return next;
 }
 
 type SimulationRandomCursor = {

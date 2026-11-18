@@ -134,6 +134,14 @@ export type AbiogenesisSettings = {
   cellFlowCoupling: number;
   evolutionaryJumpRate: number;
   baseMutationRate: number;
+  /** WP-40: base metabolism scales as (baseSize / founder size) ^ this (volume^0.75 ≈ radius^2.25). */
+  metabolicSizeExponent: number;
+  /** WP-44: expected spontaneous protocell origins per tick in vent pores (0 = off). */
+  abiogenesisRate: number;
+  /** WP-44: population where crowding stress starts to bite (smooth, not a hard cap). */
+  populationSoftCap: number;
+  /** WP-44: upkeep multiplier = 1 + strength * (population / softCap)^4. */
+  crowdingCostStrength: number;
   replicationFoodTarget: number;
   founderProtocellEnergy: number;
   maxProtocellEnergy: number;
@@ -435,6 +443,39 @@ export type ProtocellMorphology = {
   contactFactor: number;
 };
 
+/**
+ * Genome (WP-40). An ordered list of genes; the cell's physical fields (size,
+ * buoyancy, membrane, features, parasite levels) are its *expressed phenotype*.
+ * See src/abiogenesis/bio/genome.ts for kinds, value layouts and expression.
+ */
+export type GeneKind =
+  | "body"
+  | "membrane"
+  | "mutator"
+  | "receptor"
+  | "flagellum"
+  | "motor"
+  | "enzyme"
+  | "wall"
+  | "breach"
+  | "parasite"
+  | "resistance"
+  | "adhesion"
+  | "detox"
+  | "controller";
+
+export type Gene = {
+  k: GeneKind;
+  /** Kind-specific values; layouts documented in bio/genome.ts. */
+  v: number[];
+  /** Silenced genes are inherited but not expressed (cheap raw material). */
+  off?: boolean;
+};
+
+export type Genome = {
+  genes: Gene[];
+};
+
 export type Protocell = {
   id: number;
   x: number;
@@ -460,6 +501,12 @@ export type Protocell = {
   membrane: number[];
   morphology: ProtocellMorphology;
   features: CellFeatures;
+  /** Heritable genome (WP-40). Older saves lack it; it is rebuilt from the phenotype on load. */
+  genome?: Genome;
+  /** Per-tick upkeep added by the genome beyond the founder baseline (computed at expression). */
+  geneUpkeep?: number;
+  /** Size scaling of base metabolism, (baseSize / founder size) ^ exponent (computed at expression). */
+  sizeCostFactor?: number;
 };
 
 export type UpgradeParticle = {
@@ -528,6 +575,8 @@ export type AbiogenesisState = {
    * every counter is a plain integer). Its values sum to `counters.deaths` for
    * worlds started after it existed; older saves load with `{}`.
    */
+  /** WP-44: protocells that arose spontaneously in vent pores (not seeded, not born). */
+  spontaneousOrigins?: number;
   deathsByCause?: Partial<Record<ProtocellDeathCause, number>>;
   vents: Vent[];
   foodEmitters: FoodEmitter[];

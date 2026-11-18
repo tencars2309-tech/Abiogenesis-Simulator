@@ -21,3 +21,5 @@ Working log for `docs/UPSCALE_PLAN.md`. Newest entries at the bottom. Branch: `p
 - 2026-11-17 WP-13 done `74d482f`. Classic 11.8 -> 3.98 ms/tick, wallpaper 3.5 -> 23 fps at 1080p.
 - 2026-11-17 WP-14 closed early (small exact wins, 22.2 -> 21.1 ms crowded); remaining target moved to WP-40/44.
 - 2026-11-17 WP-10 done: src/world/classicGeometry.ts is the single source for vents, terrain, eddies, floor, chimneys; adds chimneyOutline, floorPolyline, generatePoreSites (own PRNG). sim + old renderer import it. A/B identical.
+- 2026-11-17 WP-12 merged (d24bd19): file:// single-page wallpaper, IndexedDB persistence. Limitation: file:// can't see the lab's localhost storage; add a build-time 'bake latest save' option (WP-60).
+- 2026-11-17 WP-40 genome core + WP-44 part 1 (spontaneous origins in pores, crowding soft cap 2500). Unseeded carnivory now arises by enzyme duplication + pathway switch within ~10k ticks. Note: graze enzyme loss is neutral until WP-42 wires diet to enzymes. Agent worktrees are cut from main - always tell agents to reset to plan/abyss-upscale first.

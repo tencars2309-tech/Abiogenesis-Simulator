@@ -30,7 +30,9 @@ const GOLDEN_CHECKPOINT_TICKS = [100, 500, 1_500, 3_000];
 const GOLDEN_SETTINGS: Partial<AbiogenesisSettings> = {
   environmentVariant: "classic",
   worldWidth: 1280,
-  worldHeight: 720
+  worldHeight: 720,
+  // Biology stays out of the golden run: no spontaneous origin of life.
+  abiogenesisRate: 0
 };
 
 const INVARIANT_REFERENCE = "invariant 1 (classic flow physics is frozen) in docs/UPSCALE_PLAN.md section 0";

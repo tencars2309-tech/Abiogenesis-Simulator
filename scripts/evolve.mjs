@@ -23,7 +23,7 @@
  * so every later interval would be identical.
  *
  * Bookkeeping invariant checked at every interval (and asserted in --smoke):
- *   founders + divisions - deaths === population
+ *   founders + spontaneous origins + divisions - deaths === population
  *   sum(deathsByCause) === deaths
  * `births` counts daughters (two per division) and the parent is retired, not
  * killed, so the invariant uses divisions = births / 2.
@@ -223,7 +223,7 @@ async function main() {
     const metrics = computeEvolutionMetrics(sim.state);
     const intervalTicks = metrics.tick - previous.tick;
     const bookkeepingOk =
-      founders + metrics.divisions - metrics.deaths === metrics.population &&
+      founders + (sim.state.spontaneousOrigins ?? 0) + metrics.divisions - metrics.deaths === metrics.population &&
       sumCauses(metrics.deathsByCause) === metrics.deaths &&
       metrics.births % 2 === 0;
     const line = {
@@ -240,7 +240,7 @@ async function main() {
     };
     if (!bookkeepingOk) {
       failures.push(
-        `bookkeeping invariant broken at tick ${metrics.tick}: founders ${founders} + divisions ${metrics.divisions} - deaths ${metrics.deaths} = ` +
+        `bookkeeping invariant broken at tick ${metrics.tick}: founders ${founders} + origins ${sim.state.spontaneousOrigins ?? 0} + divisions ${metrics.divisions} - deaths ${metrics.deaths} = ` +
           `${founders + metrics.divisions - metrics.deaths}, population ${metrics.population}, sum(deathsByCause) ${sumCauses(metrics.deathsByCause)}`
       );
     }

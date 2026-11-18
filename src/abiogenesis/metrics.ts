@@ -50,6 +50,16 @@ export type EvolutionMetrics = {
   chemicalHazeEnergy: number;
   predationEvents: number;
   evolutionaryJumpEvents: number;
+  /** WP-40 genome statistics. */
+  genomeLength: MeanVariance;
+  /** Mean genes per cell, by gene kind. */
+  genesPerCellByKind: Record<string, number>;
+  /** Mean best efficiency per enzyme pathway (index = ENZYME code: graze, chemolith, photo, engulf, osmotroph). */
+  enzymeEfficiencyMean: number[];
+  /** Fraction of cells whose best expressed enzyme is each pathway (diet guild). */
+  guildFractions: number[];
+  /** Mean mutator multiplier (evolved mutation rate). */
+  mutatorMean: number;
 };
 
 class Accumulator {
@@ -94,9 +104,33 @@ export function computeEvolutionMetrics(state: AbiogenesisState): EvolutionMetri
   let carnivores = 0;
   let walled = 0;
   let parasites = 0;
+  const genomeLength = new Accumulator();
+  const geneKindTotals: Record<string, number> = {};
+  const enzymeTotals = [0, 0, 0, 0, 0];
+  const guildCounts = [0, 0, 0, 0, 0];
+  let mutatorTotal = 0;
 
   for (let index = 0; index < population; index += 1) {
     const cell = cells[index];
+    const genes = cell.genome?.genes ?? [];
+    genomeLength.add(genes.length);
+    const best = [0, 0, 0, 0, 0];
+    let mutator = 1;
+    for (const gene of genes) {
+      geneKindTotals[gene.k] = (geneKindTotals[gene.k] ?? 0) + 1;
+      if (gene.k === "mutator") mutator = gene.v[0] ?? 1;
+      if (gene.k === "enzyme" && !gene.off) {
+        const pathway = Math.max(0, Math.min(4, Math.floor(gene.v[0] ?? 0)));
+        best[pathway] = Math.max(best[pathway], gene.v[1] ?? 0);
+      }
+    }
+    mutatorTotal += mutator;
+    let guild = 0;
+    for (let pathway = 0; pathway < 5; pathway += 1) {
+      enzymeTotals[pathway] += best[pathway];
+      if (best[pathway] > best[guild]) guild = pathway;
+    }
+    guildCounts[guild] += 1;
     const flagellaCount = cell.features.movement?.flagella.length ?? 0;
     const wallLevel = cell.features.cellWall?.level ?? 0;
     baseSize.add(cell.baseSize);
@@ -166,6 +200,13 @@ export function computeEvolutionMetrics(state: AbiogenesisState): EvolutionMetri
     depositsTotal,
     chemicalHazeEnergy: sumValues(state.chemicalHaze.energy),
     predationEvents: state.counters.predationEvents,
-    evolutionaryJumpEvents: state.counters.evolutionaryJumpEvents
+    evolutionaryJumpEvents: state.counters.evolutionaryJumpEvents,
+    genomeLength: genomeLength.result(),
+    genesPerCellByKind: Object.fromEntries(
+      Object.entries(geneKindTotals).map(([kind, total]) => [kind, population ? total / population : 0])
+    ),
+    enzymeEfficiencyMean: enzymeTotals.map((total) => (population ? total / population : 0)),
+    guildFractions: guildCounts.map((count) => fraction(count)),
+    mutatorMean: population ? mutatorTotal / population : 0
   };
 }
