@@ -597,6 +597,12 @@ Symbionts show as tinted organelles. Food and detritus are dim teal-green motes 
   - Share per-tick contexts.
 - **Then, separately and with owner sign-off,** consider a smooth population soft cap (WP-44) so the wallpaper can't drift into a 4,000-cell world that costs most of a core.
 - **Accept:** A/B identical to the previous commit; crowded-world tick ≤ 10 ms.
+- **Closed early (2026-11-17).** Two exact wins landed:
+  - canonical colour genomes are no longer re-allocated each tick
+  - the protocell flow sample reuses a scratch object.
+  - Crowded tick went 22.2 → 21.1 ms, A/B identical.
+  - The remaining cost is inherent to the current cell model (per-cell swell/habitat/floor sampling, feeding queries). WP-40 rewrites that model anyway, so the ≤ 10 ms target moves to **WP-40/WP-44**: typed per-cell data in the new genome core plus the smooth population ceiling.
+  - Gotcha found: `ensureBodyOrientation(cell)` draws a random number on every call via its default argument, even when not needed. Removing that draw changes the random stream; WP-40 may do so deliberately, since biology isn't pinned by the golden test.
 
 ### Phase 2 — Cores (single Opus lead; can overlap with the end of Phase 1)
 

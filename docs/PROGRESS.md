@@ -1,0 +1,22 @@
+# Upscale progress log
+
+Working log for `docs/UPSCALE_PLAN.md`. Newest entries at the bottom. Branch: `plan/abyss-upscale`.
+
+## Gates (every job)
+1. `npx tsc --noEmit`
+2. `node scripts/run-core-tests.mjs` (includes the 3,000-tick golden flow test)
+3. `node scripts/evolve.mjs --smoke`
+4. `npx vite build`
+5. Renderer jobs: `node scripts/shot.mjs ...` screenshots + timing
+
+## Standing rules learned so far
+- Classic flow is pinned by `tests/golden/flow-classic.json`. Bit-exact changes only; prove with the A/B harness pattern (old commit exported via `git archive -o x.zip HEAD src`, compare full state).
+- **New subsystems must not draw from the main sim random stream.** Food and vents share it, so any extra draw shifts vent behaviour and breaks the golden test. Give new systems (biology, environment fields, forcing) their own seeded streams derived from `randomSeed`.
+- Golden runs have biology and forcing off: no cells, no spontaneous origin of life, no vent drift.
+- PowerShell: pipe binary through files, not `|` (tar via pipe corrupts).
+- The in-app browser pane is usually hidden, so requestAnimationFrame stalls. Use `scripts/shot.mjs` (headless Chrome) for visual and timing checks.
+
+## Log
+- 2026-11-17 Phase 0 done: WP-00 `b31e2b8` `419629f`, WP-01 `99469b5`, WP-02 `7172bdc`, WP-03 `eb86cd7`, WP-04 `2148881`, WP-05 `79a3071`.
+- 2026-11-17 WP-13 done `74d482f`. Classic 11.8 -> 3.98 ms/tick, wallpaper 3.5 -> 23 fps at 1080p.
+- 2026-11-17 WP-14 closed early (small exact wins, 22.2 -> 21.1 ms crowded); remaining target moved to WP-40/44.

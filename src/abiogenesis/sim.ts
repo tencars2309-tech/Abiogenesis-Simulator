@@ -539,6 +539,7 @@ export class AbiogenesisSim {
   private ventLiftActivity = new Float64Array(0);
   private ventLiftJet = new Float64Array(0);
   private ventLiftFlowScale = 1;
+  private readonly protocellFlowScratch: FlowSample = { vx: 0, vy: 0 };
   private readonly randomSource = (): number => this.nextRandom();
 
   constructor(options: Partial<AbiogenesisSettings> = {}, randomSeed = createSimulationRandomSeed()) {
@@ -2675,7 +2676,8 @@ export class AbiogenesisSim {
         continue;
       }
 
-      const flow = this.sampleFlow(cell.x, cell.y);
+      // Dedicated scratch: nothing else in this iteration samples into it.
+      const flow = this.sampleFlow(cell.x, cell.y, this.protocellFlowScratch);
       const flowStrength = Math.hypot(flow.vx, flow.vy);
       const sinkRate = protocellSinkRate(cell);
       const massFactor = 1 / (1 + cell.size * 0.62);
@@ -3425,12 +3427,12 @@ export class AbiogenesisSim {
     this.logImageSourceMappingOnce("resize");
   }
 
-  private sampleFlow(x: number, y: number): FlowSample {
+  private sampleFlow(x: number, y: number, out?: FlowSample): FlowSample {
     const width = this.settings.worldWidth;
     const height = this.settings.worldHeight;
     const buckets = habitatZoneBucketsFor(this.state.habitatZones, width, height);
     const habitat = sampleHabitatZones(this.state.habitatZones, x, y, width, height, this.state.elapsedTicks, buckets);
-    return this.sampleFlowWithHabitat(x, y, habitat);
+    return this.sampleFlowWithHabitat(x, y, habitat, out);
   }
 
   private sampleFlowWithHabitat(x: number, y: number, habitat: HabitatSample, out: FlowSample = { vx: 0, vy: 0 }): FlowSample {
@@ -4694,6 +4696,25 @@ function mutateColorGenome(parent: ColorGenome | undefined, shiftMultiplier = 1,
   return next;
 }
 
+function isCanonicalColorGenome(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  const keys = Object.keys(value);
+  if (keys.length !== 3) return false;
+  for (const channel of ["r", "g", "b"] as const) {
+    const component = value[channel];
+    if (
+      typeof component !== "number" ||
+      !Number.isInteger(component) ||
+      Object.is(component, -0) ||
+      component < MIN_COLOR_CHANNEL ||
+      component > MAX_COLOR_CHANNEL
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function normalizeColorGenome(input: unknown, lineageSeed?: unknown): ColorGenome {
   if (isRecord(input)) {
     const hasRgb =
@@ -4829,7 +4850,12 @@ function normalizeMorphology(
 
 function ensureEnergyFields(cell: Protocell, settings: AbiogenesisSettings): void {
   ensureBodyOrientation(cell);
-  cell.colorGenome = normalizeColorGenome(cell.colorGenome, cell.lineageId);
+  // WP-13/14: a genome that is already canonical normalizes to identical values,
+  // so keep the object instead of allocating a copy per cell per tick. Genomes are
+  // never mutated in place (mutateColorGenome returns a new object).
+  if (!isCanonicalColorGenome(cell.colorGenome)) {
+    cell.colorGenome = normalizeColorGenome(cell.colorGenome, cell.lineageId);
+  }
   if (!Array.isArray(cell.membrane) || cell.membrane.length !== MEMBRANE_POINT_COUNT) {
     cell.membrane = normalizeMembrane(cell.membrane);
   }
