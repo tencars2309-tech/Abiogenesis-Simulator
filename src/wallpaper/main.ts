@@ -4,11 +4,13 @@
 //
 // URL params: fps (render cap, default 30), lowPower (default false),
 // speed (sim speed multiplier, default from the save or 1), seedCells (cells
-// seeded into an empty world, default 8).
+// seeded into an empty world, default 8), renderer (gl | canvas, default gl).
 import "./wallpaper.css";
-import { Renderer } from "../renderer";
 import { WallpaperPersistence, type PersistResult, type SaveCandidate } from "../runtime/persistence";
 import { createInProcessSim, type WallpaperSimHandle } from "./simHandle";
+// --- WP-20 renderer selection hook (begin) ---
+import { createWallpaperRenderer, parseRendererKind } from "../render-gl/wallpaperRenderer";
+// --- WP-20 renderer selection hook (end) ---
 
 const DEFAULT_FPS = 30;
 const DEFAULT_SEED_CELLS = 8;
@@ -38,8 +40,15 @@ type WallpaperDebugHandle = {
 const config = readConfig(new URLSearchParams(window.location.search));
 const canvasElement = document.querySelector<HTMLCanvasElement>("#world");
 if (!canvasElement) throw new Error("Missing #world canvas.");
-const canvas = canvasElement;
-const renderer = new Renderer(canvas);
+// --- WP-20 renderer selection hook (begin) ---
+// WebGL2 by default; Canvas2D with ?renderer=canvas or when WebGL2 is unavailable/fails.
+// A GL->Canvas2D fallback swaps the canvas element, so read it back from the renderer.
+const renderer = createWallpaperRenderer(canvasElement, {
+  kind: parseRendererKind(new URLSearchParams(window.location.search).get("renderer")),
+  lowPower: config.lowPower
+});
+const canvas = renderer.canvas;
+// --- WP-20 renderer selection hook (end) ---
 
 void start().catch((error) => console.error("[Abiogenesis wallpaper] Startup failed.", error));
 

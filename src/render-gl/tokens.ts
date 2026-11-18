@@ -1,0 +1,277 @@
+// Visual tokens for the WebGL2 renderer (WP-20). Every look knob lives here.
+//
+// docs/UPSCALE_PLAN.md section 5: the owner tuned a 2D sketch (1360x766 canvas)
+// to these values. The "owner" numbers are the sketch sliders; the derived
+// numbers next to them are what the shaders actually use. Change looks here,
+// not inside layer code. Lively properties (WP-60) will map onto these.
+
+/** Width of the owner's sketch canvas; sketch pixel sizes scale by worldWidth / this. */
+export const SKETCH_WIDTH = 1360;
+export const SKETCH_HEIGHT = 766;
+
+// ---------------------------------------------------------------- owner knobs
+
+export const OWNER = {
+  glow: 38,
+  saturation: 100,
+  trails: 83,
+  cellSize: 50,
+  waterDepthTint: 26,
+  ventWarmth: 36
+} as const;
+
+// ---------------------------------------------------------------- glow (38)
+
+export const GLOW = {
+  /** Cell halo radius = r x this. */
+  haloRadiusScale: 2.36,
+  /** Additive halo peak alpha (per 1/60 s frame, before trail accumulation). */
+  haloPeakAlpha: 0.084,
+  /** Membrane stroke (rim) alpha. */
+  membraneStrokeAlpha: 0.66,
+  /** Bloom intensity on the 0-1 token scale. */
+  bloomIntensity: 0.38
+} as const;
+
+// ---------------------------------------------------------------- saturation (100)
+
+export const SATURATION = {
+  /** Owner slider 100 -> 1.0. */
+  value: 1.0,
+  /** Sketch formula boost: m + (c - m) * s * 1.4 around the channel mean. */
+  boost: 1.4
+} as const;
+
+/** Sketch saturation formula `m + (c - m) * s * boost` on 0-1 RGB, in place. */
+export function applySaturation(rgb: Float32Array | number[], offset = 0, s: number = SATURATION.value, boost: number = SATURATION.boost): void {
+  const r = rgb[offset];
+  const g = rgb[offset + 1];
+  const b = rgb[offset + 2];
+  const m = (r + g + b) / 3;
+  const k = s * boost;
+  rgb[offset] = clamp01(m + (r - m) * k);
+  rgb[offset + 1] = clamp01(m + (g - m) * k);
+  rgb[offset + 2] = clamp01(m + (b - m) * k);
+}
+
+// ---------------------------------------------------------------- trails (83)
+
+export const TRAILS = {
+  /** Owner slider 83. Sketch faded with background alpha 1 - 0.83 * 0.82 ~ 0.32 per frame. */
+  owner: 0.83,
+  /** Fraction of the entity trail buffer kept per 1/60 s. */
+  retainPer60: 0.68,
+  /** Fade bias for 8-bit trail targets so faint trails reach zero instead of sticking at 1/255. */
+  rgba8FadeBias: 0.6 / 255
+} as const;
+
+/** Frame-rate independent trail retain: 0.68 ^ (dt * 60). Applied to entities only. */
+export function trailRetain(dtSeconds: number, retainPer60: number = TRAILS.retainPer60): number {
+  return Math.pow(retainPer60, clampDt(dtSeconds) * 60);
+}
+
+/**
+ * Additive contributions (halos, motes) land once per rendered frame and then decay
+ * with the trail, so their steady-state brightness is a / (1 - retain). Scaling by
+ * this gain keeps that steady state equal to the owner's 60 fps sketch at any frame rate.
+ */
+export function trailAdditiveGain(dtSeconds: number, retainPer60: number = TRAILS.retainPer60): number {
+  return (1 - trailRetain(dtSeconds, retainPer60)) / (1 - retainPer60);
+}
+
+/** Over-blended alpha a tuned at 60 fps, re-expressed for one frame of length dt. */
+export function frameAlphaExponent(dtSeconds: number): number {
+  return clampDt(dtSeconds) * 60;
+}
+
+// ---------------------------------------------------------------- cells (size 50)
+
+export const CELLS = {
+  /** Owner "cell size 50%" = render at true sim size. Do not enlarge. */
+  sizeScale: 1.0,
+  /** Fill colour luminance relative to the cell colour (translucent fill at 35%). */
+  fillLuminance: 0.35,
+  /** Fill coverage alpha (over-blended into the trail buffer). */
+  fillAlpha: 0.42,
+  /** Nucleus radius as a fraction of the cell radius. */
+  nucleusRadius: 0.26,
+  nucleusAlpha: 0.55,
+  organelleCount: 3,
+  organelleRadius: 0.1,
+  organelleOrbit: 0.55,
+  organelleAlpha: 0.45,
+  /** Below this on-screen radius (device px) cells draw halo + rim only. */
+  lodRadiusPx: 3,
+  /** Rim band width as a fraction of r (at least ~1 device px). */
+  rimWidth: 0.12,
+  /** Wall: second rim offset (fraction of r) and alpha relative to the main rim. */
+  wallRimOffset: 0.24,
+  wallRimAlpha: 0.55,
+  /** Engulfer spiky rim: spike count and amplitude (fraction of r). */
+  spikeCount: 9,
+  spikeAmplitude: 0.2,
+  /** Energy dims a starving cell down to this fraction. */
+  minEnergyBrightness: 0.55,
+  /** Flagella: length and beat amplitude (fraction of r), stroke width (world px), alpha. */
+  flagellumLength: 1.7,
+  flagellumAmplitude: 0.22,
+  flagellumWidth: 0.7,
+  flagellumAlpha: 0.5,
+  /** Beat frequency (Hz) at rest and the extra rate from impulseFlash. */
+  flagellumBeatHz: 1.6,
+  flagellumFlashBeatHz: 5
+} as const;
+
+/**
+ * Guild colours (section 5 colour language). The biology does not expose guilds
+ * yet (WP-42), so cells.ts uses a proxy: carnivores read as engulfers, the rest as
+ * heterotroph/grazers; lineage colour genome varies hue within +-15 deg.
+ */
+export const GUILD_COLORS = {
+  // Pre-boost values: the 1.4x saturation formula is applied on top, so these are kept muted.
+  chemolithotroph: [0.82, 0.66, 0.4],
+  phototroph: [0.5, 0.76, 0.46],
+  heterotroph: [0.44, 0.72, 0.7],
+  engulfer: [0.82, 0.44, 0.6],
+  parasite: [0.62, 0.54, 0.8]
+} as const;
+
+export const LINEAGE = {
+  /** Max hue shift from the guild colour, degrees. */
+  hueRange: 15,
+  /** Lightness variation (+-) from the colour genome brightness. */
+  lightnessRange: 0.14
+} as const;
+
+// ---------------------------------------------------------------- water (26)
+
+export const WATER = {
+  top: hexRgb("#0a1722"),
+  mid: hexRgb("#030c14"),
+  /** Depth (0 = top, 1 = bottom) of the mid colour stop. */
+  midStop: 0.6,
+  bottom: hexRgb("#020509"),
+  /** God-ray alpha (barely there). Will be modulated by the light field (WP-30). */
+  godRayAlpha: 0.007,
+  godRayCount: 5,
+  /** God-ray drift, world widths per second. */
+  godRayDrift: 0.004
+} as const;
+
+// ---------------------------------------------------------------- vents (36)
+
+export const VENTS = {
+  emberRgb: [230 / 255, 140 / 255, 80 / 255] as const,
+  /** Ember glow radius as a fraction of world width (for the strongest vent). */
+  emberRadiusFrac: 0.05,
+  /** Smallest vents still get this fraction of the full ember radius. */
+  emberMinRadiusScale: 0.55,
+  emberAlpha: 0.17,
+  /** Ember alpha swings +-20% with vent activity / pulses. */
+  emberPulse: 0.2,
+  /** Hot core at the mouth itself (fraction of mouth radius) and its alpha. */
+  mouthCoreScale: 0.9,
+  mouthCoreAlpha: 0.1,
+  /** Warm tint on the chimney body just under the mouth (added to the mineral colour). */
+  throatTint: 0.025,
+  chimneyRimAlpha: 0.125
+} as const;
+
+// ---------------------------------------------------------------- structures
+
+export const STRUCTURES = {
+  /** Dark mineral body colour (sRGB 0-1). */
+  mineral: hexRgb("#070a0d"),
+  mineralDeep: hexRgb("#020304"),
+  /** Procedural noise contrast (+-). */
+  noiseContrast: 0.4,
+  /** Floor surface rim light (cool) alpha. */
+  floorRimAlpha: 0.07,
+  floorRimRgb: [0.36, 0.52, 0.6] as const,
+  /** Chimney rim light: warm near the mouth, cool lower down. */
+  chimneyRimWarmRgb: [0.9, 0.55, 0.32] as const,
+  chimneyRimCoolRgb: [0.35, 0.5, 0.58] as const,
+  /** Far parallax silhouettes: count per depth, opacity against water, drift px/s. */
+  farSilhouettes: [
+    { count: 9, heightScale: 0.55, baseY: 0.79, mixToWater: 0.78, drift: 1.5, parallax: 0.006 },
+    { count: 7, heightScale: 0.75, baseY: 0.83, mixToWater: 0.6, drift: 2.5, parallax: 0.012 }
+  ]
+} as const;
+
+// ---------------------------------------------------------------- food & snow
+
+export const FOOD = {
+  /** Dim teal-green motes. */
+  rgb: [0.42, 0.8, 0.62] as const,
+  denseRgb: [0.38, 0.7, 0.48] as const,
+  alpha: 0.19,
+  /** Minimum on-screen mote diameter (device px). */
+  minSizePx: 1.4,
+  sizeScale: 1.2
+} as const;
+
+export const MARINE_SNOW = {
+  /** Cool grey-blue. */
+  rgb: [0.55, 0.64, 0.74] as const,
+  far: { countPerMegapixel: 260, size: 1.1, alpha: 0.07, sink: 2.2, flowCoupling: 0.25 },
+  near: { countPerMegapixel: 70, size: 2.0, alpha: 0.1, sink: 4.5, flowCoupling: 0.45 },
+  /** Flow-field velocities are world px per sim tick; snow advects at this many ticks/s. */
+  flowTicksPerSecond: 60,
+  /** Upload the flow texture every N rendered frames (the sim refreshes it every 3 ticks). */
+  flowUploadEveryFrames: 2
+} as const;
+
+// ---------------------------------------------------------------- calm zone
+
+export const CALM_ZONE = {
+  /** Left fraction of the screen kept calm for desktop icons. */
+  widthFrac: 0.18,
+  /** Soft edge width (fraction of screen width). */
+  featherFrac: 0.05,
+  particleDensity: -0.3,
+  bloom: -0.2
+} as const;
+
+// ---------------------------------------------------------------- post
+
+export const POST = {
+  /** Bright-pass threshold and soft knee (sRGB-space luminance). */
+  bloomThreshold: 0.1,
+  bloomKnee: 0.12,
+  /** Mix of the quarter-res and eighth-res bloom levels. */
+  bloomQuarterWeight: 0.6,
+  bloomEighthWeight: 0.55,
+  /** Vignette: strength at the corners and radius where it starts. */
+  vignetteStrength: 0.42,
+  vignetteStart: 0.35,
+  /** Tonemap shoulder: values above this compress smoothly toward 1. */
+  tonemapShoulder: 0.72,
+  /** Final grade: gentle lift of the blacks toward the water tint, and gamma. */
+  gradeLift: [0.0015, 0.003, 0.005] as const,
+  gradeGamma: 1.0,
+  /** Ordered dither amplitude (in 1/255 units) to kill banding in the dark gradient. */
+  ditherAmplitude: 1.0
+} as const;
+
+// ---------------------------------------------------------------- device
+
+export const DEVICE = {
+  /** Cap on devicePixelRatio for the backing store. */
+  dprCap: 1.5,
+  dprCapLowPower: 1.0
+} as const;
+
+// ---------------------------------------------------------------- helpers
+
+export function hexRgb(hex: string): [number, number, number] {
+  const value = Number.parseInt(hex.replace("#", ""), 16);
+  return [((value >> 16) & 255) / 255, ((value >> 8) & 255) / 255, (value & 255) / 255];
+}
+
+function clamp01(value: number): number {
+  return value < 0 ? 0 : value > 1 ? 1 : value;
+}
+
+function clampDt(dt: number): number {
+  return Number.isFinite(dt) ? Math.min(0.25, Math.max(0, dt)) : 1 / 60;
+}
