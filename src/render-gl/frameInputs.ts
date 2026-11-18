@@ -30,6 +30,13 @@ export const FoodFlag = {
 } as const;
 
 export type FrameInputs = {
+  /**
+   * The snapshot this frame was built from (read-only). Layers read data that is not
+   * packed into the typed arrays here: in worker mode `source.codec?.find("env.O")` /
+   * `find("bio.guild")` (per-cell sections follow cell order); in-process mode
+   * `source.envFields` and per-cell fields such as `protocells[i].enzymes`.
+   */
+  source: AbiogenesisRenderSnapshot | null;
   /** Sim time in ticks (60 ticks = 1 s at 1x). */
   simTicks: number;
   /** Render clock in seconds (monotonic, wall time) and the frame delta. */
@@ -99,6 +106,7 @@ export type FrameInputs = {
 
 export function createFrameInputs(): FrameInputs {
   return {
+    source: null,
     simTicks: 0,
     timeSeconds: 0,
     dtSeconds: 1 / 60,
@@ -232,6 +240,7 @@ export function fromLegacySnapshot(
   timeSeconds: number,
   dtSeconds: number
 ): FrameInputs {
+  out.source = snapshot;
   out.simTicks = snapshot.time ?? 0;
   out.timeSeconds = timeSeconds;
   out.dtSeconds = dtSeconds;
