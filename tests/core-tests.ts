@@ -29,6 +29,7 @@ import {
   STRATA_VENT_MAP_ENVIRONMENT,
   type ImageBackgroundEnvironmentDefinition
 } from "../src/variants/imageBackgroundEnvironment/environment";
+import { registerCodecTests } from "./codec";
 import { registerGoldenFlowTests } from "./golden-flow";
 
 declare const __ABIogenesis_SOAK__: boolean;
@@ -687,6 +688,7 @@ test(`${__ABIogenesis_SOAK__ ? "soak" : "normal"} simulation maintains finite-st
 });
 
 registerGoldenFlowTests(test);
+registerCodecTests(test);
 
 const suiteStartedAt = performance.now();
 for (const { name, run } of tests) {
