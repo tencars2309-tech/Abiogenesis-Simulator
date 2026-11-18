@@ -26,6 +26,20 @@ import {
 } from "./bio/genome";
 import { METABOLISM, grazeEfficiency, metabolize } from "./bio/metabolism";
 import { ENV_C, ENV_O, ENV_R, ENV_T } from "./env/fields";
+import {
+  MAT_BIN_WIDTH,
+  MAT_MAX_HEIGHT,
+  SEDIMENT_DECAY,
+  SEDIMENT_CARBON,
+  SEDIMENT_REDUCTANT,
+  buildPoreIndex,
+  createHabitatState,
+  matBinCount,
+  matHeightAt,
+  poreAt,
+  updateMats,
+  type PoreIndex
+} from "./env/habitat";
 import { DAY_NIGHT_MODES, ambientTemperatureFor, createForcingState, dayFactorFor, stepForcing, type DayNightMode } from "./env/forcing";
 import {
   ACT,
@@ -89,6 +103,7 @@ import {
 } from "./taxonomy";
 import { createMilestoneLog, updateMilestones } from "./milestones";
 import type {
+  HabitatState,
   Genome,
   MilestoneLog,
   AbiogenesisCommand,
@@ -156,6 +171,7 @@ const DEFAULT_SETTINGS: AbiogenesisSettings = {
   dayLengthTicks: 216_000,
   ventDriftStrength: 0.35,
   marineSnowRate: 0.02,
+  habitatEnabled: true,
   replicationFoodTarget: 10,
   founderProtocellEnergy: 40,
   maxProtocellEnergy: 100,
@@ -543,6 +559,8 @@ export class AbiogenesisSim {
   private cellFloorTable = new Float32Array(0);
   private cellFloorKey = "";
   private poreSites: PoreSite[] = [];
+  private poreIndex: PoreIndex | null = null;
+  private anchoredScratch = new Uint16Array(0);
   /** WP-42: graze efficiency of the cell currently feeding. */
   private grazeScale = 1;
   /** WP-56: render events since the last snapshot, flat [type, x, y, value] records (see SIM_EVENT). */
@@ -605,6 +623,7 @@ export class AbiogenesisSim {
     this.spawnFood(dt);
     this.mergeDenseFoodIntoClouds(dt);
     this.updateFood(dt);
+    this.decaySediment(dt);
     this.updateFoodClouds(dt);
     this.updateChemicalHaze(dt);
     this.rebuildSpatialGrids();
@@ -2714,6 +2733,11 @@ export class AbiogenesisSim {
     const nextCells: Protocell[] = [];
     // WP-44: smooth density stress so the tank cannot balloon past what a wallpaper can afford.
     this.updateColonies(dt);
+    const habitatOn = this.settings.habitatEnabled && !usesImageMappedEnvironment(this.settings);
+    const pores = habitatOn ? this.poreIndexFor() : null;
+    if (pores) pores.occupancy.fill(0);
+    const habitat = habitatOn ? this.habitatFor() : null;
+    const anchored = habitat ? this.anchoredScratchFor(habitat.matHeight.length) : null;
     const crowding = this.state.protocells.length / Math.max(1, this.settings.populationSoftCap);
     this.crowdingMultiplier = 1 + this.settings.crowdingCostStrength * crowding * crowding * crowding * crowding;
 
@@ -2735,6 +2759,15 @@ export class AbiogenesisSim {
 
       // Dedicated scratch: nothing else in this iteration samples into it.
       const flow = this.sampleCellFlow(cell.x, cell.y, this.protocellFlowScratch);
+      // WP-31: inside a chimney pore the current barely reaches.
+      if (pores) {
+        const pore = poreAt(pores, cell.x, cell.y);
+        if (pore >= 0) {
+          flow.vx *= 0.15;
+          flow.vy *= 0.15;
+          pores.occupancy[pore] = Math.min(65535, pores.occupancy[pore] + 1);
+        }
+      }
       const flowStrength = Math.hypot(flow.vx, flow.vy);
       const sinkRate = protocellSinkRate(cell);
       const massFactor = 1 / (1 + cell.size * 0.62);
@@ -2779,7 +2812,7 @@ export class AbiogenesisSim {
       cell.vy *= Math.pow(clamp(0.9 - cell.morphology.drag * 0.2 + movementSlip * 0.05, 0.66, 0.93), dt);
 
       const collisionRadius = cell.size * 1.25;
-      const floorY = this.cellFloorY(cell.x) - collisionRadius - 2;
+      const floorY = this.cellFloorY(cell.x) - (habitat ? matHeightAt(habitat, cell.x) : 0) - collisionRadius - 2;
       let touchingSubstrate = false;
       const offscreenMargin = Math.max(32, collisionRadius * 3);
       if (cell.x < -offscreenMargin || cell.x > width + offscreenMargin || cell.y < -offscreenMargin) {
@@ -2802,6 +2835,10 @@ export class AbiogenesisSim {
       if (touchingSubstrate && surfaceGrip >= 0.3 && (!cell.ctl || controllerOutput(cell.ctl, ACT.adhere) > -0.3)) {
         cell.vx *= 1 - surfaceGrip * 0.85;
         cell.vy = Math.min(cell.vy, 0) * (1 - surfaceGrip);
+        if (anchored) {
+          const bin = Math.max(0, Math.min(anchored.length - 1, Math.floor(cell.x / MAT_BIN_WIDTH)));
+          anchored[bin] += 1;
+        }
       }
 
       if (isCarnivore) {
@@ -2861,6 +2898,8 @@ export class AbiogenesisSim {
         nextCells.push(cell);
       }
     }
+
+    if (habitat && anchored) updateMats(habitat, anchored, dt);
 
     if (deadIds.size) {
       this.state.protocells = nextCells.filter((cell) => !deadIds.has(cell.id));
@@ -2969,6 +3008,64 @@ export class AbiogenesisSim {
         delete forcing.baseOceanSwell;
       }
       this.state.settings.oceanSwell = this.settings.oceanSwell;
+    }
+  }
+
+  // ---- WP-31 habitat ---------------------------------------------------------
+
+  private poreIndexFor(): PoreIndex {
+    const key = `${this.settings.worldWidth}x${this.settings.worldHeight}:${this.state.randomSeed}`;
+    if (this.poreIndex?.buckets.key !== key) this.poreIndex = buildPoreIndex(this.poreSitesForWorld(), this.settings.worldWidth, this.settings.worldHeight, key);
+    return this.poreIndex;
+  }
+
+  /** Pore occupancy this tick (for the renderer), or null when habitat is off. */
+  getPoreOccupancy(): { sites: PoreSite[]; occupancy: Uint16Array } | null {
+    return this.poreIndex ? { sites: this.poreIndex.sites, occupancy: this.poreIndex.occupancy } : null;
+  }
+
+  private habitatFor(): HabitatState {
+    const bins = matBinCount(this.settings.worldWidth);
+    const habitat = (this.state.habitat ??= createHabitatState(this.settings.worldWidth));
+    if (habitat.matHeight.length !== bins) {
+      // World resized: resample the mats onto the new bins.
+      const old = habitat.matHeight;
+      habitat.matHeight = Array.from({ length: bins }, (_, bin) => old[Math.min(old.length - 1, Math.floor((bin / Math.max(1, bins - 1)) * (old.length - 1)))] ?? 0);
+    }
+    return habitat;
+  }
+
+  private anchoredScratchFor(length: number): Uint16Array {
+    if (this.anchoredScratch.length !== length) this.anchoredScratch = new Uint16Array(length);
+    else this.anchoredScratch.fill(0);
+    return this.anchoredScratch;
+  }
+
+  /** True when prey hides in a pore too small for this predator. */
+  private sheltered(prey: Protocell, predator: Protocell): boolean {
+    if (!this.poreIndex || !this.settings.habitatEnabled) return false;
+    const pore = poreAt(this.poreIndex, prey.x, prey.y);
+    return pore >= 0 && predator.size > this.poreIndex.sites[pore].radius * 1.2;
+  }
+
+  /** Floor deposits decay into dissolved carbon, and into reductant where the water is anoxic. */
+  private decaySediment(dt: number): void {
+    if (!this.settings.habitatEnabled) return;
+    const fieldsOn = this.settings.environmentFieldsEnabled !== false;
+    const cells = this.state.depositCells;
+    const width = this.settings.worldWidth;
+    const height = this.settings.worldHeight;
+    for (let index = 0; index < cells.length; index += 1) {
+      const amount = cells[index].amount;
+      if (amount <= 0) continue;
+      const decayed = amount * SEDIMENT_DECAY * dt;
+      cells[index].amount = amount - decayed;
+      if (!fieldsOn) continue;
+      const x = ((index + 0.5) / cells.length) * width;
+      const y = substrateSurfaceY(x, width, height, this.settings) - 6;
+      this.envFields.deposit(ENV_C, x, y, decayed * SEDIMENT_CARBON);
+      const oxygen = this.envFields.sample(ENV_O, x, y);
+      if (oxygen < 0.05) this.envFields.deposit(ENV_R, x, y, decayed * SEDIMENT_REDUCTANT * (1 - oxygen / 0.05));
     }
   }
 
@@ -3131,6 +3228,7 @@ export class AbiogenesisSim {
     let bestDistanceSq = Number.POSITIVE_INFINITY;
     this.cellGrid.forEachRadius(predator.x, predator.y, captureRadius + MAX_PROTOCELL_SIZE, (prey) => {
       if (deadIds.has(prey.id) || retiredIds.has(prey.id) || !canPredatorEat(predator, prey)) return;
+      if (this.sheltered(prey, predator)) return;
 
       const dx = prey.x - predator.x;
       const dy = prey.y - predator.y;
@@ -4252,6 +4350,7 @@ function normalizeLoadedSettings(input: unknown): AbiogenesisSettings {
   settings.dayLengthTicks = finiteNumber(settings.dayLengthTicks, DEFAULT_SETTINGS.dayLengthTicks, 600, 100_000_000);
   settings.ventDriftStrength = finiteNumber(settings.ventDriftStrength, DEFAULT_SETTINGS.ventDriftStrength, 0, 2);
   settings.marineSnowRate = finiteNumber(settings.marineSnowRate, DEFAULT_SETTINGS.marineSnowRate, 0, 2);
+  settings.habitatEnabled = typeof settings.habitatEnabled === "boolean" ? settings.habitatEnabled : DEFAULT_SETTINGS.habitatEnabled;
   settings.maxParasiteResistance = Math.round(finiteNumber(settings.maxParasiteResistance, DEFAULT_SETTINGS.maxParasiteResistance, 0, 100));
   settings.foodCloudActivationParticleCount = Math.round(finiteNumber(settings.foodCloudActivationParticleCount, DEFAULT_SETTINGS.foodCloudActivationParticleCount, 0, 1_000_000));
   settings.foodCloudMergeThreshold = Math.round(finiteNumber(settings.foodCloudMergeThreshold, DEFAULT_SETTINGS.foodCloudMergeThreshold, 1, 1_000_000));
@@ -4286,6 +4385,9 @@ function normalizeLoadedState(
     deathsByCause: normalizeLoadedDeathsByCause(raw.deathsByCause),
     spontaneousOrigins: Math.floor(finiteNumber(raw.spontaneousOrigins, 0, 0, Number.MAX_SAFE_INTEGER)),
     genesTransferred: Math.floor(finiteNumber(raw.genesTransferred, 0, 0, Number.MAX_SAFE_INTEGER)),
+    ...(isRecord(raw.habitat) && Array.isArray(raw.habitat.matHeight)
+      ? { habitat: { matHeight: raw.habitat.matHeight.map((value) => finiteNumber(value, 0, 0, MAT_MAX_HEIGHT)) } }
+      : {}),
     ...(isRecord(raw.forcing)
       ? {
           forcing: {

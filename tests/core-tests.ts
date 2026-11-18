@@ -7,6 +7,7 @@ import {
 } from "../src/abiogenesis/fixedStepClock";
 import { canPredatorEat, predationSuccessChance } from "../src/abiogenesis/features";
 import { keyDistance, transferGene } from "../src/abiogenesis/bio/genome";
+import { MAT_BIN_WIDTH, matHeightAt, updateMats } from "../src/abiogenesis/env/habitat";
 import { SnapshotEncoder, SnapshotView, getRegisteredSnapshotExtensions } from "../src/runtime/snapshotCodec";
 import "../src/runtime/snapshotExtensions";
 import {
@@ -636,6 +637,36 @@ test("endosymbiosis: a kept prey gives its host a new metabolism that daughters 
   const daughters = fresh.state.protocells.filter((cell) => cell.generation === host!.generation + 1);
   assert.equal(daughters.length, 2, "the host divided");
   assert.ok(daughters.every((cell) => cell.symbionts?.length === 1 && (cell.enzymes?.[2] ?? 0) >= 0.7), "both daughters inherit the symbiont");
+});
+
+test("habitat: mats accrete under anchored cells and pores shelter prey (WP-31)", () => {
+  const habitat = { matHeight: new Array(10).fill(0) };
+  const anchored = new Uint16Array(10);
+  anchored[3] = 4;
+  for (let tick = 0; tick < 10_000; tick += 1) updateMats(habitat, anchored, 1);
+  assert.ok(habitat.matHeight[3] > 1.5, `mat grew (${habitat.matHeight[3]})`);
+  assert.equal(habitat.matHeight[2], 0);
+  anchored[3] = 0;
+  const before = habitat.matHeight[3];
+  updateMats(habitat, anchored, 1000);
+  assert.ok(habitat.matHeight[3] < before, "an abandoned mat erodes");
+  assert.ok(matHeightAt(habitat, 3.5 * MAT_BIN_WIDTH) > 0);
+
+  const sim = new AbiogenesisSim(lightweightSettings({ abiogenesisRate: 0, worldWidth: 1280, worldHeight: 720, flowFieldWidth: 40, flowFieldHeight: 24 }), 33);
+  sim.applyCommand({ type: "seedProtocells", count: 2, x: 600, y: 300 });
+  sim.step(1); // builds the pore index
+  const pore = sim.getPoreOccupancy()!.sites[0];
+  const [predator, prey] = sim.state.protocells;
+  predator.x = prey.x = pore.x;
+  predator.y = prey.y = pore.y;
+  predator.vx = predator.vy = prey.vx = prey.vy = 0;
+  predator.baseSize = predator.size = Math.max(9, pore.radius * 2);
+  predator.morphology.captureRadius = 40;
+  predator.features.carnivorous = { enabled: true, level: 3, costMultiplier: 1 };
+  prey.baseSize = prey.size = 2.5;
+  const predationBefore = sim.state.counters.predationEvents;
+  sim.step(1);
+  assert.equal(sim.state.counters.predationEvents, predationBefore, "a predator too big for the pore cannot reach the prey");
 });
 
 test("the same seed produces an identical world without touching Math.random", () => {

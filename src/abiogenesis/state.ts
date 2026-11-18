@@ -158,6 +158,8 @@ export type AbiogenesisSettings = {
   ventDriftStrength: number;
   /** WP-32: marine snow particles per tick (average, seasonally pulsed). */
   marineSnowRate: number;
+  /** WP-31: pores, sediment decay and mats (off in the golden flow test). */
+  habitatEnabled: boolean;
   replicationFoodTarget: number;
   founderProtocellEnergy: number;
   maxProtocellEnergy: number;
@@ -527,6 +529,12 @@ export type ForcingState = {
   baseOceanSwell?: number;
 };
 
+/** WP-31: persistent habitat structure. */
+export type HabitatState = {
+  /** Mat / stromatolite height (px) per 8-px floor bin. */
+  matHeight: number[];
+};
+
 /** WP-46: an engulfed cell kept alive as an organelle. */
 export type Symbiont = {
   /** Enzyme pathway it contributes (ENZYME code). */
@@ -665,6 +673,8 @@ export type AbiogenesisState = {
   spontaneousOrigins?: number;
   /** WP-43: genes copied between neighbouring cells. */
   genesTransferred?: number;
+  /** WP-31: habitat structure (mats). */
+  habitat?: HabitatState;
   /** WP-32: environmental forcing state. */
   forcing?: ForcingState;
   /** WP-45: next colony id. */

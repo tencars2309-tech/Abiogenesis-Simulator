@@ -951,6 +951,7 @@ export class Renderer {
       dayLengthTicks: 216000,
       ventDriftStrength: 0,
       marineSnowRate: 0,
+      habitatEnabled: false,
       backgroundImagePath: IMAGE_BACKGROUND_ENVIRONMENT.backgroundImagePath,
       backgroundImageScale: 1,
       worldWidth: this.width,

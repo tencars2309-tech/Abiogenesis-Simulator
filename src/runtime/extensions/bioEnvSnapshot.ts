@@ -103,3 +103,37 @@ registerSnapshotExtension({
     return undefined;
   }
 });
+// "habitat.*" (WP-31): mats (f32 px per 8-px floor bin), pores (f32 x3: x, y, radius)
+// and poreOccupancy (u8: cells sheltering in each pore this tick).
+registerSnapshotExtension({
+  name: "habitat",
+  layout(ctx) {
+    const sim = ctx.source as AbiogenesisSim | undefined;
+    const mats = sim?.state.habitat?.matHeight;
+    const pores = sim?.getPoreOccupancy();
+    const specs = [];
+    if (mats) specs.push({ name: "mats", type: "f32" as const, count: mats.length });
+    if (pores) {
+      specs.push({ name: "pores", type: "f32" as const, count: pores.sites.length, components: 3 });
+      specs.push({ name: "poreOccupancy", type: "u8" as const, count: pores.sites.length });
+    }
+    return specs;
+  },
+  write(ctx, out) {
+    const sim = ctx.source as AbiogenesisSim | undefined;
+    const mats = sim?.state.habitat?.matHeight;
+    if (mats && out.mats) (out.mats as Float32Array).set(mats);
+    const pores = sim?.getPoreOccupancy();
+    if (pores && out.pores && out.poreOccupancy) {
+      const positions = out.pores as Float32Array;
+      const occupancy = out.poreOccupancy as Uint8Array;
+      pores.sites.forEach((site, index) => {
+        positions[index * 3] = site.x;
+        positions[index * 3 + 1] = site.y;
+        positions[index * 3 + 2] = site.radius;
+        occupancy[index] = Math.min(255, pores.occupancy[index]);
+      });
+    }
+    return { binWidth: 8 };
+  }
+});
