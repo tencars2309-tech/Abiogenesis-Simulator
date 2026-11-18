@@ -88,3 +88,18 @@ registerSnapshotExtension({
     };
   }
 });
+
+// "events.list": render events since the previous snapshot, f32 x4 records
+// [type, x, y, value] (types: SIM_EVENT in src/abiogenesis/sim.ts).
+registerSnapshotExtension({
+  name: "events",
+  layout(ctx) {
+    const events = ctx.snapshot.events;
+    return [{ name: "list", type: "f32", count: events ? events.length / 4 : 0, components: 4 }];
+  },
+  write(ctx, out) {
+    const events = ctx.snapshot.events;
+    if (events && out.list) (out.list as Float32Array).set(events);
+    return undefined;
+  }
+});

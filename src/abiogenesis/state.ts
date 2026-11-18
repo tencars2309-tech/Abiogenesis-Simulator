@@ -669,6 +669,8 @@ export type AbiogenesisRenderSnapshot = {
   historyEvents?: TankHistoryEvent[];
   /** WP-11: in worker mode, the packed snapshot view (runtime SnapshotView) for extension sections such as bio.* and env.*. */
   codec?: { find(name: string): ArrayLike<number> | null; snapshot: { ext?: Record<string, unknown> } };
+  /** WP-56: render events since the previous snapshot, flat [type, x, y, value] (SIM_EVENT in sim.ts). */
+  events?: Float32Array;
   /** WP-48: latest milestones for captions (newest last). */
   milestones?: MilestoneRecord[];
   dominantSpeciesId?: SpeciesId;

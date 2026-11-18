@@ -538,6 +538,14 @@ export class AbiogenesisSim {
   private poreSites: PoreSite[] = [];
   /** WP-42: graze efficiency of the cell currently feeding. */
   private grazeScale = 1;
+  /** WP-56: render events since the last snapshot, flat [type, x, y, value] records (see SIM_EVENT). */
+  private readonly eventBuffer: number[] = [];
+
+  /** WP-56: record a visual event for the renderer (capped; oldest dropped first). */
+  private emitEvent(type: number, x: number, y: number, value = 0): void {
+    if (this.eventBuffer.length >= MAX_PENDING_EVENTS * 4) this.eventBuffer.splice(0, 4);
+    this.eventBuffer.push(type, x, y, value);
+  }
   private readonly milestoneEnv = {
     meanOxygen: (): number =>
       this.settings.environmentFieldsEnabled === false ? 0 : this.envFields.meanIn(ENV_O, 0, 0, this.settings.worldWidth, this.settings.worldHeight)
@@ -595,7 +603,7 @@ export class AbiogenesisSim {
     this.updateUpgradeParticles(dt);
     this.updateProtocells(dt);
     this.maybeSpontaneousOrigin(dt);
-    updateMilestones(this.state, this.milestoneEnv);
+    for (const _milestone of updateMilestones(this.state, this.milestoneEnv)) this.emitEvent(SIM_EVENT.milestone, -1, -1, this.state.milestones?.log.length ?? 0);
     updateSpeciesStats(this.state, this.settings);
     this.statsRefreshTimer -= dt;
     if (this.statsRefreshTimer <= 0) {
@@ -625,8 +633,16 @@ export class AbiogenesisSim {
       historyEvents: this.state.historyEvents,
       milestones: this.state.milestones?.log,
       dominantSpeciesId: this.state.dominantSpeciesId,
-      envFields: this.envFields
+      envFields: this.envFields,
+      events: this.drainEvents()
     };
+  }
+
+  /** Events since the previous render snapshot (each snapshot drains them). */
+  private drainEvents(): Float32Array {
+    const events = Float32Array.from(this.eventBuffer);
+    this.eventBuffer.length = 0;
+    return events;
   }
 
   getSnapshot(): AbiogenesisRenderSnapshot {
@@ -2612,6 +2628,7 @@ export class AbiogenesisSim {
 
   private triggerVolcanicEvent(): void {
     this.volcanicEventTimer = VOLCANIC_EVENT_DURATION - 20;
+    this.emitEvent(SIM_EVENT.volcanic, -1, -1, VOLCANIC_EVENT_DURATION);
     this.settings.oceanSwell = Math.max(this.settings.oceanSwell, 0.62);
     this.state.settings.oceanSwell = this.settings.oceanSwell;
 
@@ -2869,6 +2886,7 @@ export class AbiogenesisSim {
   }
 
   private releaseDetritus(x: number, y: number, energyUnits: number): void {
+    this.emitEvent(SIM_EVENT.lysis, x, y, energyUnits);
     // Part of a lysed cell dissolves straight into the water as organic carbon.
     if (this.settings.environmentFieldsEnabled !== false && energyUnits > 0) {
       this.envFields.deposit(ENV_C, x, y, energyUnits * METABOLISM.grazeLeakCarbon);
@@ -3069,6 +3087,7 @@ export class AbiogenesisSim {
     updateVisualGrowthSize(predator, this.settings);
     this.recordCellDeath(prey.id, deadIds, "predation");
     this.state.counters.predationEvents += 1;
+    this.emitEvent(SIM_EVENT.predation, prey.x, prey.y, prey.size);
     // WP-43: sloppy feeding. What the predator does not assimilate becomes detritus.
     this.releaseDetritus(prey.x, prey.y, Math.max(0, prey.energy - gained) + bodyBiomass(prey) * (1 - this.settings.predatorDigestionEfficiency));
   }
@@ -3296,6 +3315,9 @@ export class AbiogenesisSim {
     maybeAssignDaughterSpecies(this.state, this.settings, parent, second, secondInnovation);
 
     this.state.counters.births += 2;
+    this.emitEvent(SIM_EVENT.division, parent.x, parent.y, parent.size);
+    if (first.speciesId !== parent.speciesId) this.emitEvent(SIM_EVENT.speciation, first.x, first.y, first.size);
+    if (second.speciesId !== parent.speciesId) this.emitEvent(SIM_EVENT.speciation, second.x, second.y, second.size);
     return [first, second];
   }
 
@@ -3535,6 +3557,7 @@ export class AbiogenesisSim {
     ensureEnergyFields(cell, this.settings);
     this.state.protocells.push(cell);
     this.state.spontaneousOrigins = (this.state.spontaneousOrigins ?? 0) + 1;
+    this.emitEvent(SIM_EVENT.origin, cell.x, cell.y, cell.size);
   }
 
   private poreSitesForWorld(): PoreSite[] {
@@ -4702,6 +4725,18 @@ function normalizeMilestoneLog(input: unknown): MilestoneLog {
 const MAX_COLONY_SIZE = 32;
 
 const DEFAULT_ENZYME_TEMPS = [0.5, 0.5, 0.5, 0.5, 0.5];
+
+/** WP-56: render event types in snapshot.events ([type, x, y, value] records). */
+export const SIM_EVENT = {
+  division: 1,
+  predation: 2,
+  lysis: 3,
+  speciation: 4,
+  milestone: 5,
+  volcanic: 6,
+  origin: 7
+} as const;
+const MAX_PENDING_EVENTS = 2048;
 
 /** Structural biomass of a cell body, in energy units (released as detritus when it dies). */
 function bodyBiomass(cell: Protocell): number {
