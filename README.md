@@ -57,6 +57,27 @@ Open:
 http://127.0.0.1:4173/?wallpaper=true
 ```
 
+## Wallpaper build (Lively)
+
+A lean, self-contained wallpaper (classic environment, no lab UI, no server needed):
+
+```powershell
+npm.cmd run build:wallpaper
+```
+
+This writes a single file, `dist-wallpaper/index.html`, with the script and CSS inlined, so it opens straight from disk. In Lively Wallpaper, add a wallpaper from a local file and pick `dist-wallpaper/index.html`. To pass options, use it as a webpage wallpaper with a `file:///` URL:
+
+```text
+file:///C:/path/to/wallpaper-simulator/dist-wallpaper/index.html?fps=30&lowPower=true&speed=1&seedCells=8
+```
+
+- `fps`: render frame cap, 1-60 (default 30). The sim always runs at 60 ticks/s x speed, whatever the frame rate.
+- `lowPower`: cheaper rendering (default false).
+- `speed`: sim speed multiplier, 0.25-25 (default: the saved world's speed, else 1).
+- `seedCells`: cells seeded when the world has none (default 8).
+
+Rendering and the sim pause while the page is hidden. The world is saved to IndexedDB (database `abiogenesis-wallpaper`, a current and a backup slot) every 2 minutes and when the page is hidden or closed, with a localStorage copy as a fallback. On the very first run it imports the lab's latest browser save (`abiogenesis.latest_save.json`) if the same browser origin has one; note that a `file://` page does not share storage with the `http://127.0.0.1` lab. For development, `npm run dev` also serves the wallpaper at `/wallpaper.html`.
+
 ## Lively Wallpaper
 
 Recommended setup:
