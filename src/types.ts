@@ -1,9 +1,3 @@
-export const GRID_WIDTH = 160;
-export const GRID_HEIGHT = 90;
-
-export type BiomeType = "normal" | "desert" | "toxic" | "ocean" | "cold";
-export type BodyPlan = "blob" | "dart" | "worm" | "disc" | "spiky" | "crescent";
-
 export type GenomeTrait =
   | "photosynthesis"
   | "nutrientUptake"
@@ -19,58 +13,6 @@ export type GenomeTrait =
   | "cooperation";
 
 export type Genome = Record<GenomeTrait, number>;
-
-export interface Tile {
-  nutrient: number;
-  toxin: number;
-  temperature: number;
-  light: number;
-  biome: BiomeType;
-}
-
-export interface Species {
-  id: number;
-  name: string;
-  bodyPlan: BodyPlan;
-  color: string;
-  swimStyle: "drift" | "burst" | "wriggle" | "float" | "twitch";
-  tendency: string;
-  genomeBias: Partial<Genome>;
-}
-
-export interface Organism {
-  id: number;
-  x: number;
-  y: number;
-  energy: number;
-  age: number;
-  generation: number;
-  lineageId: number;
-  speciesId: number;
-  color: string;
-  genome: Genome;
-  dormancy: number;
-  heading: number;
-  swimPhase: number;
-}
-
-export interface FoodParticle {
-  id: number;
-  x: number;
-  y: number;
-  energy: number;
-  age: number;
-  drift: number;
-  size: number;
-}
-
-export interface DeathMarker {
-  x: number;
-  y: number;
-  color: string;
-  age: number;
-  cause: "energy" | "age";
-}
 
 export type Vent = {
   id: number;
@@ -329,48 +271,3 @@ export type SpyglassSnapshotState = {
   x: number;
   y: number;
 };
-
-export type WorldEventType = "calm" | "nutrient bloom" | "toxin spill" | "heat wave" | "cold snap" | "famine";
-
-export interface WorldEvent {
-  type: WorldEventType;
-  ticksRemaining: number;
-  x: number;
-  y: number;
-  radius: number;
-  intensity: number;
-}
-
-export interface SimulationStats {
-  population: number;
-  livingLineages: number;
-  livingSpecies: number;
-  highestGeneration: number;
-  births: number;
-  deaths: number;
-  dominantLineage: string;
-  dominantSpecies: string;
-  foodLevel: number;
-  currentEvent: WorldEventType;
-}
-
-export interface SaveState {
-  world: Tile[];
-  organisms: Organism[];
-  foodParticles?: FoodParticle[];
-  selectedGenome: Genome;
-  selectedSpeciesId?: number;
-  speciesCount?: number;
-  stats: Pick<SimulationStats, "births" | "deaths">;
-  nextId: number;
-  nextLineageId: number;
-  event: WorldEvent;
-}
-
-export interface OrganismInspection {
-  organism: Organism;
-  species: Species;
-  tile: Tile;
-  nearestFoodDistance: number | null;
-  strongestTraits: Array<{ trait: GenomeTrait; value: number }>;
-}

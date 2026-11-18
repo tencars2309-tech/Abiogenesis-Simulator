@@ -1,21 +1,5 @@
-import { TRAITS, type Simulation } from "./simulation";
 import type { EnvironmentVariantId } from "./abiogenesis";
-import type { GenomeTrait, OrganismInspection, SimulationStats, SpyglassSnapshotState, UpgradeType } from "./types";
-
-const TRAIT_LABELS: Record<GenomeTrait, string> = {
-  photosynthesis: "Light grazing",
-  nutrientUptake: "Food uptake",
-  movementSpeed: "Swim speed",
-  chemotaxis: "Food seeking",
-  toxinResistance: "Hardiness",
-  heatTolerance: "Warm tolerance",
-  coldTolerance: "Cold tolerance",
-  reproductionSpeed: "Breeding speed",
-  reproductionThreshold: "Breeding reserve",
-  mutationRate: "Variation",
-  dormancy: "Resting",
-  cooperation: "Schooling"
-};
+import type { SpyglassSnapshotState, UpgradeType } from "./types";
 
 const SIMULATION_SPEED_STEPS = [0.25, 0.5, 1, 2, 5, 10, 25] as const;
 const ENVIRONMENT_VARIANT_LABELS: Record<EnvironmentVariantId, string> = {
@@ -195,11 +179,7 @@ export class LabUI {
   private panel = document.querySelector<HTMLDivElement>("#labPanel")!;
   private showPanel = document.querySelector<HTMLButtonElement>("#showPanel")!;
   private cornerToggle = document.querySelector<HTMLButtonElement>("#cornerToggle")!;
-  private genomeControls = document.querySelector<HTMLDivElement>("#genomeControls")!;
   private pauseButton = document.querySelector<HTMLButtonElement>("#pausePlay")!;
-  private inspectCard: HTMLDivElement;
-  private speciesSelect: HTMLSelectElement;
-  private speciesCountInput: HTMLInputElement;
   private oceanSwellInput: HTMLInputElement;
   private oceanSwellOutput: HTMLOutputElement;
   private bottomCurrentInput: HTMLInputElement;
@@ -277,14 +257,10 @@ export class LabUI {
     flagella: document.querySelector<HTMLElement>("#flagellaStat")!,
     eventName: document.querySelector<HTMLElement>("#eventName")!,
     ambientPopulation: document.querySelector<HTMLElement>("#ambientPopulation")!,
-    ambientEvent: document.querySelector<HTMLElement>("#ambientEvent")!,
-    genomeSummary: document.querySelector<HTMLElement>("#genomeSummary")!
+    ambientEvent: document.querySelector<HTMLElement>("#ambientEvent")!
   };
-  private inputs = new Map<GenomeTrait, HTMLInputElement>();
 
-  constructor(private simulation: Simulation, private abiogenesisControls: AbiogenesisControls) {
-    this.speciesSelect = document.createElement("select");
-    this.speciesCountInput = document.createElement("input");
+  constructor(private abiogenesisControls: AbiogenesisControls) {
     this.oceanSwellInput = document.createElement("input");
     this.oceanSwellOutput = document.createElement("output");
     this.bottomCurrentInput = document.createElement("input");
@@ -329,17 +305,13 @@ export class LabUI {
     this.magnifierButton = document.createElement("button");
     this.spyglassButton = document.createElement("button");
     this.spyglassCard = this.createSpyglassCard();
-    this.createSpeciesControls();
     const taxonomyPanel = this.createTaxonomyPanel();
     this.createEnvironmentControls();
     this.createUpgradeControls();
     this.createLegend();
-    this.inspectCard = this.createInspectCard();
-    this.buildGenomeControls();
+    this.createInspectCard();
     this.bindActions();
-    this.panel.insertBefore(taxonomyPanel, this.panel.querySelector(".genome-panel"));
-    this.syncSpeciesControls();
-    this.syncGenomeControls();
+    this.panel.insertBefore(taxonomyPanel, this.panel.querySelector(".actions"));
     void this.refreshSavedSimulations();
   }
 
@@ -349,7 +321,7 @@ export class LabUI {
     return selected;
   }
 
-  update(stats: SimulationStats, inspection: OrganismInspection | null): void {
+  update(): void {
     const tankStats = this.abiogenesisControls.getAbiogenesisStats();
     this.stats.population.textContent = tankStats.protocells.toLocaleString();
     this.stats.species.textContent = tankStats.activeFoodParticles.toLocaleString();
@@ -421,8 +393,6 @@ export class LabUI {
     this.simpleRenderInput.value = String(tankStats.simpleRenderLimit);
     this.simpleRenderOutput.textContent = tankStats.simpleRenderLimit.toLocaleString();
     this.pauseButton.textContent = this.abiogenesisControls.isPaused() ? "Play" : "Pause";
-    this.stats.genomeSummary.textContent = this.simulation.selectedSpecies.tendency;
-    this.updateInspectCard(inspection);
     this.syncSpyglassCard();
   }
 
@@ -479,40 +449,6 @@ export class LabUI {
       row.textContent = event;
       this.taxonomyHistoryList.append(row);
     }
-  }
-
-  private createSpeciesControls(): void {
-    const section = document.createElement("section");
-    section.className = "species-panel";
-    section.setAttribute("aria-label", "Aquarium species controls");
-
-    const title = document.createElement("div");
-    title.className = "section-title";
-    title.innerHTML = `<h2>Species</h2><span>tank roster</span>`;
-
-    this.speciesSelect.className = "species-select";
-    this.speciesSelect.addEventListener("change", () => {
-      this.simulation.setSelectedSpecies(Number(this.speciesSelect.value));
-      this.syncGenomeControls();
-    });
-
-    const countLabel = document.createElement("label");
-    countLabel.className = "species-count";
-    const countText = document.createElement("span");
-    countText.textContent = "Species in tank";
-    this.speciesCountInput.type = "range";
-    this.speciesCountInput.min = "1";
-    this.speciesCountInput.max = "6";
-    this.speciesCountInput.step = "1";
-    const countValue = document.createElement("output");
-    this.speciesCountInput.addEventListener("input", () => {
-      this.simulation.setSpeciesCount(Number(this.speciesCountInput.value));
-      countValue.textContent = String(this.simulation.speciesCount);
-      this.syncSpeciesControls();
-    });
-    countLabel.append(countText, this.speciesCountInput, countValue);
-    section.append(title, this.speciesSelect, countLabel);
-    this.panel.insertBefore(section, this.panel.querySelector(".genome-panel"));
   }
 
   private createEnvironmentControls(): void {
@@ -878,7 +814,7 @@ export class LabUI {
       this.magnifierButton,
       this.spyglassButton
     );
-    this.panel.insertBefore(section, this.panel.querySelector(".genome-panel"));
+    this.panel.insertBefore(section, this.panel.querySelector(".actions"));
   }
 
   private closestSimulationSpeedIndex(value: number): number {
@@ -988,7 +924,7 @@ export class LabUI {
     hint.textContent = "Drag an upgrade into the tank, select one and click the water, or seed a trait directly.";
 
     section.append(title, upgradeGrid, quickActions, hint);
-    this.panel.insertBefore(section, this.panel.querySelector(".genome-panel"));
+    this.panel.insertBefore(section, this.panel.querySelector(".actions"));
   }
 
   private createUpgradeActionButton(label: string, onClick: () => void): HTMLButtonElement {
@@ -1021,31 +957,7 @@ export class LabUI {
         <span><i class="swatch substrate"></i>bottom = settled material</span>
       </div>
     `;
-    this.panel.insertBefore(section, this.panel.querySelector(".genome-panel"));
-  }
-
-  private buildGenomeControls(): void {
-    this.genomeControls.innerHTML = "";
-    for (const trait of TRAITS) {
-      const label = document.createElement("label");
-      const name = document.createElement("span");
-      const value = document.createElement("output");
-      const input = document.createElement("input");
-      name.textContent = TRAIT_LABELS[trait];
-      value.textContent = "0.50";
-      input.type = "range";
-      input.min = "0";
-      input.max = "1";
-      input.step = "0.01";
-      input.value = String(this.simulation.selectedGenome[trait]);
-      input.addEventListener("input", () => {
-        this.simulation.updateSelectedTrait(trait, Number(input.value));
-        value.textContent = Number(input.value).toFixed(2);
-      });
-      label.append(name, input, value);
-      this.genomeControls.append(label);
-      this.inputs.set(trait, input);
-    }
+    this.panel.insertBefore(section, this.panel.querySelector(".actions"));
   }
 
   private bindActions(): void {
@@ -1081,7 +993,7 @@ export class LabUI {
     });
     this.pauseButton.addEventListener("click", () => {
       this.abiogenesisControls.togglePause();
-      this.update(this.simulation.stats, null);
+      this.update();
     });
 
     document.querySelector<HTMLButtonElement>("#collapsePanel")!.addEventListener("click", () => this.setCollapsed(true));
@@ -1369,37 +1281,12 @@ export class LabUI {
     return kind.replace(/([A-Z])/g, " $1").toLowerCase();
   }
 
-  private createInspectCard(): HTMLDivElement {
+  private createInspectCard(): void {
     const card = document.createElement("div");
     card.className = "inspect-card";
     card.setAttribute("aria-live", "polite");
     card.innerHTML = `<strong>Protocell layer</strong><span>Seed membrane bubbles, then watch them absorb green food flecks and split after 3 meals.</span>`;
     this.panel.insertBefore(card, this.panel.querySelector(".actions"));
-    return card;
-  }
-
-  private updateInspectCard(inspection: OrganismInspection | null): void {
-    if (!inspection) {
-      this.inspectCard.innerHTML = `<strong>Protocell layer</strong><span>Seed membrane bubbles, then watch them absorb green food flecks and split after 3 meals.</span>`;
-      return;
-    }
-
-    const { organism, species, tile, nearestFoodDistance, strongestTraits } = inspection;
-    this.inspectCard.innerHTML = `
-      <div class="inspect-header">
-        <strong style="--lineage-color: ${species.color}">${species.name}</strong>
-        <span>gen ${organism.generation}</span>
-      </div>
-      <div class="inspect-grid">
-        <span>Energy <b>${organism.energy.toFixed(2)}</b></span>
-        <span>Age <b>${organism.age}</b></span>
-        <span>Food <b>${nearestFoodDistance === null ? "none" : nearestFoodDistance.toFixed(1)}</b></span>
-        <span>Light <b>${tile.light.toFixed(2)}</b></span>
-        <span>Depth <b>${Math.round(organism.y)}</b></span>
-        <span>Species <b>${species.bodyPlan}</b></span>
-      </div>
-      <p>${strongestTraits.map(({ trait, value }) => `${TRAIT_LABELS[trait]} ${value.toFixed(2)}`).join(" | ")}</p>
-    `;
   }
 
   private setSelectedUpgrade(type: UpgradeType | null): void {
@@ -1408,28 +1295,6 @@ export class LabUI {
       const active = type === upgradeType;
       button.classList.toggle("is-selected", active);
       button.setAttribute("aria-pressed", active ? "true" : "false");
-    }
-  }
-
-  private syncSpeciesControls(): void {
-    this.speciesSelect.innerHTML = "";
-    for (const species of this.simulation.availableSpecies) {
-      const option = document.createElement("option");
-      option.value = String(species.id);
-      option.textContent = `${species.name} - ${species.bodyPlan}`;
-      this.speciesSelect.append(option);
-    }
-    this.speciesSelect.value = String(this.simulation.selectedSpeciesId);
-    this.speciesCountInput.value = String(this.simulation.speciesCount);
-    const output = this.speciesCountInput.parentElement?.querySelector("output");
-    if (output) output.textContent = String(this.simulation.speciesCount);
-  }
-
-  private syncGenomeControls(): void {
-    for (const [trait, input] of this.inputs) {
-      input.value = String(this.simulation.selectedGenome[trait]);
-      const output = input.parentElement?.querySelector("output");
-      if (output) output.textContent = this.simulation.selectedGenome[trait].toFixed(2);
     }
   }
 
