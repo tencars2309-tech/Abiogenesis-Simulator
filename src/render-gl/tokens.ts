@@ -290,6 +290,140 @@ export const STRUCTURES = {
   ]
 } as const;
 
+// --- environment (WP-50/51/52) ---
+// Chemistry haze, plume dye, heat shimmer, sediment, pores, far silhouettes and
+// god rays. All alphas are additive linear contributions on top of the water
+// (top #0a1722 ~ 0.04/0.09/0.13), so 0.02 is already "second look" territory.
+
+export const CHEMISTRY = {
+  /** Byte scales the env.* codec sections use (q = value / scale * 255). Same as ENV_BYTE_SCALES. */
+  byteScales: { T: 1.2, R: 1.2, O: 0.6, C: 0.5 },
+  /** Ambient temperature (fields default) - only heat above this tints. */
+  ambientT: 0.1,
+  /** Reductant: faint sulfur-amber haze rising in plumes. */
+  reductantRgb: [0.95, 0.66, 0.28] as const,
+  reductantAlpha: 0.085,
+  /** Oxidant: cool blue wash from above; scales with O so it strengthens over deep time. */
+  oxidantRgb: [0.28, 0.52, 0.95] as const,
+  oxidantAlpha: 0.06,
+  /** Dissolved organic carbon: faint green murk where life is dense. */
+  carbonRgb: [0.32, 0.72, 0.42] as const,
+  carbonAlpha: 0.05,
+  /** Temperature: ember tint near the mouths. */
+  heatRgb: [0.9, 0.42, 0.18] as const,
+  heatAlpha: 0.09,
+  /** Calm zone (left screen strip) haze multiplier. */
+  calmScale: 0.7
+} as const;
+
+export const PLUME_DYE = {
+  /** Dye grid width in texels (height follows the world aspect). */
+  width: 320,
+  /** World px per sim tick that one flow unit carries solute (env fields' advectionScale). */
+  advectionScale: 8,
+  /** Sim ticks per second assumed until the measured rate settles. */
+  defaultTicksPerSecond: 60,
+  /** Dye half-life in seconds (R channel = reductant, G = heat). */
+  reductantHalfLife: 7,
+  heatHalfLife: 2.4,
+  /** Mouth injection per second at activity 1, and the splat radius (fraction of world width). */
+  injectRate: 1.6,
+  injectRadiusFrac: 0.0065,
+  /** Pull toward the coarse sim field per second (keeps the dye honest to the chemistry). */
+  envPull: 0.18,
+  /** Small-scale curl turbulence speed (world px/s) and feature size (world px). */
+  turbulence: 22,
+  turbulenceScale: 70,
+  /** Hot water rises: extra upward speed (world px/s) per unit of heat dye. */
+  buoyancy: 26
+} as const;
+
+export const SHIMMER = {
+  /** Height of the shimmer region above each mouth (fraction of world height). */
+  heightFrac: 0.085,
+  /** Half width of the region relative to the ember radius. */
+  widthScale: 0.42,
+  /** Peak UV displacement in device px at activity 1. */
+  amplitudePx: 1.6,
+  /** Ripple spatial frequency (cycles per world px) and rise speed (world px/s). */
+  frequency: 0.09,
+  riseSpeed: 34
+} as const;
+
+export const SEDIMENT = {
+  /** Mid-tone sediment surface (sRGB 0-1), the dusted layer and the deep floor. */
+  surface: hexRgb("#121920"),
+  dust: hexRgb("#1b232a"),
+  deep: hexRgb("#07090c"),
+  /** Depth (world px below the surface, at 720 px world height) of the lit sediment band. */
+  bandDepth: 110,
+  /** Strata contrast (+-) and boulder relief strength. */
+  strataContrast: 0.24,
+  boulderRelief: 0.35,
+  /** Soft ember spill on the floor around chimney bases: radius (fraction of world width) and alpha. */
+  emberSpillRadiusFrac: 0.035,
+  emberSpillAlpha: 0.09,
+  /** Faint mineral glints: grid cell (world px), density (0-1), alpha. */
+  glintCell: 9,
+  glintDensity: 0.05,
+  glintAlpha: 0.35,
+  /** Dark-side chimney rim light relative to the lit side (was 0.65). */
+  darkSideRim: 0.82
+} as const;
+
+export const PORES = {
+  /** generatePoreSites seed (the sim's randomSeed is not in the snapshot). */
+  seed: 0x5eed,
+  /** Drawn opening radius relative to the pore-site radius; ellipse squash across the wall. */
+  openingScale: 0.32,
+  squash: 0.5,
+  /** Faint inner glow (mineral fluid, about half the pores) and its slow pulse. */
+  glowRgb: [0.95, 0.6, 0.32] as const,
+  glowAlpha: 0.16,
+  /** Occupied pores (WP-31 habitat.poreOccupancy): soft living glow; this many cells = full. */
+  occupiedGlowAlpha: 0.16,
+  occupiedRgb: [0.45, 0.85, 0.75] as const,
+  fullOccupancy: 2,
+  pulseHz: 0.08
+} as const;
+
+/** WP-31 mats/stromatolites: habitat.mats heightmap (world px per floor bin) drawn as a crust on the seabed. */
+export const MATS = {
+  /** Heights are quantised to 8 bits over this range (the sim caps growth at 60 px). */
+  maxHeightPx: 64,
+  /** Dark olive-brown biofilm crust and its opacity. */
+  rgb: hexRgb("#151a12"),
+  alpha: 0.95,
+  /** Faint living sheen along the mat's top surface (additive). */
+  sheenRgb: [0.4, 0.62, 0.42] as const,
+  sheenAlpha: 0.06
+} as const;
+
+export const FAR_FIELD = {
+  /** Silhouettes and the distant ridge: darken the water behind them by this much (0-1) per depth. */
+  darkness: [0.3, 0.45] as const,
+  /** Faint fog-lit top edge on each silhouette (additive, water colour). */
+  edgeLight: 0.25,
+  /** Distant ridge line base (fraction of world height) per depth and its relief (fraction). */
+  ridgeY: [0.6, 0.655] as const,
+  ridgeRelief: [0.035, 0.03] as const,
+  /** Chimney silhouettes per depth (replaces STRUCTURES.farSilhouettes): base sits on that depth's ridge. */
+  silhouettes: [
+    { count: 10, heightScale: 0.8, drift: 1.5 },
+    { count: 7, heightScale: 1.0, drift: 2.5 }
+  ]
+} as const;
+
+export const GOD_RAYS = {
+  /** Ray colour; alpha is WATER.godRayAlpha x the analytic light L (surfaceLight x dayFactor x exp(-k y/H)). */
+  rgb: [0.62, 0.8, 0.86] as const,
+  /** L falls fast (k = 4.5); rays use exp(-k * depth * this) so they reach a little deeper than L itself. */
+  depthSoftening: 0.55,
+  /** Slow caustic flicker amplitude near the surface (0-1). */
+  caustic: 0.35
+} as const;
+// --- end environment (WP-50/51/52) ---
+
 // ---------------------------------------------------------------- food & snow
 
 export const FOOD = {

@@ -1,5 +1,8 @@
-// Background and water (WP-20 first pass; WP-50 owns the polish).
-//  - "background": vertical depth gradient (section 5 water tokens) + very faint god rays.
+// Background and water (WP-50).
+//  - "background": vertical depth gradient (section 5 water tokens) + barely-there god
+//    rays driven by the sim light model L = surfaceLight x dayFactor x exp(-k y / H)
+//    (read from the env snapshot, so they dim at night once WP-32 drives dayFactor).
+//    Far parallax silhouettes live in structures.ts (they share the chimney mesh code).
 //  - "snowFar" / "snowNear": two depths of marine snow, GPU points advected by the
 //    sim's flow field (uploaded as an RG16F texture) with transform feedback.
 import type { FrameInputs } from "../frameInputs";
@@ -14,7 +17,8 @@ import {
   type GL,
   type Program
 } from "../gl";
-import { CALM_ZONE, MARINE_SNOW, POST, WATER } from "../tokens";
+import { CALM_ZONE, GOD_RAYS, MARINE_SNOW, POST, WATER } from "../tokens";
+import { readEnvLight, type EnvLight } from "./envSource";
 
 const BACKGROUND_FS = `#version 300 es
 precision highp float;
@@ -27,6 +31,9 @@ uniform float uRayAlpha;
 uniform float uTime;
 uniform float uAspect;
 uniform float uLight;
+uniform float uLightK;
+uniform vec3 uRayColor;
+uniform float uCaustic;
 out vec4 outColor;
 
 vec3 water(float depth) {
@@ -47,8 +54,11 @@ void main() {
     float band = exp(-pow((u - center) / width, 2.0));
     rays += band * (0.55 + 0.45 * sin(uTime * 0.07 + fk * 1.7));
   }
-  float fade = pow(clamp(1.0 - depth * 1.15, 0.0, 1.0), 1.6);
-  color += vec3(0.62, 0.8, 0.86) * rays * fade * uRayAlpha * uLight;
+  // Analytic light field, softened so the rays reach a little below L's own e-folding depth.
+  float fade = exp(-uLightK * depth) * clamp(1.0 - depth * 1.1, 0.0, 1.0);
+  // Slow caustic flicker where the rays enter, gone within the top tenth.
+  float caustic = 1.0 + uCaustic * exp(-depth * 9.0) * sin(u * 31.0 + uTime * 0.6) * sin(u * 13.0 - uTime * 0.37);
+  color += uRayColor * rays * fade * caustic * uRayAlpha * uLight;
   outColor = vec4(color, 1.0);
 }`;
 
@@ -241,6 +251,7 @@ export class BackgroundLayer implements RenderLayer {
   private readonly near = new SnowSet(MARINE_SNOW.near, 0xa7);
   private worldKey = "";
   private dpr = 1;
+  private readonly light: EnvLight = { surfaceLight: 1, dayFactor: 1, lightAttenuation: 4.5 };
 
   init(ctx: RenderContext): void {
     this.ctx = ctx;
@@ -309,8 +320,11 @@ export class BackgroundLayer implements RenderLayer {
       gl.uniform1f(program.u("uRayAlpha"), WATER.godRayAlpha);
       gl.uniform1f(program.u("uTime"), frame.timeSeconds);
       gl.uniform1f(program.u("uAspect"), frame.worldWidth / Math.max(1, frame.worldHeight));
-      // Placeholder for the light field (WP-30): constant daylight.
-      gl.uniform1f(program.u("uLight"), 1);
+      const light = readEnvLight(frame, this.light);
+      gl.uniform1f(program.u("uLight"), Math.max(0, light.surfaceLight * light.dayFactor));
+      gl.uniform1f(program.u("uLightK"), light.lightAttenuation * GOD_RAYS.depthSoftening);
+      gl.uniform3fv(program.u("uRayColor"), GOD_RAYS.rgb);
+      gl.uniform1f(program.u("uCaustic"), GOD_RAYS.caustic);
       this.ctx.fullscreen.draw();
       return;
     }
