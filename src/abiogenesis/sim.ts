@@ -83,8 +83,10 @@ import {
   recordSpeciesPredation,
   updateSpeciesStats
 } from "./taxonomy";
+import { createMilestoneLog, updateMilestones } from "./milestones";
 import type {
   Genome,
+  MilestoneLog,
   AbiogenesisCommand,
   AbiogenesisCounters,
   AbiogenesisRenderSnapshot,
@@ -573,6 +575,7 @@ export class AbiogenesisSim {
     this.updateUpgradeParticles(dt);
     this.updateProtocells(dt);
     this.maybeSpontaneousOrigin(dt);
+    updateMilestones(this.state);
     updateSpeciesStats(this.state, this.settings);
     this.statsRefreshTimer -= dt;
     if (this.statsRefreshTimer <= 0) {
@@ -600,6 +603,7 @@ export class AbiogenesisSim {
       time: this.state.elapsedTicks,
       species: this.state.species,
       historyEvents: this.state.historyEvents,
+      milestones: this.state.milestones?.log,
       dominantSpeciesId: this.state.dominantSpeciesId
     };
   }
@@ -3675,6 +3679,7 @@ function createInitialState(
     deathsByCause: {},
     spontaneousOrigins: 0,
     genesTransferred: 0,
+    milestones: createMilestoneLog(),
     vents,
     foodEmitters: createDefaultFoodEmitters(settings, vents),
     bottomSeeps: createDefaultBottomSeeps(settings),
@@ -3869,6 +3874,7 @@ function normalizeLoadedState(
     deathsByCause: normalizeLoadedDeathsByCause(raw.deathsByCause),
     spontaneousOrigins: Math.floor(finiteNumber(raw.spontaneousOrigins, 0, 0, Number.MAX_SAFE_INTEGER)),
     genesTransferred: Math.floor(finiteNumber(raw.genesTransferred, 0, 0, Number.MAX_SAFE_INTEGER)),
+    milestones: normalizeMilestoneLog(raw.milestones),
     vents: Array.isArray(raw.vents) ? raw.vents.map((vent, index) => normalizeVent(vent, base.vents[index] ?? base.vents[0])) : base.vents,
     foodEmitters: Array.isArray(raw.foodEmitters)
       ? raw.foodEmitters.map((emitter) => normalizeFoodEmitter(emitter)).filter((emitter): emitter is FoodEmitter => Boolean(emitter))
@@ -4376,6 +4382,34 @@ function featureInnovation(parent: Protocell, daughter: Protocell): FeatureJumpR
   for (const kind of INNOVATION_KINDS) if (after.has(kind) && !before.has(kind)) return { feature: kind, gained: true };
   for (const kind of INNOVATION_KINDS) if (before.has(kind) && !after.has(kind)) return { feature: kind, gained: false };
   return null;
+}
+
+/** WP-48: restore a saved milestone log, or start a fresh one. */
+function normalizeMilestoneLog(input: unknown): MilestoneLog {
+  const fresh = createMilestoneLog();
+  if (!isRecord(input)) return fresh;
+  const numbers = (value: unknown): number[] => (Array.isArray(value) ? value.map((item) => finiteNumber(item, 0, 0, Number.MAX_SAFE_INTEGER)) : []);
+  const record = (value: unknown): Record<string, number> => {
+    const out: Record<string, number> = {};
+    if (isRecord(value)) for (const [key, item] of Object.entries(value)) out[key] = finiteNumber(item, 0, -Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER);
+    return out;
+  };
+  const series = isRecord(input.series) ? input.series : {};
+  return {
+    reached: record(input.reached),
+    log: Array.isArray(input.log)
+      ? input.log.filter(isRecord).map((item) => ({
+          id: String(item.id ?? ""),
+          tick: finiteNumber(item.tick, 0, 0, Number.MAX_SAFE_INTEGER),
+          title: String(item.title ?? ""),
+          detail: String(item.detail ?? ""),
+          when: String(item.when ?? "")
+        }))
+      : [],
+    series: { population: numbers(series.population), predators: numbers(series.predators), species: numbers(series.species) },
+    lastSampleTick: finiteNumber(input.lastSampleTick, -1, -1, Number.MAX_SAFE_INTEGER),
+    cooldowns: record(input.cooldowns)
+  };
 }
 
 /** Structural biomass of a cell body, in energy units (released as detritus when it dies). */

@@ -480,6 +480,27 @@ export type Genome = {
   genes: Gene[];
 };
 
+/** WP-48: one detected milestone. */
+export type MilestoneRecord = {
+  id: string;
+  tick: number;
+  title: string;
+  detail: string;
+  /** Deep-time label, e.g. "3.21 Ga". */
+  when: string;
+};
+
+/** WP-48: milestone detector state (saved). */
+export type MilestoneLog = {
+  /** First tick each milestone id was reached. */
+  reached: Record<string, number>;
+  /** Recent milestone records, newest last (capped). */
+  log: MilestoneRecord[];
+  series: { population: number[]; predators: number[]; species: number[] };
+  lastSampleTick: number;
+  cooldowns: Record<string, number>;
+};
+
 export type Protocell = {
   id: number;
   x: number;
@@ -591,6 +612,8 @@ export type AbiogenesisState = {
   spontaneousOrigins?: number;
   /** WP-43: genes copied between neighbouring cells. */
   genesTransferred?: number;
+  /** WP-48: detected milestones and eras. */
+  milestones?: MilestoneLog;
   deathsByCause?: Partial<Record<ProtocellDeathCause, number>>;
   vents: Vent[];
   foodEmitters: FoodEmitter[];
@@ -625,6 +648,8 @@ export type AbiogenesisRenderSnapshot = {
   time?: number;
   species?: Record<SpeciesId, SpeciesRecord>;
   historyEvents?: TankHistoryEvent[];
+  /** WP-48: latest milestones for captions (newest last). */
+  milestones?: MilestoneRecord[];
   dominantSpeciesId?: SpeciesId;
 };
 
