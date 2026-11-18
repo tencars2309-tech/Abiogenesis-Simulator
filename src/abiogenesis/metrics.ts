@@ -1,0 +1,171 @@
+import type { AbiogenesisState, ProtocellDeathCause } from "./state";
+
+/** Mean and population variance of one per-cell quantity (both 0 for an empty population). */
+export type MeanVariance = { mean: number; variance: number };
+
+/**
+ * A pure, JSON-friendly summary of an AbiogenesisState for evolution analysis.
+ * Used by the headless harness (scripts/evolve.mjs) and reusable by the
+ * wallpaper. All counts are cumulative since the world was created unless the
+ * name says otherwise.
+ */
+export type EvolutionMetrics = {
+  tick: number;
+  population: number;
+  /** Distinct species ids among living cells. */
+  speciesAlive: number;
+  /** Species records flagged extinct by the taxonomy pass. */
+  speciesExtinct: number;
+  /** All species records ever created that are still archived. */
+  speciesTotal: number;
+  /** Daughter cells produced (2 per division). */
+  births: number;
+  /** Cell divisions (= births / 2); each retires one parent and adds two daughters. */
+  divisions: number;
+  deaths: number;
+  deathsByCause: Partial<Record<ProtocellDeathCause, number>>;
+  /** deaths not covered by deathsByCause (non-zero only for worlds loaded from older saves). */
+  deathsUnattributed: number;
+  baseSize: MeanVariance;
+  buoyancy: MeanVariance;
+  /** Flagella per cell; cells without movement count as 0. */
+  flagellaCount: MeanVariance;
+  /** Fraction of cells with any flagella. */
+  movementFraction: number;
+  carnivoryFraction: number;
+  /** Cell-wall level per cell (0 when absent). */
+  wallLevel: MeanVariance;
+  wallFraction: number;
+  /** Lytic-breach level per cell (0 when absent). */
+  breachLevel: MeanVariance;
+  parasiteLevel: MeanVariance;
+  parasiteFraction: number;
+  parasiteResistance: MeanVariance;
+  energy: MeanVariance;
+  generationMax: number;
+  generationMedian: number;
+  foodParticles: number;
+  foodClouds: number;
+  depositsTotal: number;
+  chemicalHazeEnergy: number;
+  predationEvents: number;
+  evolutionaryJumpEvents: number;
+};
+
+class Accumulator {
+  private n = 0;
+  private mean = 0;
+  private m2 = 0;
+
+  add(value: number): void {
+    // Welford's online algorithm: numerically stable for long runs.
+    this.n += 1;
+    const delta = value - this.mean;
+    this.mean += delta / this.n;
+    this.m2 += delta * (value - this.mean);
+  }
+
+  result(): MeanVariance {
+    return this.n === 0 ? { mean: 0, variance: 0 } : { mean: this.mean, variance: this.m2 / this.n };
+  }
+}
+
+function sumValues(values: readonly number[]): number {
+  let total = 0;
+  for (const value of values) total += value;
+  return total;
+}
+
+export function computeEvolutionMetrics(state: AbiogenesisState): EvolutionMetrics {
+  const cells = state.protocells;
+  const population = cells.length;
+
+  const baseSize = new Accumulator();
+  const buoyancy = new Accumulator();
+  const flagella = new Accumulator();
+  const wall = new Accumulator();
+  const breach = new Accumulator();
+  const parasite = new Accumulator();
+  const resistance = new Accumulator();
+  const energy = new Accumulator();
+  const generations: number[] = new Array(population);
+  const liveSpecies = new Set<string>();
+  let movers = 0;
+  let carnivores = 0;
+  let walled = 0;
+  let parasites = 0;
+
+  for (let index = 0; index < population; index += 1) {
+    const cell = cells[index];
+    const flagellaCount = cell.features.movement?.flagella.length ?? 0;
+    const wallLevel = cell.features.cellWall?.level ?? 0;
+    baseSize.add(cell.baseSize);
+    buoyancy.add(cell.buoyancy);
+    flagella.add(flagellaCount);
+    wall.add(wallLevel);
+    breach.add(cell.features.lyticBreach?.level ?? 0);
+    parasite.add(cell.parasiteLevel);
+    resistance.add(cell.parasiteResistance);
+    energy.add(cell.energy);
+    generations[index] = cell.generation;
+    liveSpecies.add(cell.speciesId);
+    if (flagellaCount > 0) movers += 1;
+    if (cell.features.carnivorous) carnivores += 1;
+    if (wallLevel > 0) walled += 1;
+    if (cell.parasiteLevel > 0) parasites += 1;
+  }
+
+  generations.sort((a, b) => a - b);
+  const generationMedian =
+    population === 0
+      ? 0
+      : population % 2 === 1
+        ? generations[(population - 1) / 2]
+        : (generations[population / 2 - 1] + generations[population / 2]) / 2;
+
+  let speciesExtinct = 0;
+  let speciesTotal = 0;
+  for (const species of Object.values(state.species)) {
+    speciesTotal += 1;
+    if (species.extinct) speciesExtinct += 1;
+  }
+
+  const deathsByCause = { ...(state.deathsByCause ?? {}) };
+  const attributed = sumValues(Object.values(deathsByCause) as number[]);
+  const fraction = (count: number): number => (population ? count / population : 0);
+  let depositsTotal = 0;
+  for (const deposit of state.depositCells) depositsTotal += deposit.amount;
+
+  return {
+    tick: state.elapsedTicks,
+    population,
+    speciesAlive: liveSpecies.size,
+    speciesExtinct,
+    speciesTotal,
+    births: state.counters.births,
+    divisions: Math.floor(state.counters.births / 2),
+    deaths: state.counters.deaths,
+    deathsByCause,
+    deathsUnattributed: Math.max(0, state.counters.deaths - attributed),
+    baseSize: baseSize.result(),
+    buoyancy: buoyancy.result(),
+    flagellaCount: flagella.result(),
+    movementFraction: fraction(movers),
+    carnivoryFraction: fraction(carnivores),
+    wallLevel: wall.result(),
+    wallFraction: fraction(walled),
+    breachLevel: breach.result(),
+    parasiteLevel: parasite.result(),
+    parasiteFraction: fraction(parasites),
+    parasiteResistance: resistance.result(),
+    energy: energy.result(),
+    generationMax: population ? generations[population - 1] : 0,
+    generationMedian,
+    foodParticles: state.chemicalParticles.length,
+    foodClouds: state.foodClouds.length,
+    depositsTotal,
+    chemicalHazeEnergy: sumValues(state.chemicalHaze.energy),
+    predationEvents: state.counters.predationEvents,
+    evolutionaryJumpEvents: state.counters.evolutionaryJumpEvents
+  };
+}

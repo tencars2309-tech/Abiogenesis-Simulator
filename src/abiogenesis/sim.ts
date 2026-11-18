@@ -62,6 +62,7 @@ import type {
   HabitatZone,
   HabitatZoneKind,
   Protocell,
+  ProtocellDeathCause,
   ProtocellMorphology,
   SpeciesId,
   SpeciesRecord,
@@ -2423,7 +2424,7 @@ export class AbiogenesisSim {
       const isCarnivore = Boolean(cell.features.carnivorous);
       cell.energy -= this.cellMetabolicCost(cell) * dt;
       if (cell.energy <= 0) {
-        this.recordCellDeath(cell.id, deadIds);
+        this.recordCellDeath(cell.id, deadIds, "starvation");
         continue;
       }
 
@@ -2447,7 +2448,7 @@ export class AbiogenesisSim {
         this.settings.movementMinImpulseCost
       );
       if (cell.energy <= 0) {
-        this.recordCellDeath(cell.id, deadIds);
+        this.recordCellDeath(cell.id, deadIds, "movementCost");
         continue;
       }
       const movementSlip = clamp(((cell.features.movement?.impulseFlash ?? 0) - 0.45) / 0.55, 0, 1);
@@ -2462,7 +2463,7 @@ export class AbiogenesisSim {
       let touchingSubstrate = false;
       const offscreenMargin = Math.max(32, collisionRadius * 3);
       if (cell.x < -offscreenMargin || cell.x > width + offscreenMargin || cell.y < -offscreenMargin) {
-        this.recordCellDeath(cell.id, deadIds);
+        this.recordCellDeath(cell.id, deadIds, "driftedOff");
         continue;
       }
 
@@ -2487,8 +2488,10 @@ export class AbiogenesisSim {
 
       // Failed attacks and other interactions can exhaust a cell. It must not
       // continue into visual growth or division after dying during the tick.
+      // Only carnivores can lose energy here (attack / failed-attack costs);
+      // feeding and parasitism only add energy. recordCellDeath is idempotent.
       if (deadIds.has(cell.id) || cell.energy <= 0) {
-        this.recordCellDeath(cell.id, deadIds);
+        this.recordCellDeath(cell.id, deadIds, "predatorExhaustion");
         continue;
       }
 
@@ -2516,10 +2519,18 @@ export class AbiogenesisSim {
     }
   }
 
-  private recordCellDeath(cellId: number, deadIds: Set<number>): boolean {
+  /**
+   * The single place a protocell death is counted. Every removal path in
+   * updateProtocells goes through here exactly once per cell (deadIds guards
+   * repeats). Parent retirement on division is not a death, and the lab's
+   * clearProtocells command is deliberately not counted.
+   */
+  private recordCellDeath(cellId: number, deadIds: Set<number>, cause: ProtocellDeathCause): boolean {
     if (deadIds.has(cellId)) return false;
     deadIds.add(cellId);
     this.state.counters.deaths += 1;
+    const byCause = this.state.deathsByCause ?? (this.state.deathsByCause = {});
+    byCause[cause] = (byCause[cause] ?? 0) + 1;
     return true;
   }
 
@@ -2608,7 +2619,7 @@ export class AbiogenesisSim {
     predator.foodEatenSinceDivision += 1;
     predator.foodCount = predator.foodEatenSinceDivision;
     updateVisualGrowthSize(predator, this.settings);
-    this.recordCellDeath(prey.id, deadIds);
+    this.recordCellDeath(prey.id, deadIds, "predation");
     this.state.counters.predationEvents += 1;
   }
 
@@ -3253,6 +3264,7 @@ function createInitialState(
       featureGainEvents: 0,
       featureLossEvents: 0
     },
+    deathsByCause: {},
     vents,
     foodEmitters: createDefaultFoodEmitters(settings, vents),
     bottomSeeps: createDefaultBottomSeeps(settings),
@@ -3438,6 +3450,7 @@ function normalizeLoadedState(
     settings,
     stats: normalizeLoadedStats(raw.stats, base.stats),
     counters: normalizeLoadedCounters(raw.counters, base.counters),
+    deathsByCause: normalizeLoadedDeathsByCause(raw.deathsByCause),
     vents: Array.isArray(raw.vents) ? raw.vents.map((vent, index) => normalizeVent(vent, base.vents[index] ?? base.vents[0])) : base.vents,
     foodEmitters: Array.isArray(raw.foodEmitters)
       ? raw.foodEmitters.map((emitter) => normalizeFoodEmitter(emitter)).filter((emitter): emitter is FoodEmitter => Boolean(emitter))
@@ -3533,6 +3546,20 @@ function normalizeLoadedCounters(input: unknown, fallback: AbiogenesisCounters):
     mutable[key] = Math.floor(finiteNumber(raw[key], defaultValue, minimum, Number.MAX_SAFE_INTEGER));
   }
   return next;
+}
+
+const PROTOCELL_DEATH_CAUSES: readonly ProtocellDeathCause[] = ["starvation", "movementCost", "predatorExhaustion", "predation", "driftedOff"];
+
+// Saves from before the per-cause breakdown existed load with an empty record;
+// their earlier deaths simply stay unattributed.
+function normalizeLoadedDeathsByCause(input: unknown): NonNullable<AbiogenesisState["deathsByCause"]> {
+  const raw = isRecord(input) && !Array.isArray(input) ? input : {};
+  const deathsByCause: NonNullable<AbiogenesisState["deathsByCause"]> = {};
+  for (const cause of PROTOCELL_DEATH_CAUSES) {
+    const value = Math.floor(finiteNumber(raw[cause], 0, 0, Number.MAX_SAFE_INTEGER));
+    if (value > 0) deathsByCause[cause] = value;
+  }
+  return deathsByCause;
 }
 
 function normalizeLoadedSpecies(input: unknown): Record<SpeciesId, SpeciesRecord> {

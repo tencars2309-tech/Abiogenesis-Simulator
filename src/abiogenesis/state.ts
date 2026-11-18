@@ -474,6 +474,17 @@ export type UpgradeParticle = {
   claimed: boolean;
 };
 
+/**
+ * Why a protocell left the world. Division is not a death: the parent is
+ * retired and replaced by two daughters (`births` counts both daughters).
+ * - starvation: metabolic upkeep took energy to zero
+ * - movementCost: a flagellar impulse spent the last of the energy
+ * - predatorExhaustion: a carnivore's attack / failed-attack cost exhausted it
+ * - predation: eaten by a carnivore
+ * - driftedOff: carried past the left, right or top edge of the world
+ */
+export type ProtocellDeathCause = "starvation" | "movementCost" | "predatorExhaustion" | "predation" | "driftedOff";
+
 export type AbiogenesisCounters = {
   nextProtocellId: number;
   nextProtocellLineageId: number;
@@ -512,6 +523,12 @@ export type AbiogenesisState = {
   settings: AbiogenesisSettings;
   stats: AbiogenesisStats;
   counters: AbiogenesisCounters;
+  /**
+   * Per-cause breakdown of `counters.deaths` (kept beside the counters because
+   * every counter is a plain integer). Its values sum to `counters.deaths` for
+   * worlds started after it existed; older saves load with `{}`.
+   */
+  deathsByCause?: Partial<Record<ProtocellDeathCause, number>>;
   vents: Vent[];
   foodEmitters: FoodEmitter[];
   bottomSeeps: BottomSeepEmitter[];
