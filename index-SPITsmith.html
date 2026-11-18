@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Abiogenesis</title>
+    <style>
+      #abiogenesisBoot {
+        position: fixed;
+        inset: 0;
+        z-index: 2147483647;
+        display: grid;
+        place-items: center;
+        box-sizing: border-box;
+        padding: 28px;
+        color: #d8f3f5;
+        background:
+          radial-gradient(circle at 50% 72%, rgba(21, 113, 116, 0.28), transparent 42%),
+          linear-gradient(180deg, #0a2631, #031117 72%);
+        font: 500 16px/1.5 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        text-align: center;
+      }
+      #abiogenesisBoot[hidden] { display: none; }
+      #abiogenesisBoot strong { display: block; margin-bottom: 8px; color: #f0fbf8; font-size: 20px; }
+      #abiogenesisBoot span { display: block; max-width: 320px; color: rgba(216, 243, 245, 0.72); }
+      #abiogenesisBoot button {
+        margin-top: 18px;
+        padding: 10px 16px;
+        border: 1px solid rgba(150, 235, 222, 0.42);
+        border-radius: 999px;
+        color: #eafff9;
+        background: rgba(18, 86, 88, 0.62);
+        font: inherit;
+      }
+    </style>
+    <script>
+      (() => {
+        const retryStorageKey = "abiogenesis.phone_preview_boot_retries";
+        let ready = false;
+        let recovering = false;
+        let retryTimer = 0;
+
+        const bootElement = () => document.getElementById("abiogenesisBoot");
+        const showBoot = (title, detail, allowManualRetry = false) => {
+          const boot = bootElement();
+          if (!boot) return;
+          boot.hidden = false;
+          const titleElement = boot.querySelector("strong");
+          const detailElement = boot.querySelector("span");
+          const button = boot.querySelector("button");
+          if (titleElement) titleElement.textContent = title;
+          if (detailElement) detailElement.textContent = detail;
+          if (button) button.hidden = !allowManualRetry;
+        };
+
+        const retryRecord = () => {
+          try {
+            const parsed = JSON.parse(sessionStorage.getItem(retryStorageKey) || "null");
+            if (!parsed || Date.now() - Number(parsed.at) > 60_000) return { count: 0, at: Date.now() };
+            return { count: Number(parsed.count) || 0, at: Number(parsed.at) || Date.now() };
+          } catch {
+            return { count: 0, at: Date.now() };
+          }
+        };
+
+        const reloadAfterRecovery = () => {
+          const record = retryRecord();
+          if (record.count >= 3) {
+            showBoot(
+              "The preview is connected",
+              "The app still could not finish starting. Ask Codex to check the preview, then tap Retry.",
+              true
+            );
+            return;
+          }
+          try {
+            sessionStorage.setItem(retryStorageKey, JSON.stringify({ count: record.count + 1, at: record.at }));
+          } catch {
+            // Session storage is best-effort.
+          }
+          showBoot("Connection restored", "Reloading the simulator...");
+          window.setTimeout(() => window.location.reload(), 350);
+        };
+
+        const pollForRecovery = async () => {
+          if (ready) return;
+          try {
+            const response = await fetch("/__phone-preview/health", {
+              cache: "no-store",
+              credentials: "same-origin"
+            });
+            const contentType = response.headers.get("content-type") || "";
+            if (response.ok && contentType.includes("application/json")) {
+              const health = await response.json();
+              if (health && health.mode === "abiogenesis-phone-preview") {
+                reloadAfterRecovery();
+                return;
+              }
+            }
+            if (response.ok && !contentType.includes("application/json")) {
+              const boot = bootElement();
+              if (boot) boot.hidden = true;
+              recovering = false;
+              return;
+            }
+          } catch {
+            // The tunnel is still reconnecting.
+          }
+          showBoot("Reconnecting to your simulator", "The secure preview tunnel was interrupted. This page will recover automatically.");
+          retryTimer = window.setTimeout(pollForRecovery, 1_500);
+        };
+
+        const beginRecovery = () => {
+          if (ready || recovering) return;
+          recovering = true;
+          showBoot("Reconnecting to your simulator", "Waiting for the secure preview tunnel...");
+          void pollForRecovery();
+        };
+
+        window.__abiogenesisMarkReady = () => {
+          ready = true;
+          window.clearTimeout(retryTimer);
+          try {
+            sessionStorage.removeItem(retryStorageKey);
+          } catch {
+            // Session storage is best-effort.
+          }
+          bootElement()?.remove();
+        };
+
+        window.addEventListener("error", (event) => {
+          const target = event.target;
+          if (!ready && (target instanceof HTMLScriptElement || target instanceof HTMLLinkElement)) beginRecovery();
+        }, true);
+        window.addEventListener("unhandledrejection", () => {
+          if (!ready) beginRecovery();
+        });
+        window.setTimeout(() => {
+          if (!ready) beginRecovery();
+        }, 12_000);
+      })();
+    </script>
+    <link rel="stylesheet" href="/src/styles.css">
+    <script type="module" src="/src/main.ts"></script>
+  </head>
+  <body>
+    <div id="abiogenesisBoot" hidden role="status" aria-live="polite">
+      <div>
+        <strong>Loading Abiogenesis</strong>
+        <span>Connecting to the simulator...</span>
+        <button type="button" hidden onclick="window.location.reload()">Retry</button>
+      </div>
+    </div>
+    <canvas id="world" aria-label="Abiogenesis hydrothermal observation tank"></canvas>
+
+    <button id="cornerToggle" class="corner-toggle" type="button" aria-label="Show interface">+</button>
+
+    <aside id="labPanel" class="lab-panel" aria-label="Abiogenesis lab controls">
+      <header class="panel-header">
+        <div>
+          <p class="eyebrow">Abiogenesis</p>
+          <h1>Vent observation tank</h1>
+        </div>
+        <button id="collapsePanel" class="small-button" type="button" aria-label="Collapse panel">-</button>
+      </header>
+
+      <section class="save-panel" aria-label="Save games">
+        <div class="section-title">
+          <h2>Save Games</h2>
+          <span id="saveGameStatus">ready</span>
+        </div>
+        <div class="save-create-row">
+          <input id="saveGameName" type="text" maxlength="80" autocomplete="off" placeholder="Save name">
+          <button id="createSaveGame" type="button">Save</button>
+          <button id="refreshSaveGames" class="refresh-save-button" type="button">Refresh</button>
+        </div>
+        <div id="saveGameList" class="save-game-list" aria-live="polite"></div>
+      </section>
+
+      <section class="stats" aria-label="Simulation stats">
+        <div>
+          <span>Protocells</span>
+          <strong id="population">0</strong>
+        </div>
+        <div>
+          <span>Active food</span>
+          <strong id="lineages">0</strong>
+        </div>
+        <div>
+          <span>Settled food</span>
+          <strong id="generation">0</strong>
+        </div>
+        <div>
+          <span>Deposit</span>
+          <strong id="births">0</strong>
+        </div>
+        <div>
+          <span>Splits</span>
+          <strong id="deaths">0</strong>
+        </div>
+        <div>
+          <span>Total food</span>
+          <strong id="dominant">none</strong>
+        </div>
+        <div>
+          <span>Cell deaths</span>
+          <strong id="cellDeaths">0</strong>
+        </div>
+        <div>
+          <span>Cell energy</span>
+          <strong id="cellEnergy">0 avg</strong>
+        </div>
+        <div>
+          <span>Mut rates</span>
+          <strong id="mutationRates">J 0.8% / B 18%</strong>
+        </div>
+        <div>
+          <span>Buoyancy</span>
+          <strong id="buoyancyStat">-</strong>
+        </div>
+        <div>
+          <span>Sink rate</span>
+          <strong id="sinkRateStat">-</strong>
+        </div>
+        <div>
+          <span>Movement</span>
+          <strong id="movementStat">0 (0%)</strong>
+        </div>
+        <div>
+          <span>Move force</span>
+          <strong id="movementForce">-</strong>
+        </div>
+        <div>
+          <span>Move interval</span>
+          <strong id="movementInterval">-</strong>
+        </div>
+        <div>
+          <span>Floaty food</span>
+          <strong id="floatyFoodStat">0</strong>
+        </div>
+        <div>
+          <span>Dense food</span>
+          <strong id="denseFoodStat">0</strong>
+        </div>
+        <div>
+          <span>Flagella</span>
+          <strong id="flagellaStat">-</strong>
+        </div>
+        <div>
+          <span>Carnivory</span>
+          <strong id="carnivoryStat">0 (0%)</strong>
+        </div>
+        <div>
+          <span>Predation</span>
+          <strong id="predationStat">0</strong>
+        </div>
+        <div>
+          <span>Jumps</span>
+          <strong id="jumpStat">0 / +0 -0</strong>
+        </div>
+        <div class="event-stat">
+          <span>Chemistry</span>
+          <strong id="eventName">calm</strong>
+        </div>
+      </section>
+
+      <section class="genome-panel" aria-label="Creature tendency sliders">
+        <div class="section-title">
+          <h2>Creature tendencies</h2>
+          <span id="genomeSummary">balanced</span>
+        </div>
+        <div id="genomeControls" class="genome-controls"></div>
+      </section>
+
+      <section class="actions" aria-label="Simulation actions">
+        <button id="releaseOne" type="button">Seed 1 Protocell</button>
+        <button id="releaseHundred" type="button">Seed 5 Protocells</button>
+        <button id="feedTank" type="button">Pulse Vents</button>
+        <button id="seedCarnivory" type="button">Seed Carnivory</button>
+        <button id="volcanicEvent" type="button">Volcanic Event</button>
+        <button id="saveSimulation" type="button">Save Snapshot</button>
+        <button id="loadSimulation" type="button">Load Snapshot</button>
+        <button id="resetSimulation" type="button">Reset Simulation</button>
+        <button id="randomizeGenome" type="button">Show Flow Debug</button>
+        <button id="mutatePopulation" type="button">Hide Chemical Particles</button>
+        <button id="clearWorld" type="button">Clear Protocells</button>
+        <button id="resetWorld" type="button">Clear Food</button>
+        <button id="toggleUi" type="button">Toggle UI</button>
+        <button id="pausePlay" type="button">Pause</button>
+        <button id="wallpaperMode" class="primary-action" type="button">Launch Wallpaper Mode</button>
+      </section>
+    </aside>
+
+    <button id="showPanel" class="show-panel" type="button">Lab</button>
+
+    <div id="ambientHud" class="ambient-hud" aria-hidden="true">
+      <span id="ambientPopulation">0 protocells</span>
+      <span id="ambientEvent">0 food units</span>
+    </div>
+
+    <div id="deepTimeClock" class="deep-time-clock" aria-label="Deep time clock">
+      <span>EARLY LIFE SIMULATION</span>
+      <strong id="deepTimeValue">3.50 Ga before present</strong>
+      <em id="deepTimeRate">+1.0 Myr / min</em>
+    </div>
+
+    <div id="wallpaperHud" class="wallpaper-hud" aria-hidden="true">
+      <span id="wallpaperHudTicks">tick 0</span>
+      <span id="wallpaperHudPopulation">0 cells</span>
+      <span id="wallpaperHudSpecies">0 species</span>
+      <span id="wallpaperHudRuntime">00:00:00</span>
+    </div>
+  </body>
+</html>

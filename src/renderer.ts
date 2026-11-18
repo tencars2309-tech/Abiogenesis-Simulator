@@ -47,7 +47,10 @@ import type {
 import { DEEP_SEA_VENT_VISUALS, type EnergyFissureSpec } from "./variants/deepSeaVentVisuals/environment";
 import {
   BASIN_VENT_MAP_ENVIRONMENT,
+  CAVERN_VENT_MAP_ENVIRONMENT,
+  ECOLOGY_VENT_MAP_ENVIRONMENT,
   IMAGE_BACKGROUND_ENVIRONMENT,
+  STRATA_VENT_MAP_ENVIRONMENT,
   type ImageBackgroundEnvironmentDefinition
 } from "./variants/imageBackgroundEnvironment/environment";
 
@@ -221,6 +224,7 @@ type SnapshotRenderOptions = {
   debugEntityMarkers?: boolean;
   useLiveReferences?: boolean;
   lowPowerMode?: boolean;
+  simpleEntityMode?: boolean;
 };
 
 type SnapshotHabitatSample = {
@@ -356,6 +360,7 @@ export class Renderer {
   private hoveredProtocellId: number | null = null;
   private pinnedProtocellId: number | null = null;
   private pinnedSnapshot: CellSnapshot | null = null;
+  private simpleEntityRenderMode = false;
 
   constructor(private canvas: HTMLCanvasElement, private rendererOptions: RendererOptions = {}) {
     const ctx = canvas.getContext("2d", { alpha: false });
@@ -368,14 +373,30 @@ export class Renderer {
   resize(): void {
     this.dpr = Math.min(window.devicePixelRatio || 1, 2);
     const rect = this.canvas.getBoundingClientRect();
-    const clientWidth = Math.round(rect.width || this.canvas.clientWidth || window.innerWidth);
-    const clientHeight = Math.round(rect.height || this.canvas.clientHeight || window.innerHeight);
+    const measuredWidth = Math.round(rect.width || this.canvas.clientWidth || 0);
+    const measuredHeight = Math.round(rect.height || this.canvas.clientHeight || 0);
+    const viewportWidth = Math.max(1, Math.round(window.innerWidth || measuredWidth || 1));
+    const viewportHeight = Math.max(1, Math.round(window.innerHeight || measuredHeight || 1));
+    const isWorldCanvas = this.canvas.id === "world";
+    const forceLandscape = isWorldCanvas && document.body.classList.contains("phone-landscape-mode") && viewportHeight > viewportWidth;
+    const useViewportSize = this.canvas.id === "world" && (measuredWidth < 32 || measuredHeight < 32);
+    const clientWidth = forceLandscape ? viewportHeight : useViewportSize ? viewportWidth : measuredWidth || viewportWidth;
+    const clientHeight = forceLandscape ? viewportWidth : useViewportSize ? viewportHeight : measuredHeight || viewportHeight;
     this.width = Math.max(1, clientWidth);
     this.height = Math.max(1, clientHeight);
     this.canvas.width = Math.round(this.width * this.dpr);
     this.canvas.height = Math.round(this.height * this.dpr);
-    this.canvas.style.width = `${this.width}px`;
-    this.canvas.style.height = `${this.height}px`;
+    if (isWorldCanvas && forceLandscape) {
+      this.canvas.style.width = `${viewportHeight}px`;
+      this.canvas.style.height = `${viewportWidth}px`;
+      this.canvas.style.transformOrigin = "top left";
+      this.canvas.style.transform = "rotate(90deg) translateY(-100%)";
+    } else {
+      this.canvas.style.width = isWorldCanvas ? "100vw" : `${this.width}px`;
+      this.canvas.style.height = isWorldCanvas ? "100vh" : `${this.height}px`;
+      this.canvas.style.transformOrigin = "";
+      this.canvas.style.transform = "";
+    }
     this.resetRenderState();
     this.ctx.clearRect(0, 0, this.width, this.height);
     this.tileWidth = this.width / GRID_WIDTH;
@@ -556,6 +577,8 @@ export class Renderer {
     this.beginFrame();
     const frame = Math.round(snapshot.time ?? this.flowFrame);
     const lowPowerMode = Boolean(options.lowPowerMode);
+    const previousSimpleEntityRenderMode = this.simpleEntityRenderMode;
+    this.simpleEntityRenderMode = Boolean(options.simpleEntityMode);
     this.flowFrame = frame;
     this.snapshotSpecies = snapshot.species ?? {};
     this.snapshotDominantSpeciesId = snapshot.dominantSpeciesId;
@@ -569,44 +592,52 @@ export class Renderer {
     this.inspectionChemicalParticles = snapshot.foodParticles as unknown as ChemicalParticle[];
     this.inspectionDepositCells = snapshot.deposits as unknown as DepositCell[];
     this.inspectionFlowField = snapshot.flowField ? (snapshot.flowField as unknown as FlowField) : null;
-    this.withSnapshotDrawState(snapshot, options, () => {
-      if (this.isImageBackgroundEnvironment()) {
-        this.renderImageBackgroundSnapshot(frame, options);
-        return;
-      }
+    try {
+      this.withSnapshotDrawState(snapshot, options, () => {
+        if (this.isImageBackgroundEnvironment()) {
+          this.renderImageBackgroundSnapshot(frame, options);
+          return;
+        }
 
-      this.drawTankBackground(frame);
-      if (!lowPowerMode) {
-        this.drawLightRays(frame);
-        this.drawCurrentLines(frame);
-        this.drawSuspendedParticles(frame);
-        this.drawVentPlumes(frame);
-      }
-      if (!this.isImageBackgroundEnvironment()) this.drawBottomTerrain(frame);
-      if (this.isEnvironmentVariant("deepSeaVentVisuals")) this.drawDeepSeaEnergyFissures(frame);
-      if (!this.isImageBackgroundEnvironment()) this.drawHabitatHints(frame);
-      if (!lowPowerMode && (this.isEnvironmentVariant("deepSeaVentVisuals") || this.isImageBackgroundEnvironment())) this.drawDeepSeaVentColumns(frame);
-      if (!this.isImageBackgroundEnvironment()) this.drawVentField(frame);
-      if (!lowPowerMode) this.drawChemicalHaze(frame);
-      this.drawFoodEmitters(frame);
-      this.drawBottomSeeps(frame);
-      this.drawVentSpew(frame);
-      this.drawFoodDeposits(frame);
-      this.drawFoodClouds(frame);
-      this.drawChemicalParticles(frame);
-      this.drawUpgradeParticles(frame);
-      this.drawProtocells(frame);
-      if (options.debugEntityMarkers) this.drawSnapshotDebugEntityMarkers();
-      if (options.drawInteractiveOverlays) {
-        this.drawSpyglassHighlights();
-        this.drawMagnifier(frame);
-      }
-      this.drawFlowDebug();
-      if (!lowPowerMode) {
-        this.drawGlassOverlay(frame);
-        this.drawObservationVignette();
-      }
-    });
+        this.drawTankBackground(frame);
+        if (!lowPowerMode) {
+          this.drawLightRays(frame);
+          this.drawCurrentLines(frame);
+          this.drawSuspendedParticles(frame);
+          this.drawVentPlumes(frame);
+        }
+        if (!this.isImageBackgroundEnvironment()) this.drawBottomTerrain(frame);
+        if (this.isEnvironmentVariant("deepSeaVentVisuals") && !this.simpleEntityRenderMode) this.drawDeepSeaEnergyFissures(frame);
+        if (!this.isImageBackgroundEnvironment() && !this.simpleEntityRenderMode) this.drawHabitatHints(frame);
+        if (!lowPowerMode && (this.isEnvironmentVariant("deepSeaVentVisuals") || this.isImageBackgroundEnvironment())) this.drawDeepSeaVentColumns(frame);
+        if (!this.isImageBackgroundEnvironment()) this.drawVentField(frame);
+        if (!lowPowerMode) this.drawChemicalHaze(frame);
+        if (!this.simpleEntityRenderMode) {
+          this.drawFoodEmitters(frame);
+          this.drawBottomSeeps(frame);
+          this.drawVentSpew(frame);
+          this.drawFoodDeposits(frame);
+          this.drawFoodClouds(frame);
+          this.drawChemicalParticles(frame);
+          this.drawUpgradeParticles(frame);
+        } else {
+          this.drawChemicalParticles(frame);
+        }
+        this.drawProtocells(frame);
+        if (options.debugEntityMarkers) this.drawSnapshotDebugEntityMarkers();
+        if (options.drawInteractiveOverlays) {
+          this.drawSpyglassHighlights();
+          this.drawMagnifier(frame);
+        }
+        this.drawFlowDebug();
+        if (!lowPowerMode) {
+          this.drawGlassOverlay(frame);
+          this.drawObservationVignette();
+        }
+      });
+    } finally {
+      this.simpleEntityRenderMode = previousSimpleEntityRenderMode;
+    }
   }
 
   private renderImageBackgroundSnapshot(frame: number, options: SnapshotRenderOptions): void {
@@ -615,10 +646,12 @@ export class Renderer {
     this.resetRenderState();
     this.drawChemicalParticles(frame);
     this.resetRenderState();
-    this.drawFoodDeposits(frame);
-    this.resetRenderState();
-    this.drawUpgradeParticles(frame);
-    this.resetRenderState();
+    if (!this.simpleEntityRenderMode) {
+      this.drawFoodDeposits(frame);
+      this.resetRenderState();
+      this.drawUpgradeParticles(frame);
+      this.resetRenderState();
+    }
     this.drawProtocells(frame);
     if (ENABLE_IMAGE_BACKGROUND_ANCHOR_DEBUG) {
       this.resetRenderState();
@@ -748,6 +781,10 @@ export class Renderer {
     try {
       const entityScale = this.clamp(options.entityScale ?? 1, 0.25, 8);
       const useLiveReferences = Boolean(options.useLiveReferences) && entityScale === 1;
+      const sourceWidth = Math.max(1, snapshot.settings?.worldWidth ?? this.width);
+      const sourceHeight = Math.max(1, snapshot.settings?.worldHeight ?? this.height);
+      const coordinateScaleX = this.width / sourceWidth;
+      const coordinateScaleY = this.height / sourceHeight;
 
       if (useLiveReferences) {
         this.vents = snapshot.vents as unknown as FlowVent[];
@@ -757,11 +794,17 @@ export class Renderer {
         this.upgradeParticles = snapshot.upgradeParticles as unknown as UpgradeParticle[];
         if (snapshot.flowField) this.flowField = snapshot.flowField as unknown as FlowField;
       } else {
-        this.vents = snapshot.vents.map((vent) => this.cloneSnapshotVentForDraw(vent));
-        this.chemicalParticles = snapshot.foodParticles.map((particle) => this.cloneSnapshotChemicalParticleForDraw(particle, entityScale));
+        this.vents = snapshot.vents.map((vent) => this.cloneSnapshotVentForDraw(vent, sourceWidth, coordinateScaleY));
+        this.chemicalParticles = snapshot.foodParticles.map((particle) =>
+          this.cloneSnapshotChemicalParticleForDraw(particle, entityScale, coordinateScaleX, coordinateScaleY)
+        );
         this.depositCells = snapshot.deposits.map((deposit) => this.cloneSnapshotDepositForDraw(deposit));
-        this.protocells = snapshot.protocells.map((protocell) => this.cloneSnapshotProtocellForDraw(protocell, entityScale));
-        this.upgradeParticles = snapshot.upgradeParticles.map((upgrade) => this.cloneSnapshotUpgradeParticleForDraw(upgrade, entityScale));
+        this.protocells = snapshot.protocells.map((protocell) =>
+          this.cloneSnapshotProtocellForDraw(protocell, entityScale, coordinateScaleX, coordinateScaleY)
+        );
+        this.upgradeParticles = snapshot.upgradeParticles.map((upgrade) =>
+          this.cloneSnapshotUpgradeParticleForDraw(upgrade, entityScale, coordinateScaleX, coordinateScaleY)
+        );
         if (snapshot.flowField) this.flowField = this.cloneSnapshotFlowFieldForDraw(snapshot.flowField);
       }
       draw();
@@ -776,12 +819,12 @@ export class Renderer {
     }
   }
 
-  private cloneSnapshotVentForDraw(vent: SnapshotVent): FlowVent {
+  private cloneSnapshotVentForDraw(vent: SnapshotVent, sourceWidth: number, coordinateScaleY: number): FlowVent {
     return {
       id: vent.id,
-      x: this.clamp(vent.x / Math.max(1, this.width), 0, 1),
-      y: this.clamp(vent.y / Math.max(1, this.height), 0, 1),
-      radius: this.clamp(vent.radius / Math.max(1, this.width), 0.001, 0.2),
+      x: this.clamp(vent.x / Math.max(1, sourceWidth), 0, 1),
+      y: this.clamp((vent.y * coordinateScaleY) / Math.max(1, this.height), 0, 1),
+      radius: this.clamp(vent.radius / Math.max(1, sourceWidth), 0.001, 0.2),
       activity: vent.activity,
       targetActivity: vent.targetActivity,
       pulseTimer: vent.pulseTimer,
@@ -799,11 +842,16 @@ export class Renderer {
     };
   }
 
-  private cloneSnapshotChemicalParticleForDraw(particle: SnapshotChemicalParticle, entityScale: number): ChemicalParticle {
+  private cloneSnapshotChemicalParticleForDraw(
+    particle: SnapshotChemicalParticle,
+    entityScale: number,
+    coordinateScaleX: number,
+    coordinateScaleY: number
+  ): ChemicalParticle {
     return {
       id: particle.id,
-      x: particle.x,
-      y: particle.y,
+      x: particle.x * coordinateScaleX,
+      y: particle.y * coordinateScaleY,
       vx: particle.vx,
       vy: particle.vy,
       age: particle.age,
@@ -821,13 +869,18 @@ export class Renderer {
     return { amount: deposit.amount };
   }
 
-  private cloneSnapshotProtocellForDraw(protocell: SnapshotProtocell, entityScale: number): Protocell {
+  private cloneSnapshotProtocellForDraw(
+    protocell: SnapshotProtocell,
+    entityScale: number,
+    coordinateScaleX: number,
+    coordinateScaleY: number
+  ): Protocell {
     const scaledSize = protocell.size * entityScale;
     const scaledBaseSize = protocell.baseSize * entityScale;
     return {
       id: protocell.id,
-      x: protocell.x,
-      y: protocell.y,
+      x: protocell.x * coordinateScaleX,
+      y: protocell.y * coordinateScaleY,
       vx: protocell.vx,
       vy: protocell.vy,
       orientation: this.wrapAngle(Number.isFinite(protocell.orientation) ? protocell.orientation : protocell.features.movement?.headingOffset ?? 0),
@@ -887,11 +940,16 @@ export class Renderer {
     };
   }
 
-  private cloneSnapshotUpgradeParticleForDraw(upgrade: SnapshotUpgradeParticle, entityScale: number): UpgradeParticle {
+  private cloneSnapshotUpgradeParticleForDraw(
+    upgrade: SnapshotUpgradeParticle,
+    entityScale: number,
+    coordinateScaleX: number,
+    coordinateScaleY: number
+  ): UpgradeParticle {
     return {
       id: upgrade.id,
-      x: upgrade.x,
-      y: upgrade.y,
+      x: upgrade.x * coordinateScaleX,
+      y: upgrade.y * coordinateScaleY,
       vx: upgrade.vx,
       vy: upgrade.vy,
       type: upgrade.type,
@@ -1388,7 +1446,7 @@ export class Renderer {
   }
 
   setDetailedProtocellRenderLimit(value: number): void {
-    this.detailedProtocellRenderLimit = Math.round(this.clamp(value, 100, 20_000));
+    this.detailedProtocellRenderLimit = Math.round(this.clamp(value, 0, 20_000));
     if (this.simpleProtocellRenderLimit < this.detailedProtocellRenderLimit) {
       this.simpleProtocellRenderLimit = this.detailedProtocellRenderLimit;
     }
@@ -1396,6 +1454,13 @@ export class Renderer {
 
   setSimpleProtocellRenderLimit(value: number): void {
     this.simpleProtocellRenderLimit = Math.round(this.clamp(value, this.detailedProtocellRenderLimit, 150_000));
+  }
+
+  getRenderLimits(): { detailedRenderLimit: number; simpleRenderLimit: number } {
+    return {
+      detailedRenderLimit: this.detailedProtocellRenderLimit,
+      simpleRenderLimit: this.simpleProtocellRenderLimit
+    };
   }
 
   toggleMagnifier(): boolean {
@@ -4133,11 +4198,12 @@ export class Renderer {
       image && image.naturalWidth > 0 && image.naturalHeight > 0
         ? image.naturalWidth / image.naturalHeight
         : environment.backgroundImageAspectRatio;
+    const fitMode = environment.backgroundImageFitMode ?? "contain";
     const canvasRatio = this.width / Math.max(1, this.height);
     let width = this.width;
     let height = this.height;
 
-    if (canvasRatio > imageRatio) {
+    if (fitMode === "cover" ? canvasRatio <= imageRatio : canvasRatio > imageRatio) {
       height = this.height * scale;
       width = height * imageRatio;
     } else {
@@ -4219,7 +4285,9 @@ export class Renderer {
             ? "#d7ff87"
             : anchor.kind === "fissureHotspot"
               ? "#93ff67"
-              : "#9bdcff";
+              : anchor.kind === "subfloorStream"
+                ? "#37f5ff"
+                : "#9bdcff";
       this.ctx.fillStyle = color;
       this.ctx.strokeStyle = color;
       this.ctx.globalAlpha = 0.88;
@@ -4495,7 +4563,10 @@ export class Renderer {
     return (
       this.snapshotSettings?.environmentVariant === "imageBackground" ||
       this.snapshotSettings?.environmentVariant === "deepSeaVentVisuals" ||
-      this.snapshotSettings?.environmentVariant === "basinVentMap"
+      this.snapshotSettings?.environmentVariant === "basinVentMap" ||
+      this.snapshotSettings?.environmentVariant === "ecologyVentMap" ||
+      this.snapshotSettings?.environmentVariant === "cavernVentMap" ||
+      this.snapshotSettings?.environmentVariant === "strataVentMap"
     );
   }
 
@@ -4518,7 +4589,11 @@ export class Renderer {
   }
 
   private activeImageEnvironment(): ImageBackgroundEnvironmentDefinition {
-    return this.snapshotSettings?.environmentVariant === "basinVentMap" ? BASIN_VENT_MAP_ENVIRONMENT : IMAGE_BACKGROUND_ENVIRONMENT;
+    if (this.snapshotSettings?.environmentVariant === "basinVentMap") return BASIN_VENT_MAP_ENVIRONMENT;
+    if (this.snapshotSettings?.environmentVariant === "ecologyVentMap") return ECOLOGY_VENT_MAP_ENVIRONMENT;
+    if (this.snapshotSettings?.environmentVariant === "cavernVentMap") return CAVERN_VENT_MAP_ENVIRONMENT;
+    if (this.snapshotSettings?.environmentVariant === "strataVentMap") return STRATA_VENT_MAP_ENVIRONMENT;
+    return IMAGE_BACKGROUND_ENVIRONMENT;
   }
 
   private drawDeepSeaEnergyFissures(frame: number): void {
@@ -6034,8 +6109,8 @@ export class Renderer {
     this.ctx.save();
     this.ctx.imageSmoothingEnabled = false;
     const stride = this.foodParticleRenderStride(this.chemicalParticles.length);
-    for (const particle of this.chemicalParticles) {
-      if (stride > 1 && particle.id % stride !== 0) continue;
+    for (let index = 0; index < this.chemicalParticles.length; index += stride) {
+      const particle = this.chemicalParticles[index];
       this.ensureFoodParticleProperties(particle);
       const weight = this.foodWeightFactor(particle);
       const isDense = particle.kind === "dense";
@@ -6347,6 +6422,11 @@ export class Renderer {
   }
 
   private drawProtocells(frame: number): void {
+    if (this.simpleEntityRenderMode) {
+      this.drawSimplifiedProtocells(frame);
+      return;
+    }
+
     if (this.protocells.length > this.simpleProtocellRenderLimit) {
       this.drawDenseProtocellField(frame);
       return;
@@ -6470,6 +6550,66 @@ export class Renderer {
           0,
           Math.PI * 2
         );
+        this.ctx.fill();
+      }
+    }
+    this.ctx.restore();
+  }
+
+  private drawSimplifiedProtocells(frame: number): void {
+    if (this.protocells.length === 0) return;
+
+    this.ctx.save();
+    this.ctx.globalCompositeOperation = "screen";
+    for (const protocell of this.protocells) {
+      this.ensureProtocellShape(protocell);
+      const color = this.protocellBodyColor(protocell);
+      const energyFactor = this.protocellEnergyFactor(protocell);
+      const movement = protocell.features.movement;
+      const hasMovement = Boolean(movement);
+      const hasRhythm = Boolean(movement?.rhythmicBeating?.enabled);
+      const hasCarnivore = Boolean(protocell.features.carnivorous);
+      const hasParasite = (protocell.parasiteLevel ?? 0) > 0;
+      const wallLevel = Math.max(0, Math.floor(protocell.features.cellWall?.level ?? 0));
+      const pulse = 0.86 + Math.sin(frame * 0.035 + protocell.id * 0.77) * 0.14;
+      const radius = Math.max(5.2, protocell.size * pulse);
+      const markerColor = hasCarnivore ? "#ff5f96" : hasParasite ? "#6bff9b" : hasRhythm ? RHYTHMIC_MOVEMENT_COLOR : hasMovement ? MOVEMENT_COLOR : color;
+
+      this.ctx.globalAlpha = this.clamp(0.16 + energyFactor * 0.22, 0.14, 0.34);
+      this.ctx.fillStyle = this.rgba(markerColor, 0.9);
+      this.ctx.beginPath();
+      this.ctx.arc(protocell.x, protocell.y, radius * 2.35, 0, Math.PI * 2);
+      this.ctx.fill();
+
+      this.ctx.globalAlpha = this.clamp(0.74 + energyFactor * 0.22, 0.74, 0.96);
+      this.ctx.fillStyle = this.rgba(markerColor, hasCarnivore || hasParasite ? 0.96 : 0.84);
+      this.ctx.beginPath();
+      this.ctx.arc(protocell.x, protocell.y, radius, 0, Math.PI * 2);
+      this.ctx.fill();
+
+      this.ctx.globalAlpha = 0.86;
+      this.ctx.strokeStyle = wallLevel > 0 ? "rgba(220, 250, 255, 0.92)" : "rgba(235, 255, 250, 0.72)";
+      this.ctx.lineWidth = Math.max(1.25, radius * 0.16 + wallLevel * 0.35);
+      this.ctx.beginPath();
+      this.ctx.arc(protocell.x, protocell.y, radius * (1.1 + wallLevel * 0.05), 0, Math.PI * 2);
+      this.ctx.stroke();
+
+      if (hasMovement) {
+        const direction = this.protocellForwardAngle(protocell);
+        this.ctx.globalAlpha = 0.74;
+        this.ctx.strokeStyle = this.rgba(hasRhythm ? RHYTHMIC_MOVEMENT_COLOR : MOVEMENT_COLOR, 0.92);
+        this.ctx.lineWidth = Math.max(1.25, radius * 0.16);
+        this.ctx.beginPath();
+        this.ctx.moveTo(protocell.x, protocell.y);
+        this.ctx.lineTo(protocell.x + Math.cos(direction) * radius * 2.3, protocell.y + Math.sin(direction) * radius * 2.3);
+        this.ctx.stroke();
+      }
+
+      if (hasCarnivore) {
+        this.ctx.globalAlpha = 0.92;
+        this.ctx.fillStyle = "rgba(255, 238, 247, 0.95)";
+        this.ctx.beginPath();
+        this.ctx.arc(protocell.x + radius * 0.2, protocell.y - radius * 0.18, Math.max(1.7, radius * 0.2), 0, Math.PI * 2);
         this.ctx.fill();
       }
     }

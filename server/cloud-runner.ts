@@ -19,6 +19,9 @@ const statsLogMs = clampNumber(Number(process.env.CLOUD_STATS_LOG_MS ?? 60_000),
 const seedCells = Math.floor(clampNumber(Number(process.env.CLOUD_SEED_CELLS ?? 8), 0, 250));
 const adminToken = process.env.CLOUD_ADMIN_TOKEN ?? "";
 const startedAt = new Date();
+let autosaveIndex = 0;
+let cachedSnapshotJson = "";
+let cachedSnapshotAt = Number.NEGATIVE_INFINITY;
 
 mkdirSync(dataDir, { recursive: true });
 
@@ -32,10 +35,10 @@ sim.applyCommand({ type: "setPaused", value: false });
 if (sim.state.protocells.length === 0 && seedCells > 0) {
   sim.applyCommand({ type: "seedProtocells", count: seedCells });
 }
-
-let autosaveIndex = 0;
-let cachedSnapshotJson = "";
-let cachedSnapshotAt = Number.NEGATIVE_INFINITY;
+const startupSaveResult = saveLatest("startup");
+if (!startupSaveResult.ok) {
+  console.error("[Abiogenesis cloud] Startup save failed.", startupSaveResult.error);
+}
 
 setInterval(() => {
   try {
@@ -68,6 +71,7 @@ const server = createServer(async (request, response) => {
         autosaveMs,
         statsLogMs,
         dataDir,
+        save: saveInfo(),
         snapshot: summary()
       });
       return;
@@ -268,6 +272,23 @@ function appendStatsLog(): void {
     deaths: stats.deaths
   };
   appendFileSync(statsLogPath, `${JSON.stringify(entry)}\n`);
+}
+
+function saveInfo(): object {
+  if (!existsSync(latestSavePath)) {
+    return {
+      exists: false,
+      path: latestSavePath
+    };
+  }
+
+  const stats = statSync(latestSavePath);
+  return {
+    exists: true,
+    path: latestSavePath,
+    bytes: stats.size,
+    modifiedAt: stats.mtime.toISOString()
+  };
 }
 
 function serveStatic(pathname: string, response: ServerResponse): void {

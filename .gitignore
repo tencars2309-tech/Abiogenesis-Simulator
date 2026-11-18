@@ -5,6 +5,18 @@ server-dist/
 # Local runtime data
 cloud-data-test/
 abiogenesis-cloud-state/
+.codex-live-chrome-*/
+.chrome-profile-*/
+.phone-preview/
+tmp/
+runs/
+
+# Archive: large or private local material stays on disk only
+archive/saves-*/
+archive/backgrounds/
+
+# Local binaries
+cloudflared.exe
 
 # Logs and local dev output
 *.log
@@ -15,6 +27,7 @@ abiogenesis-cloud-state/
 .env
 .env.*
 !.env.example
+.claude/
 
 # OS/editor metadata
 .DS_Store

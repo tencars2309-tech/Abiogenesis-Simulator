@@ -22,7 +22,36 @@ const ENVIRONMENT_VARIANT_LABELS: Record<EnvironmentVariantId, string> = {
   classic: "Current / Classic",
   deepSeaVentVisuals: "Deep Sea Vent Visuals",
   imageBackground: "Image Background",
-  basinVentMap: "Basin Vent Map"
+  basinVentMap: "Basin Vent Map",
+  ecologyVentMap: "Ecology Vent Map",
+  cavernVentMap: "Cavern Vent Map",
+  strataVentMap: "Strata Vent Map"
+};
+
+export type SavedSimulationSummary = {
+  id: string;
+  name: string;
+  savedAt?: string;
+  modifiedAt?: string;
+  bytes?: number;
+  summary?: {
+    cells?: number;
+    foodParticles?: number;
+    foodClouds?: number;
+    lineages?: number;
+  };
+};
+
+export type SaveGameListResult = {
+  ok: boolean;
+  saves: SavedSimulationSummary[];
+  message?: string;
+};
+
+export type SaveGameActionResult = {
+  ok: boolean;
+  message: string;
+  save?: SavedSimulationSummary;
 };
 
 export interface AbiogenesisControls {
@@ -69,6 +98,9 @@ export interface AbiogenesisControls {
   seedParasitismTrait: () => void;
   saveSimulation: () => void;
   loadSimulation: () => void;
+  saveNamedSimulation: (name?: string) => Promise<SaveGameActionResult>;
+  loadSavedSimulation: (id: string) => Promise<SaveGameActionResult>;
+  listSavedSimulations: () => Promise<SaveGameListResult>;
   resetSimulation: () => void;
   enterWallpaperMode: () => void;
   clearProtocells: () => void;
@@ -211,6 +243,11 @@ export class LabUI {
   private simpleRenderOutput: HTMLOutputElement;
   private magnifierButton: HTMLButtonElement;
   private spyglassButton: HTMLButtonElement;
+  private saveGameNameInput = document.querySelector<HTMLInputElement>("#saveGameName")!;
+  private createSaveGameButton = document.querySelector<HTMLButtonElement>("#createSaveGame")!;
+  private refreshSaveGamesButton = document.querySelector<HTMLButtonElement>("#refreshSaveGames")!;
+  private saveGameList = document.querySelector<HTMLElement>("#saveGameList")!;
+  private saveGameStatus = document.querySelector<HTMLElement>("#saveGameStatus")!;
   private spyglassCard: HTMLDivElement;
   private taxonomySummary!: HTMLElement;
   private taxonomySpeciesList!: HTMLElement;
@@ -303,6 +340,7 @@ export class LabUI {
     this.panel.insertBefore(taxonomyPanel, this.panel.querySelector(".genome-panel"));
     this.syncSpeciesControls();
     this.syncGenomeControls();
+    void this.refreshSavedSimulations();
   }
 
   consumeSelectedUpgrade(): UpgradeType | null {
@@ -1018,6 +1056,18 @@ export class LabUI {
     document.querySelector<HTMLButtonElement>("#volcanicEvent")!.addEventListener("click", () => this.abiogenesisControls.triggerVolcanicEvent());
     document.querySelector<HTMLButtonElement>("#saveSimulation")!.addEventListener("click", () => this.abiogenesisControls.saveSimulation());
     document.querySelector<HTMLButtonElement>("#loadSimulation")!.addEventListener("click", () => this.abiogenesisControls.loadSimulation());
+    this.createSaveGameButton.addEventListener("click", () => void this.saveNamedSimulationFromPanel());
+    this.refreshSaveGamesButton.addEventListener("click", () => void this.refreshSavedSimulations());
+    this.saveGameNameInput.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter") return;
+      event.preventDefault();
+      void this.saveNamedSimulationFromPanel();
+    });
+    this.saveGameList.addEventListener("click", (event) => {
+      const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-save-id]");
+      if (!button) return;
+      void this.loadSavedSimulationFromPanel(button.dataset.saveId ?? "");
+    });
     document.querySelector<HTMLButtonElement>("#resetSimulation")!.addEventListener("click", () => this.abiogenesisControls.resetSimulation());
     document.querySelector<HTMLButtonElement>("#clearWorld")!.addEventListener("click", () => this.abiogenesisControls.clearProtocells());
     document.querySelector<HTMLButtonElement>("#resetWorld")!.addEventListener("click", () => this.abiogenesisControls.clearChemicalParticles());
@@ -1052,6 +1102,116 @@ export class LabUI {
         this.abiogenesisControls.togglePause();
       }
     });
+  }
+
+  private async saveNamedSimulationFromPanel(): Promise<void> {
+    const name = this.saveGameNameInput.value.trim();
+    this.setSaveGameStatus("saving");
+    this.createSaveGameButton.disabled = true;
+    try {
+      const result = await this.abiogenesisControls.saveNamedSimulation(name || undefined);
+      this.setSaveGameStatus(result.ok ? "saved" : "error");
+      if (result.ok) {
+        this.saveGameNameInput.value = "";
+        await this.refreshSavedSimulations(result.save?.id);
+        return;
+      }
+      this.renderSaveGameMessage(result.message);
+    } finally {
+      this.createSaveGameButton.disabled = false;
+    }
+  }
+
+  private async loadSavedSimulationFromPanel(id: string): Promise<void> {
+    if (!id) return;
+    this.setSaveGameStatus("opening");
+    const result = await this.abiogenesisControls.loadSavedSimulation(id);
+    this.setSaveGameStatus(result.ok ? "opened" : "error");
+    if (!result.ok) {
+      this.renderSaveGameMessage(result.message);
+      return;
+    }
+    await this.refreshSavedSimulations(id);
+  }
+
+  private async refreshSavedSimulations(selectedId?: string): Promise<void> {
+    this.setSaveGameStatus("loading");
+    const result = await this.abiogenesisControls.listSavedSimulations();
+    if (!result.ok) {
+      this.setSaveGameStatus("offline");
+      this.renderSaveGameMessage(result.message ?? "Save list unavailable.");
+      return;
+    }
+
+    this.setSaveGameStatus(`${result.saves.length} saves`);
+    this.renderSaveGameList(result.saves, selectedId);
+  }
+
+  private renderSaveGameList(saves: SavedSimulationSummary[], selectedId?: string): void {
+    this.saveGameList.textContent = "";
+    if (saves.length === 0) {
+      this.renderSaveGameMessage("No saved games yet.");
+      return;
+    }
+
+    for (const save of saves) {
+      const row = document.createElement("div");
+      row.className = "save-game-row";
+      row.classList.toggle("is-selected", save.id === selectedId);
+
+      const meta = document.createElement("div");
+      const title = document.createElement("strong");
+      const detail = document.createElement("span");
+      title.textContent = save.name || "Abiogenesis save";
+      detail.textContent = this.formatSaveGameDetail(save);
+      meta.append(title, detail);
+
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = "Open";
+      button.dataset.saveId = save.id;
+
+      row.append(meta, button);
+      this.saveGameList.append(row);
+    }
+  }
+
+  private renderSaveGameMessage(message: string): void {
+    this.saveGameList.textContent = "";
+    const row = document.createElement("div");
+    row.className = "save-game-empty";
+    row.textContent = message;
+    this.saveGameList.append(row);
+  }
+
+  private formatSaveGameDetail(save: SavedSimulationSummary): string {
+    const savedAt = this.formatSaveGameDate(save.savedAt ?? save.modifiedAt);
+    const cells = save.summary?.cells;
+    const lineages = save.summary?.lineages;
+    const size = save.bytes ? `${Math.max(1, Math.round(save.bytes / 1024)).toLocaleString()} KB` : "";
+    const details = [
+      savedAt,
+      Number.isFinite(cells) ? `${cells} cells` : "",
+      Number.isFinite(lineages) ? `${lineages} species` : "",
+      size
+    ].filter(Boolean);
+    return details.join(" - ");
+  }
+
+  private formatSaveGameDate(value?: string): string {
+    if (!value) return "unsaved";
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return value;
+    return date.toLocaleString(undefined, {
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit"
+    });
+  }
+
+  private setSaveGameStatus(value: string): void {
+    this.saveGameStatus.textContent = value;
   }
 
   private createSpyglassCard(): HTMLDivElement {

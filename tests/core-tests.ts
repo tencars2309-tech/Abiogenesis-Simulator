@@ -1,0 +1,651 @@
+import assert from "node:assert/strict";
+import { performance } from "node:perf_hooks";
+import {
+  advanceFixedStepClock,
+  createFixedStepClock,
+  resetFixedStepClock
+} from "../src/abiogenesis/fixedStepClock";
+import { canPredatorEat } from "../src/abiogenesis/features";
+import {
+  AbiogenesisSim,
+  isImageMappedEnvironmentVariant,
+  resolveEnvironmentSimulationPack
+} from "../src/abiogenesis/sim";
+import { updateSpeciesStats } from "../src/abiogenesis/taxonomy";
+import type {
+  AbiogenesisSettings,
+  AbiogenesisState,
+  EnvironmentVariantId,
+  SpeciesRecord,
+  TankHistoryEvent
+} from "../src/abiogenesis/state";
+import { DEEP_SEA_VENT_VISUALS } from "../src/variants/deepSeaVentVisuals/environment";
+import {
+  BASIN_VENT_MAP_ENVIRONMENT,
+  CAVERN_VENT_MAP_ENVIRONMENT,
+  ECOLOGY_VENT_MAP_ENVIRONMENT,
+  IMAGE_BACKGROUND_ENVIRONMENT,
+  STRATA_VENT_MAP_ENVIRONMENT,
+  type ImageBackgroundEnvironmentDefinition
+} from "../src/variants/imageBackgroundEnvironment/environment";
+
+declare const __ABIogenesis_SOAK__: boolean;
+
+type TestCase = {
+  name: string;
+  run: () => void;
+};
+
+const tests: TestCase[] = [];
+const test = (name: string, run: () => void): void => {
+  tests.push({ name, run });
+};
+
+function lightweightSettings(overrides: Partial<AbiogenesisSettings> = {}): Partial<AbiogenesisSettings> {
+  return {
+    environmentVariant: "classic",
+    worldWidth: 640,
+    worldHeight: 360,
+    flowFieldWidth: 32,
+    flowFieldHeight: 18,
+    ventOutput: 0.2,
+    offscreenFoodInflow: 0,
+    secondaryEmittersEnabled: false,
+    bottomSeepsEnabled: false,
+    chemicalHazeEnabled: false,
+    foodCloudsEnabled: true,
+    visibleFoodParticleBudget: 1_000,
+    maxHistoryEvents: 128,
+    ...overrides
+  };
+}
+
+function cloneState(state: AbiogenesisState): AbiogenesisState {
+  return structuredClone(state);
+}
+
+function runClockAtRefreshRate(refreshRate: number, durationMs: number, speedMultiplier = 1): number {
+  const clock = createFixedStepClock(0);
+  resetFixedStepClock(clock, 0);
+  const frameDuration = 1_000 / refreshRate;
+  let steps = 0;
+  let now = 0;
+
+  while (now < durationMs) {
+    now = Math.min(durationMs, now + frameDuration);
+    advanceFixedStepClock(clock, {
+      now,
+      ticksPerSecond: 60,
+      speedMultiplier,
+      maxSteps: 25,
+      maxCatchUpSteps: 60,
+      maxFrameDeltaMs: 250,
+      runStep: () => {
+        steps += 1;
+      }
+    });
+  }
+
+  return steps;
+}
+
+test("every environment variant resolves its intended simulation resource pack", () => {
+  const imageMappedDefinitions: Partial<Record<EnvironmentVariantId, ImageBackgroundEnvironmentDefinition>> = {
+    imageBackground: IMAGE_BACKGROUND_ENVIRONMENT,
+    basinVentMap: BASIN_VENT_MAP_ENVIRONMENT,
+    ecologyVentMap: ECOLOGY_VENT_MAP_ENVIRONMENT,
+    cavernVentMap: CAVERN_VENT_MAP_ENVIRONMENT,
+    strataVentMap: STRATA_VENT_MAP_ENVIRONMENT
+  };
+  const variants: EnvironmentVariantId[] = [
+    "classic",
+    "deepSeaVentVisuals",
+    "imageBackground",
+    "basinVentMap",
+    "ecologyVentMap",
+    "cavernVentMap",
+    "strataVentMap"
+  ];
+
+  for (const variant of variants) {
+    const pack = resolveEnvironmentSimulationPack(variant);
+    const imageDefinition = imageMappedDefinitions[variant];
+    assert.equal(pack.id, variant, `${variant} resolved a differently named pack`);
+    assert.equal(pack.imageMapped, Boolean(imageDefinition), `${variant} has the wrong terrain mode`);
+    assert.equal(isImageMappedEnvironmentVariant(variant), Boolean(imageDefinition));
+
+    if (variant === "deepSeaVentVisuals") {
+      assert.strictEqual(pack.vents, DEEP_SEA_VENT_VISUALS.vents);
+      assert.strictEqual(pack.emitterSpecs, DEEP_SEA_VENT_VISUALS.emitterSpecs);
+      assert.strictEqual(pack.bottomSeepSpecs, DEEP_SEA_VENT_VISUALS.bottomSeepSpecs);
+      assert.strictEqual(pack.habitatZones, DEEP_SEA_VENT_VISUALS.habitatZones);
+      assert.equal(pack.hazeOpacity, DEEP_SEA_VENT_VISUALS.hazeOpacity);
+    } else if (imageDefinition) {
+      assert.strictEqual(pack.vents, imageDefinition.vents);
+      assert.strictEqual(pack.emitterSpecs, imageDefinition.emitterSpecs);
+      assert.strictEqual(pack.bottomSeepSpecs, imageDefinition.bottomSeepSpecs);
+      assert.strictEqual(pack.habitatZones, imageDefinition.habitatZones);
+      assert.strictEqual(pack.imageEnvironment, imageDefinition);
+    } else {
+      assert.equal(pack.vents.length, 8);
+      assert.equal(pack.emitterSpecs[0]?.id, "microstack_left_cluster");
+      assert.equal(pack.bottomSeepSpecs[0]?.id, "left_basin_crack");
+      assert.equal(pack.habitatZones[0]?.id, "central_vent_core");
+    }
+
+    const sim = new AbiogenesisSim(lightweightSettings(), 0x51ea7);
+    sim.applyCommand({ type: "setEnvironmentVariant", value: variant });
+    assert.equal(sim.state.vents.length, pack.vents.length, `${variant} did not instantiate its vent pack`);
+    assert.deepEqual(
+      sim.state.habitatZones.map((zone) => zone.id),
+      pack.habitatZones.map((zone) => zone.id),
+      `${variant} did not instantiate its habitat pack`
+    );
+    for (const emitter of pack.emitterSpecs) {
+      assert.ok(
+        sim.state.foodEmitters.some((candidate) => candidate.id === emitter.id),
+        `${variant} omitted authored emitter ${emitter.id}`
+      );
+    }
+    for (const seep of pack.bottomSeepSpecs) {
+      assert.ok(
+        sim.state.bottomSeeps.some((candidate) => candidate.id === seep.id),
+        `${variant} omitted authored bottom seep ${seep.id}`
+      );
+    }
+  }
+
+  const deepSea = new AbiogenesisSim(lightweightSettings(), 0xd33f5ea);
+  deepSea.applyCommand({ type: "setEnvironmentVariant", value: "deepSeaVentVisuals" });
+  assert.equal(isImageMappedEnvironmentVariant("deepSeaVentVisuals"), false);
+  assert.equal(deepSea.settings.chemicalHazeRenderOpacity, DEEP_SEA_VENT_VISUALS.hazeOpacity);
+  assert.equal(deepSea.state.vents[0]?.x, DEEP_SEA_VENT_VISUALS.vents[0].x * deepSea.settings.worldWidth);
+  assert.ok(deepSea.state.foodEmitters.some((emitter) => emitter.id === "deep_mini_left_gap"));
+  assert.ok(deepSea.state.foodEmitters.some((emitter) => emitter.id === "vent_1_side_pore_1"));
+  assert.ok(!deepSea.state.foodEmitters.some((emitter) => emitter.id.startsWith("image_vent_")));
+
+  const ultrawideStrata = new AbiogenesisSim(
+    lightweightSettings({ worldWidth: 1720, worldHeight: 720 }),
+    0x57a7a
+  );
+  ultrawideStrata.applyCommand({ type: "setEnvironmentVariant", value: "strataVentMap" });
+  const deepestCavePool = ultrawideStrata.state.foodEmitters.find(
+    (emitter) => emitter.id === "strata_center_basin_pool"
+  );
+  assert.ok(deepestCavePool, "Strata omitted its deepest cave pool");
+  assert.ok(
+    deepestCavePool.y >= ultrawideStrata.settings.worldHeight * 0.8 &&
+      deepestCavePool.y <= ultrawideStrata.settings.worldHeight,
+    "Ultrawide Strata crop pushed the cave band offscreen"
+  );
+});
+
+test("fixed-step clock is refresh-rate independent at 30, 60, and 144 Hz", () => {
+  const durationMs = 12_000;
+  const rates = [30, 60, 144];
+
+  for (const speedMultiplier of [0.25, 1, 4, 25]) {
+    const counts = rates.map((rate) => runClockAtRefreshRate(rate, durationMs, speedMultiplier));
+    const expected = Math.floor((durationMs / 1_000) * 60 * speedMultiplier);
+    assert.ok(
+      Math.max(...counts) - Math.min(...counts) <= 1,
+      `refresh rates diverged at ${speedMultiplier}x: ${counts.join(", ")}`
+    );
+    for (const count of counts) {
+      assert.ok(
+        Math.abs(count - expected) <= 1,
+        `expected about ${expected} steps at ${speedMultiplier}x, received ${count}`
+      );
+    }
+  }
+
+  const overloadedClock = createFixedStepClock(0);
+  resetFixedStepClock(overloadedClock, 0);
+  let overloadedSteps = 0;
+  const overloaded = advanceFixedStepClock(overloadedClock, {
+    now: 250,
+    ticksPerSecond: 60,
+    speedMultiplier: 25,
+    maxSteps: 25,
+    maxCatchUpSteps: 60,
+    maxFrameDeltaMs: 250,
+    runStep: () => {
+      overloadedSteps += 1;
+    }
+  });
+  assert.equal(overloadedSteps, 60, "catch-up work must retain its hard per-callback ceiling");
+  assert.ok(overloaded.droppedBacklogSteps > 0, "overload must shed excess backlog instead of spiraling");
+
+  const recoveringClock = createFixedStepClock(0);
+  resetFixedStepClock(recoveringClock, 0);
+  let recoveredSteps = 0;
+  for (const now of [60, 93.33333333333333, 126.66666666666666, 160]) {
+    advanceFixedStepClock(recoveringClock, {
+      now,
+      ticksPerSecond: 60,
+      speedMultiplier: 25,
+      maxSteps: 25,
+      maxCatchUpSteps: 60,
+      maxFrameDeltaMs: 250,
+      runStep: () => {
+        recoveredSteps += 1;
+      }
+    });
+  }
+  assert.ok(recoveredSteps >= 239, `normal callbacks should drain retained debt; received ${recoveredSteps} steps`);
+  assert.ok(recoveringClock.accumulator < 1.01, `retained debt should drain; ${recoveringClock.accumulator} steps remain`);
+});
+
+test("malformed loads are rejected without mutating the live simulation", () => {
+  const sim = new AbiogenesisSim(lightweightSettings(), 0x1234abcd);
+  sim.applyCommand({ type: "seedProtocells", count: 6, x: 320, y: 150 });
+  for (let tick = 0; tick < 20; tick += 1) sim.step(1);
+
+  const beforeState = sim.getSerializableSnapshot();
+  const beforeSettings = structuredClone(sim.settings);
+  const malformed = cloneState(beforeState) as unknown as Record<string, unknown>;
+  malformed.protocells = [{ id: 1, x: 10, y: 10, energy: 40, lineageId: 1 }];
+
+  assert.throws(
+    () => sim.rebuildSimulationFromState(malformed as Partial<AbiogenesisState>),
+    /malformed protocell/i
+  );
+  assert.deepEqual(sim.getSerializableSnapshot(), beforeState);
+  assert.deepEqual(sim.settings, beforeSettings);
+});
+
+test("predation removes prey before it can divide and counts one death", () => {
+  const sim = new AbiogenesisSim(
+    lightweightSettings({
+      ventOutput: 0,
+      baseMetabolicRate: 0,
+      flagellumMaintenanceCost: 0,
+      predatorFixedMaintenanceCost: 0,
+      predatorAttackCost: 0,
+      predatorDigestionEfficiency: 0.1,
+      predatorMinEnergyGain: 0,
+      failedPredationEnergyCost: 0,
+      evolutionaryJumpRate: 0,
+      baseMutationRate: 0,
+      speciesStatsUpdateInterval: 1
+    }),
+    0xdecafbad
+  );
+  sim.applyCommand({ type: "seedProtocells", count: 2, x: 320, y: 150 });
+  assert.equal(sim.state.protocells.length, 2);
+
+  const predator = sim.state.protocells[0];
+  const prey = sim.state.protocells[1];
+  predator.x = prey.x = 320;
+  predator.y = prey.y = 150;
+  predator.vx = predator.vy = prey.vx = prey.vy = 0;
+  predator.baseSize = predator.size = 9;
+  predator.morphology.captureRadius = 40;
+  predator.morphology.contactFactor = 1;
+  predator.features.carnivorous = { enabled: true, level: 1, costMultiplier: 1 };
+  predator.energy = 10;
+  prey.baseSize = prey.size = 2.5;
+  prey.features.carnivorous = undefined;
+  prey.energy = sim.settings.maxProtocellEnergy;
+  prey.maxEnergy = sim.settings.maxProtocellEnergy;
+
+  const birthsBefore = sim.state.counters.births;
+  const deathsBefore = sim.state.counters.deaths;
+  const predationBefore = sim.state.counters.predationEvents;
+  const preyId = prey.id;
+  const preyLineageId = prey.lineageId;
+
+  assert.equal(canPredatorEat(predator, prey), true, "predation fixture must contain edible prey");
+
+  sim.step(1);
+
+  assert.equal(
+    sim.state.counters.predationEvents,
+    predationBefore + 1,
+    JSON.stringify(sim.state.protocells.map((cell) => ({ id: cell.id, x: cell.x, y: cell.y, size: cell.size, energy: cell.energy, features: cell.features })))
+  );
+  assert.equal(sim.state.counters.deaths, deathsBefore + 1);
+  assert.equal(sim.state.counters.births, birthsBefore, "consumed prey must not create ghost daughters");
+  assert.equal(sim.state.protocells.length, 1);
+  assert.equal(sim.state.protocells[0].id, predator.id);
+  assert.ok(!sim.state.protocells.some((cell) => cell.id === preyId || cell.lineageId === preyLineageId));
+
+  const preyFirst = new AbiogenesisSim(
+    lightweightSettings({
+      ventOutput: 0,
+      baseMetabolicRate: 0,
+      flagellumMaintenanceCost: 0,
+      predatorFixedMaintenanceCost: 0,
+      predatorAttackCost: 0,
+      predatorDigestionEfficiency: 0.1,
+      predatorMinEnergyGain: 0,
+      failedPredationEnergyCost: 0,
+      evolutionaryJumpRate: 0,
+      baseMutationRate: 0,
+      speciesStatsUpdateInterval: 1
+    }),
+    0xc001d00d
+  );
+  preyFirst.applyCommand({ type: "seedProtocells", count: 2, x: 320, y: 150 });
+  const earlierPrey = preyFirst.state.protocells[0];
+  const laterPredator = preyFirst.state.protocells[1];
+  earlierPrey.x = laterPredator.x = 320;
+  earlierPrey.y = laterPredator.y = 150;
+  earlierPrey.vx = earlierPrey.vy = laterPredator.vx = laterPredator.vy = 0;
+  earlierPrey.baseSize = earlierPrey.size = 2.5;
+  earlierPrey.energy = preyFirst.settings.maxProtocellEnergy;
+  earlierPrey.maxEnergy = preyFirst.settings.maxProtocellEnergy;
+  laterPredator.baseSize = laterPredator.size = 9;
+  laterPredator.morphology.captureRadius = 40;
+  laterPredator.morphology.contactFactor = 1;
+  laterPredator.features.carnivorous = { enabled: true, level: 1, costMultiplier: 1 };
+  laterPredator.energy = 10;
+
+  const reverseBirthsBefore = preyFirst.state.counters.births;
+  const reverseDeathsBefore = preyFirst.state.counters.deaths;
+  const reversePredationBefore = preyFirst.state.counters.predationEvents;
+  preyFirst.step(1);
+  const reverseBirths = preyFirst.state.counters.births - reverseBirthsBefore;
+  const reverseDeaths = preyFirst.state.counters.deaths - reverseDeathsBefore;
+  const reversePredations = preyFirst.state.counters.predationEvents - reversePredationBefore;
+  assert.ok(
+    !(reverseBirths > 0 && reversePredations > 0),
+    `a prey parent cannot divide and also be consumed in one tick (births=${reverseBirths}, predations=${reversePredations}, deaths=${reverseDeaths})`
+  );
+});
+
+test("parasitism ignores hosts retired earlier in the same tick", () => {
+  const sim = new AbiogenesisSim(
+    lightweightSettings({
+      ventOutput: 0,
+      baseMetabolicRate: 0,
+      flagellumMaintenanceCost: 0,
+      parasiteMaintenanceCostPerLevel: 0,
+      parasiteResistanceMaintenanceCostPerLevel: 0,
+      parasiteSiphonRate: 5,
+      parasiteSiphonEfficiency: 1,
+      evolutionaryJumpRate: 0,
+      baseMutationRate: 0,
+      parasiteLevelUpChance: 0,
+      parasiteLevelDownChance: 0,
+      parasiteResistanceInitialMutationChance: 0,
+      parasiteResistanceLevelUpChance: 0,
+      parasiteResistanceLevelDownChance: 0
+    }),
+    0x51f00d
+  );
+  sim.applyCommand({ type: "seedProtocells", count: 2, x: 320, y: 120 });
+
+  const retiringHost = sim.state.protocells[0];
+  const laterParasite = sim.state.protocells[1];
+  retiringHost.x = laterParasite.x = 320;
+  retiringHost.y = laterParasite.y = 120;
+  retiringHost.vx = retiringHost.vy = laterParasite.vx = laterParasite.vy = 0;
+  retiringHost.energy = retiringHost.maxEnergy;
+  retiringHost.parasiteLevel = 0;
+  laterParasite.energy = 10;
+  laterParasite.parasiteLevel = 1;
+  laterParasite.parasiteResistance = 0;
+  laterParasite.morphology.captureRadius = 40;
+  laterParasite.morphology.contactFactor = 1;
+  laterParasite.features.carnivorous = undefined;
+
+  const hostId = retiringHost.id;
+  const parasiteId = laterParasite.id;
+  const parasiteEnergyBefore = laterParasite.energy;
+  const consumedBefore = laterParasite.energyUnitsConsumed;
+  const birthsBefore = sim.state.counters.births;
+
+  sim.step(1);
+
+  const survivingParasite = sim.state.protocells.find((cell) => cell.id === parasiteId);
+  assert.ok(!sim.state.protocells.some((cell) => cell.id === hostId), "the divided parent must retire");
+  assert.equal(sim.state.counters.births, birthsBefore + 2, "the earlier host must divide in the fixture");
+  assert.ok(survivingParasite, "the parasite must survive the fixture");
+  assert.equal(survivingParasite.energy, parasiteEnergyBefore, "a parasite cannot siphon a retired parent");
+  assert.equal(survivingParasite.energyUnitsConsumed, consumedBefore);
+});
+
+test("saved random state resumes an identical nontrivial simulation", () => {
+  const settings = lightweightSettings({
+    ventOutput: 0.28,
+    secondaryEmittersEnabled: true,
+    secondaryEmitterOutputMultiplier: 0.25,
+    bottomSeepsEnabled: true,
+    bottomSeepOutput: 0.2,
+    chemicalHazeEnabled: true,
+    foodCloudActivationParticleCount: 240,
+    foodCloudMergeThreshold: 12
+  });
+  const uninterrupted = new AbiogenesisSim(settings, 0x0badc0de);
+  uninterrupted.applyCommand({ type: "seedProtocells", count: 12, x: 320, y: 145 });
+  uninterrupted.applyCommand({ type: "pulseVents" });
+  uninterrupted.applyCommand({ type: "dropUpgrade", upgradeType: "movement", x: 320, y: 120 });
+
+  for (let tick = 0; tick < 90; tick += 1) {
+    if (tick === 35) uninterrupted.applyCommand({ type: "seedCarnivory" });
+    if (tick === 60) uninterrupted.applyCommand({ type: "dropUpgrade", upgradeType: "cellWall", x: 300, y: 120 });
+    uninterrupted.step(1);
+  }
+
+  const saved = uninterrupted.getSerializableSnapshot();
+  assert.equal(saved.elapsedTicks, 90);
+  assert.ok(saved.randomSeed > 0 && saved.randomState > 0);
+  assert.ok(saved.protocells.length >= 2);
+  assert.ok(saved.chemicalParticles.length + saved.foodClouds.length > 0);
+
+  const resumed = new AbiogenesisSim(lightweightSettings(), 0xfeedface);
+  resumed.rebuildSimulationFromState(saved);
+
+  for (let tick = 0; tick < 120; tick += 1) {
+    if (tick === 25) {
+      uninterrupted.applyCommand({ type: "pulseVents" });
+      resumed.applyCommand({ type: "pulseVents" });
+    }
+    if (tick === 70) {
+      uninterrupted.applyCommand({ type: "seedRhythmicMovement" });
+      resumed.applyCommand({ type: "seedRhythmicMovement" });
+    }
+    uninterrupted.step(1);
+    resumed.step(1);
+  }
+
+  assert.deepEqual(resumed.getSerializableSnapshot(), uninterrupted.getSerializableSnapshot());
+});
+
+function archivedSpeciesRecord(
+  prototype: SpeciesRecord,
+  index: number,
+  speciesCount: number
+): SpeciesRecord {
+  const id = `species_${index}`;
+  const extinct = index < speciesCount - 1;
+  return {
+    ...structuredClone(prototype),
+    id,
+    parentSpeciesId: index === 0 ? undefined : `species_${index - 1}`,
+    rootCladeId: "species_0",
+    name: `Archived species ${index}`,
+    createdAtTimeYears: index,
+    createdAtGeneration: index,
+    population: 0,
+    peakPopulation: 1 + (index % 37),
+    currentFraction: 0,
+    firstSeenTimeYears: index,
+    lastSeenTimeYears: index,
+    extinct,
+    extinctAtTimeYears: extinct ? index + 1 : undefined,
+    relationships: {
+      preyConsumed: {},
+      eatenBy: {},
+      descendants: index + 1 < speciesCount ? [`species_${index + 1}`] : []
+    }
+  };
+}
+
+function historyEvent(index: number): TankHistoryEvent {
+  return {
+    id: `event_${index + 1}`,
+    timeYears: index,
+    type: "population_boom",
+    speciesId: `species_${index}`,
+    title: `Archived event ${index}`,
+    description: `Synthetic bounded-history event ${index}.`,
+    data: { index }
+  };
+}
+
+test("full phylogeny archives survive reload while event history stays bounded", () => {
+  const speciesCount = __ABIogenesis_SOAK__ ? 10_000 : 3_000;
+  const historyLimit = 64;
+  const source = new AbiogenesisSim(
+    lightweightSettings({
+      ventOutput: 0,
+      maxHistoryEvents: historyLimit,
+      speciesStatsUpdateInterval: 1,
+      speciesExtinctionGraceTicks: 0
+    }),
+    0x31415926
+  );
+  const snapshot = source.getSerializableSnapshot();
+  const founder = snapshot.species.species_0;
+  assert.ok(founder);
+
+  snapshot.elapsedTicks = speciesCount + 10;
+  snapshot.protocells = [];
+  snapshot.species = {};
+  for (let index = 0; index < speciesCount; index += 1) {
+    const species = archivedSpeciesRecord(founder, index, speciesCount);
+    snapshot.species[species.id] = species;
+  }
+  const archivedPartnerCounts = Object.fromEntries(
+    Array.from({ length: 80 }, (_, index) => [`species_${index + 1}`, index + 1])
+  );
+  snapshot.species.species_0.relationships.preyConsumed = archivedPartnerCounts;
+  snapshot.species.species_0.relationships.preyConsumedTotal = undefined;
+  const loadedHistoryCount = historyLimit + 20;
+  snapshot.historyEvents = Array.from({ length: loadedHistoryCount }, (_, index) => historyEvent(index));
+  snapshot.counters.nextSpeciesIndex = speciesCount;
+  snapshot.counters.nextHistoryEventId = 1;
+
+  const restored = new AbiogenesisSim(lightweightSettings(), 0x27182818);
+  restored.rebuildSimulationFromState(snapshot);
+  assert.equal(Object.keys(restored.state.species).length, speciesCount);
+  assert.equal(restored.state.species.species_0.name, "Archived species 0");
+  assert.equal(Object.keys(restored.state.species.species_0.relationships.preyConsumed).length, 24);
+  assert.equal(restored.state.species.species_0.relationships.preyConsumedTotal, 3_240);
+  assert.equal(restored.state.species[`species_${speciesCount - 1}`].parentSpeciesId, `species_${speciesCount - 2}`);
+  assert.equal(restored.state.historyEvents.length, historyLimit, "over-cap loaded history must be trimmed immediately");
+
+  // The final species is deliberately still live in the archive but has no
+  // cells. Its extinction creates one new event and exercises bounded trimming.
+  updateSpeciesStats(restored.state, restored.settings);
+  assert.equal(restored.state.species[`species_${speciesCount - 1}`].extinct, true);
+  assert.equal(Object.keys(restored.getSerializableSnapshot().species).length, speciesCount);
+  assert.equal(restored.state.historyEvents.length, historyLimit);
+  assert.equal(restored.state.historyEvents.at(-1)?.type, "species_extinct");
+  const eventIds = restored.state.historyEvents.map((event) => event.id);
+  assert.equal(new Set(eventIds).size, eventIds.length, "a stale loaded history counter must not reuse an event ID");
+  const newEventIndex = Number(restored.state.historyEvents.at(-1)?.id.replace(/^event_/, ""));
+  assert.ok(newEventIndex > loadedHistoryCount, `new event ID must exceed loaded event_${loadedHistoryCount}`);
+});
+
+function assertFiniteTree(value: unknown, path = "state", visited = new Set<object>()): void {
+  if (typeof value === "number") {
+    assert.ok(Number.isFinite(value), `${path} must be finite; received ${String(value)}`);
+    return;
+  }
+  if (value === null || typeof value !== "object") return;
+  if (visited.has(value)) return;
+  visited.add(value);
+
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index += 1) {
+      assertFiniteTree(value[index], `${path}[${index}]`, visited);
+    }
+    return;
+  }
+
+  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+    assertFiniteTree(child, `${path}.${key}`, visited);
+  }
+}
+
+function assertUniqueIds<T extends { id: string | number }>(items: T[], label: string): void {
+  const ids = new Set(items.map((item) => item.id));
+  assert.equal(ids.size, items.length, `${label} IDs must be unique`);
+}
+
+function assertSimulationInvariants(state: AbiogenesisState): void {
+  assertFiniteTree(state);
+  assert.equal(state.version, 1);
+  assert.ok(Number.isInteger(state.randomSeed) && state.randomSeed > 0);
+  assert.ok(Number.isInteger(state.randomState) && state.randomState > 0);
+  assert.ok(state.elapsedTicks >= 0);
+  assert.equal(state.flowField.vx.length, state.flowField.width * state.flowField.height);
+  assert.equal(state.flowField.vy.length, state.flowField.width * state.flowField.height);
+  assert.equal(state.chemicalHaze.energy.length, state.chemicalHaze.width * state.chemicalHaze.height);
+  assert.ok(state.historyEvents.length <= state.settings.maxHistoryEvents);
+
+  assertUniqueIds(state.protocells, "protocell");
+  assertUniqueIds(state.chemicalParticles, "chemical particle");
+  assertUniqueIds(state.foodClouds, "food cloud");
+  assertUniqueIds(state.upgradeParticles, "upgrade particle");
+  for (const cell of state.protocells) {
+    assert.ok(state.species[cell.speciesId], `cell ${cell.id} references missing species ${cell.speciesId}`);
+    assert.ok(cell.energy >= 0 && cell.energy <= cell.maxEnergy);
+    assert.ok(cell.size > 0 && cell.baseSize > 0);
+    assert.ok(cell.membrane.length > 0);
+  }
+  for (const counter of Object.values(state.counters)) {
+    assert.ok(Number.isInteger(counter) && counter >= 0);
+  }
+}
+
+test(`${__ABIogenesis_SOAK__ ? "soak" : "normal"} simulation maintains finite-state invariants`, () => {
+  const totalTicks = __ABIogenesis_SOAK__ ? 3_000 : 420;
+  const sim = new AbiogenesisSim(
+    lightweightSettings({
+      ventOutput: 0.38,
+      offscreenFoodInflow: 0.04,
+      denseFoodFraction: 0.25,
+      secondaryEmittersEnabled: true,
+      secondaryEmitterOutputMultiplier: 0.3,
+      bottomSeepsEnabled: true,
+      bottomSeepOutput: 0.3,
+      chemicalHazeEnabled: true,
+      foodCloudActivationParticleCount: 260,
+      foodCloudMergeThreshold: 12,
+      speciesStatsUpdateInterval: 30
+    }),
+    0x5eed1234
+  );
+  sim.applyCommand({ type: "seedProtocells", count: __ABIogenesis_SOAK__ ? 32 : 20, x: 320, y: 145 });
+  sim.applyCommand({ type: "pulseVents" });
+
+  for (let tick = 0; tick < totalTicks; tick += 1) {
+    if (tick === 30) sim.applyCommand({ type: "dropUpgrade", upgradeType: "movement", x: 320, y: 120 });
+    if (tick === 75) sim.applyCommand({ type: "seedCarnivory" });
+    if (tick === 120) sim.applyCommand({ type: "seedCellWall" });
+    if (tick === 180) sim.applyCommand({ type: "seedLyticBreach" });
+    if (tick > 0 && tick % 600 === 0) sim.applyCommand({ type: "pulseVents" });
+    sim.step(1);
+    if (tick % 60 === 0) assertSimulationInvariants(sim.state);
+  }
+
+  assert.equal(sim.state.elapsedTicks, totalTicks);
+  assertSimulationInvariants(sim.getSerializableSnapshot());
+});
+
+const suiteStartedAt = performance.now();
+for (const { name, run } of tests) {
+  const startedAt = performance.now();
+  run();
+  const elapsedMs = performance.now() - startedAt;
+  console.log(`\u2713 ${name} (${elapsedMs.toFixed(0)} ms)`);
+}
+
+const suiteElapsedMs = performance.now() - suiteStartedAt;
+console.log(
+  `Core tests passed: ${tests.length} tests in ${suiteElapsedMs.toFixed(0)} ms (${__ABIogenesis_SOAK__ ? "soak" : "normal"}).`
+);

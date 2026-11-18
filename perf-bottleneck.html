@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Abiogenesis Perf Bench</title>
+    <style>
+      body {
+        margin: 0;
+        background: #061013;
+        color: #d7fff7;
+        font: 13px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace;
+      }
+
+      main {
+        max-width: 1100px;
+        margin: 0 auto;
+        padding: 24px;
+      }
+
+      h1 {
+        margin: 0 0 12px;
+        font-size: 18px;
+      }
+
+      canvas {
+        display: block;
+        width: 960px;
+        height: 540px;
+        max-width: 100%;
+        border: 1px solid rgba(215, 255, 247, 0.24);
+      }
+
+      pre {
+        overflow: auto;
+        padding: 16px;
+        background: rgba(255, 255, 255, 0.06);
+        border: 1px solid rgba(215, 255, 247, 0.18);
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Abiogenesis perf bench</h1>
+      <canvas id="benchCanvas" width="960" height="540"></canvas>
+      <pre id="results">Starting benchmark...</pre>
+    </main>
+
+    <script type="module">
+      import { AbiogenesisSim } from "/src/abiogenesis/sim.ts";
+      import { Renderer } from "/src/renderer.ts";
+
+      const output = document.querySelector("#results");
+      const canvas = document.querySelector("#benchCanvas");
+
+      const timedMethods = [
+        "updateVents",
+        "updateFlowField",
+        "spawnFood",
+        "mergeDenseFoodIntoClouds",
+        "updateFood",
+        "updateFoodClouds",
+        "updateChemicalHaze",
+        "rebuildSpatialGrids",
+        "updateUpgradeParticles",
+        "updateProtocells"
+      ];
+
+      function write(value) {
+        output.textContent = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+      }
+
+      function createFoodParticle(sim, index, mode) {
+        const id = sim.state.counters.nextChemicalParticleId++;
+        const width = sim.settings.worldWidth;
+        const height = sim.settings.worldHeight;
+        const x = 24 + ((index * 37) % Math.max(1, width - 48));
+        const row = Math.floor(index / Math.max(1, Math.floor(width / 37)));
+        const kind = index % 3 === 0 ? "floaty" : "dense";
+        const settled = mode === "settled" || mode === "settled-moving" || (mode === "mixed" && index % 5 !== 0);
+        const y = settled
+          ? height * (0.8 + ((index % 11) / 11) * 0.12)
+          : height * (0.18 + ((row % 30) / 30) * 0.48);
+
+        return {
+          id,
+          x,
+          y,
+          vx: mode === "settled-moving" ? 0.024 + (index % 4) * 0.004 : settled ? 0.002 * ((index % 3) - 1) : 0.01 * ((index % 5) - 2),
+          vy: mode === "settled-moving" ? 0.004 : settled ? 0.001 : 0.01 * ((index % 7) - 3),
+          age: settled ? 900 + (index % 400) : index % 200,
+          energy: 0.6 + (index % 9) * 0.08,
+          size: kind === "dense" ? 1.8 : 1.15,
+          kind,
+          buoyancy: kind === "dense" ? 0.08 : 0.82,
+          settlingSpeed: kind === "dense" ? 0.16 : 0.012,
+          flowCoupling: kind === "dense" ? 0.45 : 1.05,
+          settled
+        };
+      }
+
+      function seedFood(sim, count, mode) {
+        sim.state.chemicalParticles.length = 0;
+        sim.state.foodClouds.length = 0;
+        sim.state.depositCells.forEach((deposit) => {
+          deposit.amount = 0;
+        });
+
+        for (let index = 0; index < count; index += 1) {
+          sim.state.chemicalParticles.push(createFoodParticle(sim, index, mode));
+        }
+      }
+
+      function instrument(sim) {
+        const timings = Object.fromEntries(timedMethods.map((name) => [name, 0]));
+        for (const name of timedMethods) {
+          const original = sim[name].bind(sim);
+          sim[name] = (...args) => {
+            const start = performance.now();
+            try {
+              return original(...args);
+            } finally {
+              timings[name] += performance.now() - start;
+            }
+          };
+        }
+        return timings;
+      }
+
+      async function runSimCase(options) {
+        const sim = new AbiogenesisSim({
+          worldWidth: 960,
+          worldHeight: 540,
+          environmentVariant: "classic",
+          ventOutput: 0,
+          offscreenFoodInflow: 0,
+          bottomSeepsEnabled: false,
+          secondaryEmittersEnabled: false,
+          chemicalHazeEnabled: options.haze,
+          foodCloudsEnabled: options.clouds,
+          foodCloudActivationParticleCount: 3000,
+          visibleFoodParticleBudget: 5000
+        });
+        sim.applyCommand({ type: "clearProtocells" });
+        seedFood(sim, options.food, options.mode);
+        const timings = instrument(sim);
+
+        for (let index = 0; index < options.warmup; index += 1) sim.step(1);
+        for (const key of Object.keys(timings)) timings[key] = 0;
+
+        const before = sim.getStats();
+        const start = performance.now();
+        for (let index = 0; index < options.steps; index += 1) sim.step(1);
+        const elapsed = performance.now() - start;
+        const after = sim.getStats();
+        const sorted = Object.entries(timings)
+          .sort((a, b) => b[1] - a[1])
+          .map(([name, ms]) => ({ name, ms: Number(ms.toFixed(3)), pct: Number(((ms / elapsed) * 100).toFixed(1)) }));
+
+        return {
+          label: options.label,
+          foodMode: options.mode,
+          inputFood: options.food,
+          steps: options.steps,
+          totalMs: Number(elapsed.toFixed(3)),
+          msPerStep: Number((elapsed / options.steps).toFixed(3)),
+          before: {
+            particles: before.foodParticleCount,
+            settled: before.settledFoodCount,
+            clouds: before.foodCloudCount,
+            deposit: Number(before.depositedFoodAmount.toFixed(2))
+          },
+          after: {
+            particles: after.foodParticleCount,
+            settled: after.settledFoodCount,
+            clouds: after.foodCloudCount,
+            cloudEnergy: Number(after.totalFoodCloudEnergy.toFixed(2)),
+            deposit: Number(after.depositedFoodAmount.toFixed(2))
+          },
+          topMethods: sorted.slice(0, 8)
+        };
+      }
+
+      function renderOnce(renderer, sim, lowPowerMode) {
+        const start = performance.now();
+        renderer.renderAbiogenesisSnapshot(sim.getRenderSnapshot(), {
+          useLiveReferences: true,
+          drawInteractiveOverlays: false,
+          lowPowerMode
+        });
+        return performance.now() - start;
+      }
+
+      async function runRenderCase(options) {
+        const sim = new AbiogenesisSim({
+          worldWidth: 960,
+          worldHeight: 540,
+          environmentVariant: "classic",
+          ventOutput: 0,
+          offscreenFoodInflow: 0,
+          bottomSeepsEnabled: false,
+          secondaryEmittersEnabled: false,
+          chemicalHazeEnabled: false,
+          foodCloudsEnabled: options.clouds,
+          visibleFoodParticleBudget: options.budget
+        });
+        sim.applyCommand({ type: "clearProtocells" });
+        seedFood(sim, options.food, options.mode);
+        sim.state.stats = sim.getStats();
+
+        const renderer = new Renderer(canvas, { useCanvasClientSize: true });
+        const samples = [];
+        for (let index = 0; index < 5; index += 1) renderOnce(renderer, sim, true);
+        for (let index = 0; index < 20; index += 1) samples.push(renderOnce(renderer, sim, true));
+        samples.sort((a, b) => a - b);
+        const average = samples.reduce((total, value) => total + value, 0) / samples.length;
+        return {
+          label: options.label,
+          food: options.food,
+          mode: options.mode,
+          visibleBudget: options.budget,
+          avgRenderMs: Number(average.toFixed(3)),
+          medianRenderMs: Number(samples[Math.floor(samples.length / 2)].toFixed(3)),
+          p95RenderMs: Number(samples[Math.floor(samples.length * 0.95)].toFixed(3))
+        };
+      }
+
+      async function main() {
+        const simCases = [
+          { label: "0 food baseline", food: 0, mode: "active", clouds: false, haze: false, warmup: 5, steps: 25 },
+          { label: "1k active particles", food: 1000, mode: "active", clouds: false, haze: false, warmup: 5, steps: 25 },
+          { label: "5k active particles", food: 5000, mode: "active", clouds: false, haze: false, warmup: 5, steps: 20 },
+          { label: "10k active particles", food: 10000, mode: "active", clouds: false, haze: false, warmup: 3, steps: 12 },
+          { label: "10k mixed, mostly settled", food: 10000, mode: "mixed", clouds: false, haze: false, warmup: 3, steps: 12 },
+          { label: "10k settled but still moving", food: 10000, mode: "settled-moving", clouds: false, haze: false, warmup: 3, steps: 12 },
+          { label: "10k active with cloud merge", food: 10000, mode: "active", clouds: true, haze: false, warmup: 3, steps: 12 },
+          { label: "20k mixed, mostly settled", food: 20000, mode: "mixed", clouds: false, haze: false, warmup: 2, steps: 8 }
+        ];
+        const simResults = [];
+        for (const test of simCases) {
+          write({ status: `Running ${test.label}`, simResults });
+          simResults.push(await runSimCase(test));
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+
+        const renderCases = [
+          { label: "render 1k active", food: 1000, mode: "active", clouds: false, budget: 5000 },
+          { label: "render 10k active budget 5k", food: 10000, mode: "active", clouds: false, budget: 5000 },
+          { label: "render 20k mixed budget 5k", food: 20000, mode: "mixed", clouds: false, budget: 5000 },
+          { label: "render 20k mixed budget 1k", food: 20000, mode: "mixed", clouds: false, budget: 1000 }
+        ];
+        const renderResults = [];
+        for (const test of renderCases) {
+          write({ status: `Running ${test.label}`, simResults, renderResults });
+          renderResults.push(await runRenderCase(test));
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+
+        const results = {
+          userAgent: navigator.userAgent,
+          completedAt: new Date().toISOString(),
+          simResults,
+          renderResults
+        };
+        window.name = JSON.stringify(results);
+        write(results);
+      }
+
+      main().catch((error) => {
+        write(`Benchmark failed:\n${error?.stack ?? error}`);
+      });
+    </script>
+  </body>
+</html>
