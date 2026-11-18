@@ -29,6 +29,13 @@ export const FoodFlag = {
   settled: 2
 } as const;
 
+/** Where this frame's bio arrays came from ("debug" = the debugGuilds=1 URL fake). */
+export type BioSource = "codec" | "cells" | "debug" | "none";
+
+/** Enzyme pathway count (graze, chemolith, photo, engulf, osmotroph). */
+export const BIO_PATHWAYS = 5;
+export const UNKNOWN_GUILD = 255;
+
 export type FrameInputs = {
   /**
    * The snapshot this frame was built from (read-only). Layers read data that is not
@@ -70,6 +77,25 @@ export type FrameInputs = {
   /** MAX_FLAGELLA body-relative attachment angles per cell. */
   cellFlagellaAngles: Float32Array;
   cellImpulseFlash: Float32Array;
+
+  /**
+   * Biology (WP-41/42/45/46), filled by `fillBioInputs` from the codec (worker mode)
+   * or the protocell objects (in-process mode). "none" = no bio data (old saves).
+   */
+  bioSource: BioSource;
+  /** BIO_PATHWAYS efficiencies per cell, 0-1 (graze, chemolith, photo, engulf, osmotroph). */
+  cellEnzymes: Float32Array;
+  /** Dominant pathway (argmax of cellEnzymes). */
+  cellGuild: Uint8Array;
+  /** Colony id (0 = free-living) and member count (capped at 255). */
+  cellColony: Uint32Array;
+  cellColonySize: Uint8Array;
+  /** Controller thrust output -1..1 (0 without a controller) and whether a controller exists. */
+  cellThrust: Float32Array;
+  cellHasController: Uint8Array;
+  /** Endosymbiont count and the first symbiont's guild (UNKNOWN_GUILD = unknown). */
+  cellSymbionts: Uint8Array;
+  cellSymbiontGuild: Uint8Array;
 
   foodCount: number;
   foodCapacity: number;
@@ -129,6 +155,15 @@ export function createFrameInputs(): FrameInputs {
     cellFlagellaCount: new Uint8Array(0),
     cellFlagellaAngles: new Float32Array(0),
     cellImpulseFlash: new Float32Array(0),
+    bioSource: "none",
+    cellEnzymes: new Float32Array(0),
+    cellGuild: new Uint8Array(0),
+    cellColony: new Uint32Array(0),
+    cellColonySize: new Uint8Array(0),
+    cellThrust: new Float32Array(0),
+    cellHasController: new Uint8Array(0),
+    cellSymbionts: new Uint8Array(0),
+    cellSymbiontGuild: new Uint8Array(0),
     foodCount: 0,
     foodCapacity: 0,
     foodId: new Uint32Array(0),
@@ -186,6 +221,14 @@ export function ensureCellCapacity(frame: FrameInputs, count: number): void {
   frame.cellFlagellaCount = grow(frame.cellFlagellaCount, cap);
   frame.cellFlagellaAngles = grow(frame.cellFlagellaAngles, cap * MAX_FLAGELLA);
   frame.cellImpulseFlash = grow(frame.cellImpulseFlash, cap);
+  frame.cellEnzymes = grow(frame.cellEnzymes, cap * BIO_PATHWAYS);
+  frame.cellGuild = grow(frame.cellGuild, cap);
+  frame.cellColony = grow(frame.cellColony, cap);
+  frame.cellColonySize = grow(frame.cellColonySize, cap);
+  frame.cellThrust = grow(frame.cellThrust, cap);
+  frame.cellHasController = grow(frame.cellHasController, cap);
+  frame.cellSymbionts = grow(frame.cellSymbionts, cap);
+  frame.cellSymbiontGuild = grow(frame.cellSymbiontGuild, cap);
   frame.cellCapacity = cap;
 }
 
@@ -307,6 +350,9 @@ export function fromLegacySnapshot(
     }
   }
   out.cellCount = cellCount;
+  fillBioInputs(snapshot, out);
+  if (DEBUG.cells > cellCount && cellCount > 0) replicateCellsForDebug(out, DEBUG.cells);
+  if (DEBUG.guilds) fakeBioForDebug(out);
 
   // Food.
   const food = snapshot.foodParticles;
@@ -357,4 +403,205 @@ export function fromLegacySnapshot(
     out.flowVersion += 1;
   }
   return out;
+}
+
+// ---------------------------------------------------------------- biology adapter (WP-53)
+
+type BioCell = {
+  enzymes?: number[];
+  colonyId?: number;
+  colonySize?: number;
+  ctl?: number[];
+  symbionts?: Array<{ enzymes?: number[]; guild?: number } | null | undefined>;
+};
+
+/** Index of the strongest pathway; ties keep the earlier (graze first). */
+function argmaxPathway(values: ArrayLike<number>, base: number): number {
+  let best = 0;
+  let bestValue = values[base] ?? 0;
+  for (let k = 1; k < BIO_PATHWAYS; k += 1) {
+    const value = values[base + k] ?? 0;
+    if (value > bestValue) {
+      best = k;
+      bestValue = value;
+    }
+  }
+  return best;
+}
+
+/**
+ * Fill the per-cell bio arrays for the cells already in `out` (same order as
+ * `snapshot.protocells`). Worker mode reads the packed `bio.*` codec sections;
+ * in-process mode reads the protocell objects. Allocation-free.
+ */
+export function fillBioInputs(snapshot: AbiogenesisRenderSnapshot, out: FrameInputs): void {
+  const n = out.cellCount;
+  const enzymesOut = out.cellEnzymes;
+  const codec = snapshot.codec;
+  const guild = codec ? codec.find("bio.guild") : null;
+  if (codec && guild && guild.length >= n) {
+    const enzymes = codec.find("bio.enzymes");
+    const colony = codec.find("bio.colony");
+    const colonySize = codec.find("bio.colonySize");
+    const thrust = codec.find("bio.thrust");
+    const symbionts = codec.find("bio.symbionts");
+    const hasEnzymes = !!enzymes && enzymes.length >= n * BIO_PATHWAYS;
+    for (let i = 0; i < n; i += 1) {
+      const g = guild[i] < BIO_PATHWAYS ? guild[i] : 0;
+      out.cellGuild[i] = g;
+      const base = i * BIO_PATHWAYS;
+      for (let k = 0; k < BIO_PATHWAYS; k += 1) enzymesOut[base + k] = hasEnzymes ? enzymes![base + k] / 255 : k === g ? 1 : 0;
+      out.cellColony[i] = colony && colony.length > i ? colony[i] >>> 0 : 0;
+      out.cellColonySize[i] = colonySize && colonySize.length > i ? colonySize[i] : 1;
+      const t = thrust && thrust.length > i ? thrust[i] / 127 : 0;
+      out.cellThrust[i] = t < -1 ? -1 : t > 1 ? 1 : t;
+      out.cellHasController[i] = t !== 0 ? 1 : 0;
+      out.cellSymbionts[i] = symbionts && symbionts.length > i ? symbionts[i] : 0;
+      out.cellSymbiontGuild[i] = UNKNOWN_GUILD;
+    }
+    out.bioSource = "codec";
+    return;
+  }
+
+  const cells = snapshot.protocells;
+  let any = false;
+  for (let i = 0; i < n; i += 1) {
+    const cell = cells[i] as unknown as BioCell;
+    const base = i * BIO_PATHWAYS;
+    const enzymes = cell.enzymes;
+    if (enzymes && enzymes.length > 0) {
+      any = true;
+      for (let k = 0; k < BIO_PATHWAYS; k += 1) {
+        const value = enzymes[k] ?? 0;
+        enzymesOut[base + k] = value > 0 ? (value < 1 ? value : 1) : 0;
+      }
+    } else {
+      for (let k = 0; k < BIO_PATHWAYS; k += 1) enzymesOut[base + k] = k === 0 ? 1 : 0;
+    }
+    out.cellGuild[i] = argmaxPathway(enzymesOut, base);
+    out.cellColony[i] = (cell.colonyId ?? 0) >>> 0;
+    out.cellColonySize[i] = Math.min(255, cell.colonySize ?? 1);
+    const ctl = cell.ctl;
+    const t = ctl ? ctl[6] ?? 0 : 0;
+    out.cellThrust[i] = t < -1 ? -1 : t > 1 ? 1 : t || 0;
+    out.cellHasController[i] = ctl ? 1 : 0;
+    const symbionts = cell.symbionts;
+    const symCount = symbionts ? symbionts.length : 0;
+    out.cellSymbionts[i] = symCount > 255 ? 255 : symCount;
+    let symGuild = UNKNOWN_GUILD;
+    const first = symCount > 0 ? symbionts![0] : null;
+    if (first) {
+      if (typeof first.guild === "number" && first.guild >= 0 && first.guild < BIO_PATHWAYS) symGuild = first.guild;
+      else if (first.enzymes && first.enzymes.length > 0) symGuild = argmaxPathway(first.enzymes, 0);
+    }
+    out.cellSymbiontGuild[i] = symGuild;
+  }
+  out.bioSource = any ? "cells" : "none";
+}
+
+// ---------------------------------------------------------------- dev-only URL params (WP-53)
+//
+// debugGuilds=1  fake guild/enzyme/colony/symbiont/thrust data from cell ids, so
+//                screenshots can show every guild without waiting for evolution.
+// debugCells=N   clone the live cells (jittered across the world) up to N cells,
+//                for renderer CPU/GPU timing at realistic populations.
+// debugProbe=1   cells/particles layers time their CPU update and (with gl.finish,
+//                which stalls the pipeline: timing only) their GPU draws, and
+//                publish them on window.__wp53Stats.
+// None of these change the sim; the first two only change what the renderer draws.
+
+export const RENDER_DEBUG = readDebugParams();
+const DEBUG = RENDER_DEBUG;
+
+function readDebugParams(): { guilds: boolean; cells: number; probe: boolean } {
+  try {
+    const params = new URLSearchParams(typeof location !== "undefined" ? location.search : "");
+    const cells = Number(params.get("debugCells") ?? 0);
+    return {
+      guilds: params.get("debugGuilds") === "1",
+      cells: Number.isFinite(cells) ? Math.min(20000, Math.max(0, Math.floor(cells))) : 0,
+      probe: params.get("debugProbe") === "1"
+    };
+  } catch {
+    return { guilds: false, cells: 0, probe: false };
+  }
+}
+
+/** Rolling debug timings (debugProbe=1 only). */
+export const debugProbeStats: Record<string, number> = {};
+if (DEBUG.probe && typeof window !== "undefined") (window as unknown as { __wp53Stats: Record<string, number> }).__wp53Stats = debugProbeStats;
+
+/** Exponential moving average into debugProbeStats[key]. */
+export function recordDebugProbe(key: string, value: number): void {
+  const prev = debugProbeStats[key];
+  debugProbeStats[key] = prev === undefined ? value : prev * 0.95 + value * 0.05;
+}
+
+function debugHash(value: number): number {
+  let t = (value * 0x9e3779b1) >>> 0;
+  t = Math.imul(t ^ (t >>> 15), 0x2c1b3c6d);
+  t = Math.imul(t ^ (t >>> 12), 0x297a2d39);
+  return ((t ^ (t >>> 15)) >>> 0) / 4294967296;
+}
+
+function replicateCellsForDebug(out: FrameInputs, target: number): void {
+  const count = out.cellCount;
+  ensureCellCapacity(out, target);
+  const width = out.worldWidth;
+  const height = out.worldHeight;
+  for (let i = count; i < target; i += 1) {
+    const s = i % count;
+    // Positions depend only on i (not on the source cell, which shifts as cells are born and die).
+    out.cellId[i] = (0x40000000 + i) >>> 0;
+    out.cellLineage[i] = 1 + Math.floor(debugHash(i * 5 + 7) * 60);
+    const hx = debugHash(i * 2 + 1);
+    const hy = debugHash(i * 2 + 2);
+    out.cellX[i] = hx * width + Math.sin(out.timeSeconds * 0.21 + i * 1.7) * 8;
+    out.cellY[i] = height * (0.12 + 0.72 * hy) + Math.sin(out.timeSeconds * 0.3 + i) * 6;
+    out.cellRadius[i] = out.cellRadius[s];
+    out.cellOrientation[i] = out.cellOrientation[s] + hx * 6.283;
+    out.cellMembrane.copyWithin(i * MEMBRANE_POINTS, s * MEMBRANE_POINTS, (s + 1) * MEMBRANE_POINTS);
+    out.cellColor.copyWithin(i * 3, s * 3, s * 3 + 3);
+    out.cellFlags[i] = out.cellFlags[s];
+    out.cellEnergy[i] = out.cellEnergy[s];
+    out.cellParasite[i] = out.cellParasite[s];
+    out.cellFlagellaCount[i] = out.cellFlagellaCount[s];
+    out.cellFlagellaAngles.copyWithin(i * MAX_FLAGELLA, s * MAX_FLAGELLA, (s + 1) * MAX_FLAGELLA);
+    out.cellImpulseFlash[i] = out.cellImpulseFlash[s];
+    out.cellEnzymes.copyWithin(i * BIO_PATHWAYS, s * BIO_PATHWAYS, (s + 1) * BIO_PATHWAYS);
+    out.cellGuild[i] = out.cellGuild[s];
+    out.cellColony[i] = 0;
+    out.cellColonySize[i] = 1;
+    out.cellThrust[i] = out.cellThrust[s];
+    out.cellHasController[i] = out.cellHasController[s];
+    out.cellSymbionts[i] = out.cellSymbionts[s];
+    out.cellSymbiontGuild[i] = out.cellSymbiontGuild[s];
+  }
+  out.cellCount = target;
+}
+
+function fakeBioForDebug(out: FrameInputs): void {
+  const n = out.cellCount;
+  const bucket = 34; // spatial bucket (world px) that becomes a fake colony
+  for (let i = 0; i < n; i += 1) {
+    const lineage = out.cellLineage[i];
+    const id = out.cellId[i];
+    const g = Math.min(BIO_PATHWAYS - 1, Math.floor(debugHash(lineage ^ 0x51ed) * BIO_PATHWAYS));
+    const base = i * BIO_PATHWAYS;
+    for (let k = 0; k < BIO_PATHWAYS; k += 1) out.cellEnzymes[base + k] = 0.05;
+    out.cellEnzymes[base + g] = 0.9;
+    const mix = debugHash(lineage * 3 + 1);
+    if (mix < 0.3) out.cellEnzymes[base + ((g + 1 + Math.floor(mix * 13)) % BIO_PATHWAYS)] = 0.8;
+    out.cellGuild[i] = argmaxPathway(out.cellEnzymes, base);
+    const colonial = debugHash(lineage * 5 + 2) < 0.5;
+    out.cellColony[i] = colonial ? 1 + Math.floor(out.cellX[i] / bucket) + 4096 * Math.floor(out.cellY[i] / bucket) : 0;
+    out.cellColonySize[i] = colonial ? 2 : 1;
+    const sym = debugHash(id * 11 + 3);
+    out.cellSymbionts[i] = sym < 0.25 ? 1 + Math.floor(sym * 12) : 0;
+    out.cellSymbiontGuild[i] = sym < 0.12 ? 2 : sym < 0.25 ? 1 : UNKNOWN_GUILD;
+    const ctl = debugHash(id * 17 + 5) < 0.5;
+    out.cellHasController[i] = ctl ? 1 : 0;
+    out.cellThrust[i] = ctl ? Math.max(0, Math.sin(out.timeSeconds * 0.9 + (id % 97))) : 0;
+  }
+  out.bioSource = "debug";
 }
