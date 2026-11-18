@@ -46,6 +46,7 @@ import {
   type PoreSite
 } from "../world/classicGeometry";
 import { mulberry32Next, mulberry32Value, random, withRandomSource } from "../runtime/rng";
+import { EnvironmentFields } from "./env/fields";
 import {
   EDDY_OP_STRIDE,
   TERRAIN_OP_CHANNEL,
@@ -226,7 +227,8 @@ const DEFAULT_SETTINGS: AbiogenesisSettings = {
   speciesDivergenceThreshold: 1.5,
   speciesExtinctionGraceTicks: 300,
   speciesStatsUpdateInterval: 60,
-  maxHistoryEvents: 500
+  maxHistoryEvents: 500,
+  environmentFieldsEnabled: true
 };
 
 const DEFAULT_HABITAT_ZONES: HabitatZone[] = [
@@ -538,6 +540,8 @@ export class AbiogenesisSim {
   /** WP-44: crowding stress multiplier on upkeep, refreshed once per tick. */
   private crowdingMultiplier = 1;
   private readonly randomSource = (): number => this.nextRandom();
+  /** WP-30 chemistry fields (T, R, O, C, light). Read-only consumers of flow; see env/fields.ts. */
+  envFields: EnvironmentFields;
 
   constructor(options: Partial<AbiogenesisSettings> = {}, randomSeed = createSimulationRandomSeed()) {
     this.settings = { ...DEFAULT_SETTINGS, ...options };
@@ -549,6 +553,7 @@ export class AbiogenesisSim {
       () => createInitialState(this.settings, seed, initialRandom.state)
     );
     this.state.randomState = initialRandom.state;
+    this.envFields = new EnvironmentFields(this.settings, this.state.flowField);
     this.withRandom(() => {
       this.resetVentRuntimeState();
       this.secondaryEmitterBudgets = this.state.foodEmitters.map(() => 0);
@@ -571,6 +576,7 @@ export class AbiogenesisSim {
     if (this.volcanicEventTimer > 0) this.volcanicEventTimer = Math.max(0, this.volcanicEventTimer - dt);
     this.updateVents(dt);
     this.maybeUpdateFlowField(dt);
+    this.envFields.step(this.state, this.settings, dt);
     this.spawnFood(dt);
     this.mergeDenseFoodIntoClouds(dt);
     this.updateFood(dt);
@@ -609,7 +615,8 @@ export class AbiogenesisSim {
       species: this.state.species,
       historyEvents: this.state.historyEvents,
       milestones: this.state.milestones?.log,
-      dominantSpeciesId: this.state.dominantSpeciesId
+      dominantSpeciesId: this.state.dominantSpeciesId,
+      envFields: this.envFields
     };
   }
 
@@ -638,6 +645,7 @@ export class AbiogenesisSim {
 
   getStateSnapshot(): AbiogenesisState {
     this.captureRuntimeState();
+    this.state.env = this.envFields.serialize();
     return cloneState(this.state);
   }
 
@@ -656,6 +664,7 @@ export class AbiogenesisSim {
       ensureTaxonomyState(this.state, this.settings);
       this.rebuildRuntimeFromState("clear");
     });
+    this.envFields.reset(this.settings, this.state.flowField);
   }
 
   RebuildSimulationFromState(state: Partial<AbiogenesisState>): void {
@@ -683,12 +692,14 @@ export class AbiogenesisSim {
       ensureTaxonomyState(candidate.state, candidate.settings);
       candidate.rebuildRuntimeFromState("load-validation", true);
     });
+    candidate.envFields.restore(state.env, candidate.settings, candidate.state.flowField);
     // Load-time repairs may draw random numbers; they must not advance the saved
     // stream, or a resumed world would diverge from the one that was saved.
     candidate.state.randomState = loadedRandom.randomState;
 
     this.settings = candidate.settings;
     this.state = candidate.state;
+    this.envFields = candidate.envFields;
     this.adoptRuntimeState(candidate);
   }
 
@@ -3686,6 +3697,7 @@ export class AbiogenesisSim {
       upgrade.y *= sy;
     }
     this.markFlowFieldDirty();
+    this.envFields.syncLayout(this.settings, this.state.flowField);
     this.loggedImageSourceMapping = false;
     this.logImageSourceMappingOnce("resize");
   }

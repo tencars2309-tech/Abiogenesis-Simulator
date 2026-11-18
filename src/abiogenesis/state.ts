@@ -227,6 +227,8 @@ export type AbiogenesisSettings = {
   speciesExtinctionGraceTicks: number;
   speciesStatsUpdateInterval: number;
   maxHistoryEvents: number;
+  /** WP-30 environment fields (T, R, O, C). Missing = enabled. */
+  environmentFieldsEnabled?: boolean;
 };
 
 export type AbiogenesisStats = {
@@ -638,6 +640,8 @@ export type AbiogenesisState = {
   species: Record<SpeciesId, SpeciesRecord>;
   historyEvents: TankHistoryEvent[];
   dominantSpeciesId?: SpeciesId;
+  /** WP-30 environment fields, written by getStateSnapshot(). Old saves omit it and load fresh fields. */
+  env?: import("./env/types").EnvironmentFieldsState;
 };
 
 export type AbiogenesisRenderSnapshot = {
@@ -660,6 +664,8 @@ export type AbiogenesisRenderSnapshot = {
   /** WP-48: latest milestones for captions (newest last). */
   milestones?: MilestoneRecord[];
   dominantSpeciesId?: SpeciesId;
+  /** WP-30 live environment fields (shared typed arrays; read-only for renderers). */
+  envFields?: import("./env/types").EnvironmentFieldsView;
 };
 
 export type AbiogenesisCommand =
