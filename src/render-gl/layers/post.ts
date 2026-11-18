@@ -1,13 +1,22 @@
-// Post (WP-20 first pass; WP-55 owns the polish).
+// Post (WP-20 first pass, WP-55 polish).
 //  - "trailFade": last frame's entity buffer x retain (0.68^(dt*60)) into this frame's.
-//  - "bloom": bright-pass of scene-over-trail at quarter res, separable blur, an
-//    eighth-res level for the wide falloff.
-//  - "composite": scene over trail + bloom (calm zone -20%), tonemap shoulder,
+//  - "bloom": split bright-pass at quarter res: entities (trail buffer) from a low
+//    threshold, the static scene (ember mouths, rims) only from a high one at a
+//    reduced weight, so structures never bloom harshly. Separable blur, plus an
+//    eighth-res level for the wide falloff (skipped on the low-power path).
+//  - "composite": scene over trail + bloom (calm zone -20%), moment accents (WP-56:
+//    milestone light swell, volcanic shake <= 3 px and warmth), tonemap shoulder,
 //    grade, vignette, dither, to the screen.
+//
+// Low power (`lowPower`): bloom uses the quarter-res level only (no eighth-res
+// downsample/blur, one fewer texture fetch per pixel in the composite). The frame
+// graph already caps DPR at 1 there; trails stay full-res because the trail buffer
+// holds the cells themselves (a half-res trail would blur them).
 import type { FrameInputs } from "../frameInputs";
 import type { Pass, RenderContext, RenderLayer } from "../frameGraph";
 import { FULLSCREEN_VS, bindTarget, bindTexture, createProgram, deleteProgram, type Program, type RenderTarget } from "../gl";
-import { CALM_ZONE, GLOW, POST, TRAILS, trailRetain } from "../tokens";
+import { BLOOM, CALM_ZONE, GLOW, MOMENTS, POST, TRAILS, trailRetain } from "../tokens";
+import { momentGlobalsFor } from "./moments";
 
 const FADE_FS = `#version 300 es
 precision highp float;
@@ -20,36 +29,44 @@ void main() {
   outColor = max(texture(uPrev, vUv) * uRetain - uBias, vec4(0.0));
 }`;
 
-// 4 bilinear taps = a 4x4 box: full res -> quarter res. Optionally composites
-// scene + trail and applies the soft-knee bright-pass.
+// 4 bilinear taps = a 4x4 box: full res -> quarter res. In composite mode it reads
+// the scene and the entity trail separately and applies a soft-knee bright-pass to
+// each: entities from a low threshold, the scene from a high one at a lower weight.
 const DOWN_FS = `#version 300 es
 precision highp float;
 in vec2 vUv;
 uniform sampler2D uSource;
 uniform sampler2D uTrail;
 uniform vec2 uTexel;       // source texel size
-uniform float uComposite;  // 1 = scene over trail + bright-pass
-uniform float uThreshold;
-uniform float uKnee;
+uniform float uComposite;  // 1 = split bright-pass of scene + trail
+uniform vec2 uEntityPass;  // threshold, knee
+uniform vec3 uScenePass;   // threshold, knee, weight
 out vec4 outColor;
-vec3 fetch(vec2 uv) {
-  vec3 c = texture(uSource, uv).rgb;
-  if (uComposite > 0.5) {
-    vec4 t = texture(uTrail, uv);
-    c = c * (1.0 - t.a) + t.rgb;
-  }
-  return c;
+vec3 brightPass(vec3 c, float threshold, float knee) {
+  float l = max(c.r, max(c.g, c.b));
+  float soft = clamp(l - threshold + knee, 0.0, 2.0 * knee);
+  soft = soft * soft / (4.0 * knee + 1e-5);
+  return c * (max(soft, l - threshold) / max(l, 1e-5));
 }
 void main() {
   vec2 o = uTexel;
-  vec3 c = 0.25 * (fetch(vUv + vec2(-o.x, -o.y)) + fetch(vUv + vec2(o.x, -o.y)) + fetch(vUv + vec2(-o.x, o.y)) + fetch(vUv + vec2(o.x, o.y)));
-  if (uComposite > 0.5) {
-    float l = max(c.r, max(c.g, c.b));
-    float soft = clamp(l - uThreshold + uKnee, 0.0, 2.0 * uKnee);
-    soft = soft * soft / (4.0 * uKnee + 1e-5);
-    float contribution = max(soft, l - uThreshold) / max(l, 1e-5);
-    c *= contribution;
+  vec2 uv0 = vUv + vec2(-o.x, -o.y);
+  vec2 uv1 = vUv + vec2(o.x, -o.y);
+  vec2 uv2 = vUv + vec2(-o.x, o.y);
+  vec2 uv3 = vUv + vec2(o.x, o.y);
+  if (uComposite < 0.5) {
+    outColor = vec4(0.25 * (texture(uSource, uv0).rgb + texture(uSource, uv1).rgb + texture(uSource, uv2).rgb + texture(uSource, uv3).rgb), 1.0);
+    return;
   }
+  vec4 t0 = texture(uTrail, uv0);
+  vec4 t1 = texture(uTrail, uv1);
+  vec4 t2 = texture(uTrail, uv2);
+  vec4 t3 = texture(uTrail, uv3);
+  // The scene as seen behind the entities (occluded where cells cover it).
+  vec3 scene = 0.25 * (texture(uSource, uv0).rgb * (1.0 - t0.a) + texture(uSource, uv1).rgb * (1.0 - t1.a)
+    + texture(uSource, uv2).rgb * (1.0 - t2.a) + texture(uSource, uv3).rgb * (1.0 - t3.a));
+  vec3 entity = 0.25 * (t0.rgb + t1.rgb + t2.rgb + t3.rgb);
+  vec3 c = brightPass(entity, uEntityPass.x, uEntityPass.y) + brightPass(scene, uScenePass.x, uScenePass.y) * uScenePass.z;
   outColor = vec4(c, 1.0);
 }`;
 
@@ -90,6 +107,12 @@ uniform float uVignetteStart;
 uniform float uAspect;
 uniform float uDither;
 uniform float uFrame;
+// WP-56 moment accents.
+uniform vec2 uShake;       // uv offset (volcanic, <= 3 px)
+uniform float uExposure;   // 1 + milestone swell
+uniform float uSwellBloom; // bloom gain during a swell
+uniform vec3 uSwellLift;   // light from above during a swell
+uniform vec3 uWarm;        // volcanic warmth (rgb x strength x envelope)
 out vec4 outColor;
 float hash12(vec2 p) {
   vec3 p3 = fract(vec3(p.xyx) * 0.1031);
@@ -102,12 +125,20 @@ vec3 shoulder(vec3 c) {
   return mix(c, compressed, step(uShoulder, c));
 }
 void main() {
-  vec3 scene = texture(uScene, vUv).rgb;
-  vec4 trail = texture(uTrail, vUv);
+  vec2 uv = vUv + uShake;
+  vec3 scene = texture(uScene, uv).rgb;
+  vec4 trail = texture(uTrail, uv);
   vec3 c = scene * (1.0 - trail.a) + trail.rgb;
-  vec3 bloom = texture(uBloomQ, vUv).rgb * uBloomQWeight + texture(uBloomE, vUv).rgb * uBloomEWeight;
+#ifdef LOW_POWER
+  vec3 bloom = texture(uBloomQ, uv).rgb * uBloomQWeight;
+#else
+  vec3 bloom = texture(uBloomQ, uv).rgb * uBloomQWeight + texture(uBloomE, uv).rgb * uBloomEWeight;
+#endif
   float calm = 1.0 - smoothstep(uCalmWidth - uCalmFeather, uCalmWidth + uCalmFeather, vUv.x);
-  c += bloom * uBloom * (1.0 + uCalmBloom * calm);
+  c += bloom * uBloom * uSwellBloom * (1.0 + uCalmBloom * calm);
+  // vUv.y is 0 at the bottom: the swell comes from above, the warmth from below.
+  c = c * uExposure + uSwellLift * (0.3 + 0.7 * vUv.y);
+  c = c * (1.0 + uWarm * 1.6) + uWarm * 0.1 * (1.0 - vUv.y);
   c = shoulder(max(c, 0.0));
   c = c + uLift * (1.0 - c);
   c = pow(c, vec3(uGamma));
@@ -120,6 +151,9 @@ void main() {
   c += n * uDither / 255.0;
   outColor = vec4(c, 1.0);
 }`;
+
+/** Top-water tint for the milestone swell's light from above (x swell). */
+const SWELL_LIFT_RGB = [0.01, 0.022, 0.032] as const;
 
 export class PostLayer implements RenderLayer {
   readonly name = "post";
@@ -137,7 +171,8 @@ export class PostLayer implements RenderLayer {
     this.fade = createProgram(gl, "post.trailFade", FULLSCREEN_VS, FADE_FS);
     this.down = createProgram(gl, "post.down", FULLSCREEN_VS, DOWN_FS);
     this.blur = createProgram(gl, "post.blur", FULLSCREEN_VS, BLUR_FS);
-    this.composite = createProgram(gl, "post.composite", FULLSCREEN_VS, COMPOSITE_FS);
+    const compositeSource = ctx.lowPower ? COMPOSITE_FS.replace("#version 300 es\n", "#version 300 es\n#define LOW_POWER 1\n") : COMPOSITE_FS;
+    this.composite = createProgram(gl, "post.composite", FULLSCREEN_VS, compositeSource);
   }
 
   resize(): void {}
@@ -185,17 +220,18 @@ export class PostLayer implements RenderLayer {
     const e0 = t.bloomEighth.read;
     const e1 = t.bloomEighth.write;
 
-    // Full -> quarter, bright-pass of the composited image.
+    // Full -> quarter, split bright-pass of entities and scene.
     bindTarget(gl, q0);
     gl.useProgram(down.handle);
     bindTexture(gl, 0, t.scene.texture, down.u("uSource"));
     bindTexture(gl, 1, t.trail.write.texture, down.u("uTrail"));
     gl.uniform2f(down.u("uTexel"), 1 / t.scene.width, 1 / t.scene.height);
     gl.uniform1f(down.u("uComposite"), 1);
-    gl.uniform1f(down.u("uThreshold"), POST.bloomThreshold);
-    gl.uniform1f(down.u("uKnee"), POST.bloomKnee);
+    gl.uniform2f(down.u("uEntityPass"), BLOOM.entityThreshold, BLOOM.entityKnee);
+    gl.uniform3f(down.u("uScenePass"), BLOOM.sceneThreshold, BLOOM.sceneKnee, BLOOM.sceneWeight);
     this.ctx.fullscreen.draw();
     this.blurPair(q0, q1);
+    if (this.ctx.lowPower) return;
 
     // Quarter -> eighth for the wide falloff.
     bindTarget(gl, e0);
@@ -229,13 +265,14 @@ export class PostLayer implements RenderLayer {
     if (!program) return;
     const gl = this.ctx.gl;
     const t = this.ctx.targets;
+    const lowPower = this.ctx.lowPower;
     gl.useProgram(program.handle);
     bindTexture(gl, 0, t.scene.texture, program.u("uScene"));
     bindTexture(gl, 1, t.trail.write.texture, program.u("uTrail"));
     bindTexture(gl, 2, t.bloomQuarter.read.texture, program.u("uBloomQ"));
-    bindTexture(gl, 3, t.bloomEighth.read.texture, program.u("uBloomE"));
+    bindTexture(gl, 3, lowPower ? null : t.bloomEighth.read.texture, program.u("uBloomE"));
     gl.uniform1f(program.u("uBloom"), GLOW.bloomIntensity);
-    gl.uniform1f(program.u("uBloomQWeight"), POST.bloomQuarterWeight);
+    gl.uniform1f(program.u("uBloomQWeight"), lowPower ? BLOOM.lowPowerQuarterWeight : POST.bloomQuarterWeight);
     gl.uniform1f(program.u("uBloomEWeight"), POST.bloomEighthWeight);
     gl.uniform1f(program.u("uCalmWidth"), CALM_ZONE.widthFrac);
     gl.uniform1f(program.u("uCalmFeather"), CALM_ZONE.featherFrac);
@@ -248,6 +285,17 @@ export class PostLayer implements RenderLayer {
     gl.uniform1f(program.u("uAspect"), frame.worldWidth / Math.max(1, frame.worldHeight));
     gl.uniform1f(program.u("uDither"), POST.ditherAmplitude);
     gl.uniform1f(program.u("uFrame"), this.frameIndex % 4096);
+    // WP-56 moment accents, published by MomentsLayer for this frame graph (zero without it).
+    const moments = momentGlobalsFor(this.ctx);
+    const swell = moments.swell;
+    // Shake is in device px, y down; uv is y up.
+    gl.uniform2f(program.u("uShake"), moments.shakeX / Math.max(1, this.ctx.deviceWidth), -moments.shakeY / Math.max(1, this.ctx.deviceHeight));
+    gl.uniform1f(program.u("uExposure"), 1 + MOMENTS.swell.exposure * swell);
+    gl.uniform1f(program.u("uSwellBloom"), 1 + MOMENTS.swell.bloom * swell);
+    gl.uniform3f(program.u("uSwellLift"), SWELL_LIFT_RGB[0] * swell, SWELL_LIFT_RGB[1] * swell, SWELL_LIFT_RGB[2] * swell);
+    const warm = MOMENTS.volcanic.warmth * moments.warmth;
+    const warmRgb = MOMENTS.volcanic.warmRgb;
+    gl.uniform3f(program.u("uWarm"), warmRgb[0] * warm, warmRgb[1] * warm, warmRgb[2] * warm);
     this.ctx.fullscreen.draw();
     // Leave no textures bound that a later pass might render into.
     for (let unit = 3; unit >= 0; unit -= 1) bindTexture(gl, unit, null, null);

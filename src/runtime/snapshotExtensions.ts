@@ -5,4 +5,5 @@
 // data (WP-40+). Add ONE import line per job; keep the registering module in the
 // job's own folder.
 import "./extensions/bioEnvSnapshot";
+import "./extensions/milestonesSnapshot";
 export {};
