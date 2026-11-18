@@ -87,10 +87,13 @@ export type MovementImpulseResult = {
   energyCost: number;
 };
 
-export function ensureBodyOrientation(cell: Protocell, fallbackAngle = random() * TAU): void {
+export function ensureBodyOrientation(cell: Protocell, fallbackAngle?: number): void {
   if (!Number.isFinite(cell.orientation)) {
     const movementHeading = cell.features.movement?.headingOffset;
-    cell.orientation = wrapAngle(typeof movementHeading === "number" && Number.isFinite(movementHeading) ? movementHeading : fallbackAngle);
+    // Only draw a random heading when one is actually needed (WP-14 follow-up).
+    cell.orientation = wrapAngle(
+      typeof movementHeading === "number" && Number.isFinite(movementHeading) ? movementHeading : fallbackAngle ?? random() * TAU
+    );
   } else {
     cell.orientation = wrapAngle(cell.orientation);
   }
@@ -291,6 +294,8 @@ export function predationSuccessChance(predator: Protocell, prey: Protocell): nu
   const base = 0.2 + 0.55 * sizeAdvantage + 0.06 * (level - 1);
   const wallGap = cellWallLevel(prey) - lyticBreachLevel(predator);
   const armour = wallGap <= 0 ? 1 : wallGap === 1 ? 0.35 : 0.1;
+  // An overwhelming size advantage against unarmoured prey is decisive.
+  if (sizeRatio >= 3 && armour === 1) return 1;
   return clamp(base * armour, 0, 0.95);
 }
 

@@ -527,6 +527,10 @@ export class AbiogenesisSim {
   private ventLiftJet = new Float64Array(0);
   private ventLiftFlowScale = 1;
   private readonly protocellFlowScratch: FlowSample = { vx: 0, vy: 0 };
+  private readonly protocellSwellScratch: FlowSample = { vx: 0, vy: 0 };
+  private cellSwellGrid = { key: "", tick: -1, width: 0, height: 0, vx: new Float32Array(0), vy: new Float32Array(0) };
+  private cellFloorTable = new Float32Array(0);
+  private cellFloorKey = "";
   private poreSites: PoreSite[] = [];
   private readonly controllerInputs = new Float64Array(CONTROLLER_INPUTS);
   private readonly colonyScratch = new Map<number, { n: number; x: number; y: number; vx: number; vy: number; energy: number; size: number }>();
@@ -2668,7 +2672,10 @@ export class AbiogenesisSim {
       // A predator earlier in iteration order may already have consumed this cell.
       if (deadIds.has(cell.id)) continue;
 
-      ensureEnergyFields(cell, this.settings);
+      // Full field validation is staggered (traits only change at birth and lab edits);
+      // every tick just keeps energy in range.
+      if ((this.state.elapsedTicks + cell.id) % 30 === 0) ensureEnergyFields(cell, this.settings);
+      else if (cell.energy > cell.maxEnergy) cell.energy = cell.maxEnergy;
       const isCarnivore = Boolean(cell.features.carnivorous);
       cell.energy -= this.cellMetabolicCost(cell) * dt;
       if (cell.energy <= 0) {
@@ -2678,7 +2685,7 @@ export class AbiogenesisSim {
       }
 
       // Dedicated scratch: nothing else in this iteration samples into it.
-      const flow = this.sampleFlow(cell.x, cell.y, this.protocellFlowScratch);
+      const flow = this.sampleCellFlow(cell.x, cell.y, this.protocellFlowScratch);
       const flowStrength = Math.hypot(flow.vx, flow.vy);
       const sinkRate = protocellSinkRate(cell);
       const massFactor = 1 / (1 + cell.size * 0.62);
@@ -2723,7 +2730,7 @@ export class AbiogenesisSim {
       cell.vy *= Math.pow(clamp(0.9 - cell.morphology.drag * 0.2 + movementSlip * 0.05, 0.66, 0.93), dt);
 
       const collisionRadius = cell.size * 1.25;
-      const floorY = substrateSurfaceY(cell.x, this.settings.worldWidth, this.settings.worldHeight, this.settings) - collisionRadius - 2;
+      const floorY = this.cellFloorY(cell.x) - collisionRadius - 2;
       let touchingSubstrate = false;
       const offscreenMargin = Math.max(32, collisionRadius * 3);
       if (cell.x < -offscreenMargin || cell.x > width + offscreenMargin || cell.y < -offscreenMargin) {
@@ -3689,6 +3696,109 @@ export class AbiogenesisSim {
     const buckets = habitatZoneBucketsFor(this.state.habitatZones, width, height);
     const habitat = sampleHabitatZones(this.state.habitatZones, x, y, width, height, this.state.elapsedTicks, buckets);
     return this.sampleFlowWithHabitat(x, y, habitat, out);
+  }
+
+  /**
+   * Flow for protocells. Same as sampleFlow() except the direct swell term comes
+   * from a coarse grid refreshed every few ticks instead of being evaluated per
+   * cell. Cells are biology (not pinned by the golden flow test), and this is
+   * the dominant cost in crowded worlds. Food and clouds still use sampleFlow().
+   */
+  private sampleCellFlow(x: number, y: number, out: FlowSample): FlowSample {
+    const width = this.settings.worldWidth;
+    const height = this.settings.worldHeight;
+    const buckets = habitatZoneBucketsFor(this.state.habitatZones, width, height);
+    const habitat = sampleHabitatZones(this.state.habitatZones, x, y, width, height, this.state.elapsedTicks, buckets);
+    const field = this.state.flowField;
+    const gx = clamp((x / Math.max(1, width)) * (field.width - 1), 0, field.width - 1);
+    const gy = clamp((y / Math.max(1, height)) * (field.height - 1), 0, field.height - 1);
+    const x0 = Math.floor(gx);
+    const y0 = Math.floor(gy);
+    const x1 = Math.min(field.width - 1, x0 + 1);
+    const y1 = Math.min(field.height - 1, y0 + 1);
+    const tx = gx - x0;
+    const ty = gy - y0;
+    out.vx = lerp(lerp(field.vx[y0 * field.width + x0], field.vx[y0 * field.width + x1], tx), lerp(field.vx[y1 * field.width + x0], field.vx[y1 * field.width + x1], tx), ty);
+    out.vy = lerp(lerp(field.vy[y0 * field.width + x0], field.vy[y0 * field.width + x1], tx), lerp(field.vy[y1 * field.width + x0], field.vy[y1 * field.width + x1], tx), ty);
+    const swell = this.cellSwellGridFor();
+    const sx = clamp((x / Math.max(1, width)) * (swell.width - 1), 0, swell.width - 1);
+    const sy = clamp((y / Math.max(1, height)) * (swell.height - 1), 0, swell.height - 1);
+    const sx0 = Math.floor(sx);
+    const sy0 = Math.floor(sy);
+    const sx1 = Math.min(swell.width - 1, sx0 + 1);
+    const sy1 = Math.min(swell.height - 1, sy0 + 1);
+    const ux = sx - sx0;
+    const uy = sy - sy0;
+    out.vx += lerp(lerp(swell.vx[sy0 * swell.width + sx0], swell.vx[sy0 * swell.width + sx1], ux), lerp(swell.vx[sy1 * swell.width + sx0], swell.vx[sy1 * swell.width + sx1], ux), uy);
+    out.vy += lerp(lerp(swell.vy[sy0 * swell.width + sx0], swell.vy[sy0 * swell.width + sx1], ux), lerp(swell.vy[sy1 * swell.width + sx0], swell.vy[sy1 * swell.width + sx1], ux), uy);
+    const habitatScale = usesImageMappedEnvironment(this.settings) ? 0.55 : 1;
+    const habitatFlowMultiplier = 1 + (habitat.flowMultiplier - 1) * habitatScale;
+    out.vx = clamp(out.vx * habitatFlowMultiplier + habitat.vx * habitatScale, -0.5, 0.5);
+    out.vy = clamp(out.vy * habitatFlowMultiplier + habitat.vy * habitatScale, -0.78, 0.22);
+    return out;
+  }
+
+  /** Coarse grid of the direct swell term for cells, refreshed every 3 ticks. */
+  private cellSwellGridFor(): { width: number; height: number; vx: Float32Array; vy: Float32Array } {
+    const width = this.settings.worldWidth;
+    const height = this.settings.worldHeight;
+    const key = `${width}x${height}`;
+    const grid = this.cellSwellGrid;
+    if (grid.key === key && this.state.elapsedTicks - grid.tick < 3 && this.state.elapsedTicks >= grid.tick) return grid;
+    const gridWidth = 64;
+    const gridHeight = 36;
+    if (grid.vx.length !== gridWidth * gridHeight) {
+      grid.vx = new Float32Array(gridWidth * gridHeight);
+      grid.vy = new Float32Array(gridWidth * gridHeight);
+    }
+    grid.width = gridWidth;
+    grid.height = gridHeight;
+    const strataMap = isStrataVentMap(this.settings);
+    const sample = this.protocellSwellScratch;
+    for (let row = 0; row < gridHeight; row += 1) {
+      const y = (row / (gridHeight - 1)) * height;
+      for (let col = 0; col < gridWidth; col += 1) {
+        const x = (col / (gridWidth - 1)) * width;
+        sample.vx = 0;
+        sample.vy = 0;
+        addDirectSwellFlow(
+          x,
+          y,
+          sample,
+          width,
+          height,
+          this.state.elapsedTicks,
+          this.settings.oceanSwell * (strataMap ? 0.82 : 1),
+          this.settings.bottomCurrentStrength * (strataMap ? 0.82 : 1),
+          this.settings.eddyStrength * (strataMap ? 0.72 : 1)
+        );
+        grid.vx[row * gridWidth + col] = sample.vx;
+        grid.vy[row * gridWidth + col] = sample.vy;
+      }
+    }
+    grid.key = key;
+    grid.tick = this.state.elapsedTicks;
+    return grid;
+  }
+
+  /** Floor height for cells from a per-pixel table (classic); image maps use the exact profile. */
+  private cellFloorY(x: number): number {
+    if (usesImageMappedEnvironment(this.settings)) {
+      return substrateSurfaceY(x, this.settings.worldWidth, this.settings.worldHeight, this.settings);
+    }
+    const width = Math.max(1, Math.round(this.settings.worldWidth));
+    const key = `${width}x${this.settings.worldHeight}`;
+    if (this.cellFloorKey !== key) {
+      this.cellFloorTable = new Float32Array(width + 2);
+      for (let px = 0; px <= width + 1; px += 1) {
+        this.cellFloorTable[px] = classicFloorY(px, this.settings.worldWidth, this.settings.worldHeight);
+      }
+      this.cellFloorKey = key;
+    }
+    const position = clamp(x, 0, width);
+    const left = Math.floor(position);
+    const t = position - left;
+    return this.cellFloorTable[left] * (1 - t) + this.cellFloorTable[left + 1] * t;
   }
 
   private sampleFlowWithHabitat(x: number, y: number, habitat: HabitatSample, out: FlowSample = { vx: 0, vy: 0 }): FlowSample {
