@@ -4,27 +4,27 @@ import {
   activateRhythmicBeating,
   canPredatorEat,
   carnivoryLevel,
-  createInitialCarnivorousTrait,
   createInitialMovementTrait,
   ensureBodyOrientation,
   normalizeCarnivorousTrait,
+  effectivePreySize,
   predationSuccessChance,
   updateBodyOrientation,
   type FeatureJumpResult
 } from "./features";
 import { SpatialGrid } from "./spatialGrid";
+import { LIVE_SETTINGS, applyLiveSetting } from "./liveSettings";
+import { BURROW_MIN, HOLDFAST_GRIP, expressGenome, keyDistance, normalizeGenome } from "./bio/genome";
 import {
-  createFounderGenome,
-  expressGenome,
+  ENZYME,
+  copyHeritable,
+  deriveTraits,
   featureKinds,
-  genomeFromPhenotype,
-  mutateGenome,
-  keyDistance,
-  normalizeGenome,
-  transferGene,
-  type GenomeLimits
-} from "./bio/genome";
-import { METABOLISM, grazeEfficiency, metabolize } from "./bio/metabolism";
+  founderTraits,
+  mutateHeritable,
+  transferTrait,
+  type HeredityLimits, type V4Genetics, V4 } from "./bio/heredity";
+import { METABOLISM, grazeEfficiency, metabolize, pathwayPotential } from "./bio/metabolism";
 import { ENV_C, ENV_O, ENV_R, ENV_T } from "./env/fields";
 import {
   MAT_BIN_WIDTH,
@@ -36,6 +36,8 @@ import {
   createHabitatState,
   matBinCount,
   matHeightAt,
+  normalizeMatBands,
+  parseHexColour,
   poreAt,
   updateMats,
   type PoreIndex
@@ -55,13 +57,26 @@ import {
   CLASSIC_EDDY_ZONES as EDDY_ZONES,
   CLASSIC_TERRAIN_FEATURES as TERRAIN_FEATURES,
   CLASSIC_VENTS as DEFAULT_VENTS,
-  chimneySurfacePoint,
-  classicFloorY,
-  generatePoreSites,
-  ventBaseYFromGeometry,
-  ventMouthYFromGeometry,
   type PoreSite
 } from "../world/classicGeometry";
+import {
+  TERRARIUM_BOTTOM_SEEPS,
+  TERRARIUM_EMITTERS,
+  TERRARIUM_HABITAT_ZONES,
+  TERRARIUM_VARIANT,
+  TERRARIUM_VENTS
+} from "../world/terrariumGeometry";
+import {
+  geometryChimneyPoint,
+  geometryFloorY,
+  geometryPoreSites,
+  geometryTerrain,
+  geometryVentBaseY,
+  geometryVentChemistry,
+  geometryVentMouthY,
+  type Terrain,
+  type TerrainProbe
+} from "../world/worldGeometry";
 import { mulberry32Next, mulberry32Value, random, withRandomSource } from "../runtime/rng";
 import { EnvironmentFields } from "./env/fields";
 import {
@@ -101,6 +116,9 @@ import {
   recordSpeciesPredation,
   updateSpeciesStats
 } from "./taxonomy";
+import { speciesLabel } from "./taxonomyV4";
+import { normalizeLineage } from "./lineage";
+import { VIRUS, addStrain, commonestReceptor, createVirusState, deposit, exposure, normalizeVirusState, stepVirusFields, virusRandom, type VirusState } from "./bio/virus";
 import { createMilestoneLog, updateMilestones } from "./milestones";
 import type {
   HabitatState,
@@ -135,8 +153,8 @@ import type {
   TankHistoryEvent,
   TraitVector,
   UpgradeType,
-  Vent
-} from "./state";
+  Vent, GenusRecord } from "./state";
+import { shapeProtocell } from "./state";
 
 const DEFAULT_SETTINGS: AbiogenesisSettings = {
   environmentVariant: "classic",
@@ -165,7 +183,9 @@ const DEFAULT_SETTINGS: AbiogenesisSettings = {
   populationSoftCap: 2500,
   crowdingCostStrength: 1.5,
   parasiteKeyTolerance: 4,
-  horizontalTransferRate: 1 / 30000,
+  // Off in evolution v3 (owner's call, 2026-11-18): transfer handed whole flagella to
+  // neighbours and short-cut the gradual filopodium-to-swimmer path. The lab can turn it on.
+  horizontalTransferRate: 0,
   endosymbiosisChance: 0.0004,
   forcingEnabled: true,
   dayNightMode: "sim",
@@ -384,17 +404,93 @@ const DEFAULT_BOTTOM_SEEP_SPECS: EnvironmentBottomSeepSpec[] = [
   { id: "left_alcove_micro", kind: "microSeep", x: 0.27, output: 0.055, spread: 12, flowStrength: 0.038, denseFraction: 0.32, floatyFraction: 0.28, hazeFraction: 0.4, activity: 0.5, pulsePhase: 5.9 }
 ];
 
+/** Where the smoker mound's plumes rise (fraction of the world width): the hub of the terrarium's circulation. */
+const TERRARIUM_PLUME_CENTRE = 0.46;
+/** The sediment holds about this fraction of the population cap before it is crowded. */
+const MUD_SHARE_OF_CAP = 0.2;
 const DEPOSIT_CELL_COUNT = 160;
 const SETTLED_PARTICLE_COMPACTION_START = 700;
 const FLOW_FIELD_UPDATE_INTERVAL_TICKS = 3;
 const DEPOSIT_UPTAKE_RATE = 0.022;
 const FRESH_FOOD_TICKS = 240;
+/** Ecology update: default share of drifting food dissolving into organic carbon per tick (half-life ~580 ticks). */
+export const FOOD_DISSOLVE_RATE = 0.0012;
+/**
+ * Ecology update: vent food in terrain worlds (classic keeps 1). At 1, chemosynthesizers that
+ * evolve fade out (grazing on recycled and vent food pays more); at 0.35 they hold 3-5% of the
+ * world, light-feeders still spread, and the population stays stable (runs K and inv2, 2026-11-19).
+ */
+export const TERRAIN_FOOD_SUPPLY = 0.35;
+/** Evolution v4 genetics defaults in terrain worlds (classic: all 0). See docs/EVOLUTION_V4_PLAN.md. */
+/** Evolution v4 virus defaults in terrain worlds (classic: off). See src/abiogenesis/bio/virus.ts. */
+export const VIRUS_DEFAULTS = {
+  infectivity: 0.02,
+  originRate: 1 / 15000,
+  latentTicks: 300
+} as const;
+export const V4_DEFAULTS = {
+  // Half of new chemistry pathways arise silent, half weak and working: with every one silent
+  // (1), the old gradual climb was lost and the chemosynthesis waves it gave stopped (run L).
+  geneDuplication: 0.5,
+  dormantWakeRate: 0.01,
+  // A woken gene makes a mixed feeder that pays only where its resource is rich; becoming a
+  // specialist then needs grazing to go silent before selection removes the lineage (run L: at
+  // 0.004 hundreds of cells carried silent light genes and none became light-feeders).
+  geneSilenceRate: 0.01,
+  stepSizeEvolution: 0.15,
+  // Mixed feeders are few and short-lived, so a regulator must arise often to be tried at all.
+  switchingJumpRate: 0.02,
+  plasmidJumpRate: 0.002,
+  plasmidSpread: 0.001
+} as const;
+/**
+ * Ecology update, the road to predation: a grazer with a weak engulfing pathway (below the
+ * predator threshold, 1 / maxPredatorLevel) can now and then swallow a much smaller neighbour.
+ * The stronger its engulfing, the bigger the prey it can take and the likelier it succeeds, so
+ * selection can push engulfing up step by step until the lineage becomes a true predator.
+ */
+export const SCAVENGE = {
+  /** Engulfing below this does nothing. */
+  minEngulf: 0.05,
+  /** Attempts per tick (only for cells with weak engulfing; it costs a neighbour search). */
+  attemptRate: 0.08,
+  /** Prey must be smaller than the engulfer's size x (sizeBase + engulf x sizePerEngulf). */
+  sizeBase: 0.5,
+  sizePerEngulf: 1.5,
+  /** Success chance at the predator threshold (scales linearly with engulfing below it). */
+  successAtThreshold: 0.6,
+  /** Energy lost on a failed attempt. */
+  failCost: 0.25
+} as const;
+/** A particle that has dissolved below this energy is gone (the rest dissolves too). */
+const FOOD_DISSOLVED_MIN = 0.05;
 const FOOD_WEIGHT_TRANSITION_TICKS = 420;
 const VOLCANIC_EVENT_DURATION = 250;
 const MEMBRANE_POINT_COUNT = 16;
 const FOUNDER_SIZE = 3.7;
 const MIN_PROTOCELL_SIZE = 2.25;
 const MAX_PROTOCELL_SIZE = 7.4;
+
+/**
+ * Energy income by source (diagnostics only: `sim.income`, cumulative cell energy gained,
+ * after assimilation, before any clamp at a full store). Never saved, never read by the
+ * sim, draws no random numbers, so it cannot change a run.
+ */
+export const INCOME = {
+  particle: 0,
+  cloud: 1,
+  haze: 2,
+  deposit: 3,
+  prey: 4,
+  parasite: 5,
+  chemolith: 6,
+  photo: 7,
+  osmotroph: 8,
+  /** Oxygen damage (a loss, stored positive). */
+  oxygen: 9,
+  count: 10
+} as const;
+export const INCOME_NAMES = ["particle", "cloud", "haze", "deposit", "prey", "parasite", "chemolith", "photo", "osmotroph", "oxygen"] as const;
 const MOVEMENT_IMPULSE_SCALE = 18;
 // WP-70: the most buoyant cells can be neutrally or slightly positively buoyant
 // (gas vesicles, lipids), so plankton can evolve; before, every cell sank.
@@ -484,13 +580,29 @@ const ENVIRONMENT_SIMULATION_PACKS: Readonly<Record<EnvironmentVariantId, Enviro
   basinVentMap: imageMappedSimulationPack(BASIN_VENT_MAP_ENVIRONMENT),
   ecologyVentMap: imageMappedSimulationPack(ECOLOGY_VENT_MAP_ENVIRONMENT),
   cavernVentMap: imageMappedSimulationPack(CAVERN_VENT_MAP_ENVIRONMENT),
-  strataVentMap: imageMappedSimulationPack(STRATA_VENT_MAP_ENVIRONMENT)
+  strataVentMap: imageMappedSimulationPack(STRATA_VENT_MAP_ENVIRONMENT),
+  // A vent field with solid relief: shelf, cave, smoker mound, trench, alkaline terrace.
+  terrarium: {
+    id: TERRARIUM_VARIANT,
+    imageMapped: false,
+    vents: TERRARIUM_VENTS,
+    emitterSpecs: TERRARIUM_EMITTERS,
+    bottomSeepSpecs: TERRARIUM_BOTTOM_SEEPS,
+    habitatZones: TERRARIUM_HABITAT_ZONES,
+    hazeOpacity: DEFAULT_SETTINGS.chemicalHazeRenderOpacity
+  }
 };
+
+// A Map, not `PACKS[variant]`: a variant string read from a save (JSON.parse, structured
+// clone) is not internalized, and V8 deoptimises any function that inlines a keyed
+// property load with such a key, on every call. In a loaded world that made the
+// per-cell flow sampler run unoptimised (about 2x slower per cell).
+const ENVIRONMENT_SIMULATION_PACK_MAP = new Map<string, EnvironmentSimulationPack>(Object.entries(ENVIRONMENT_SIMULATION_PACKS));
 
 export function resolveEnvironmentSimulationPack(
   variant: EnvironmentVariantId
 ): EnvironmentSimulationPack {
-  return ENVIRONMENT_SIMULATION_PACKS[variant];
+  return ENVIRONMENT_SIMULATION_PACK_MAP.get(variant) as EnvironmentSimulationPack;
 }
 
 export function isImageMappedEnvironmentVariant(variant: EnvironmentVariantId): boolean {
@@ -531,6 +643,7 @@ export class AbiogenesisSim {
   private readonly foodGrid = new SpatialGrid<ChemicalParticle>(24);
   private readonly foodCloudGrid = new SpatialGrid<FoodCloud>(96);
   private readonly cellGrid = new SpatialGrid<Protocell>(34);
+  private readonly neighbourScratch: Protocell[] = [];
   private readonly foodFlowScratch: FlowSample = { vx: 0, vy: 0 };
   private readonly foodCloudMergeBuckets = new Map<number, ChemicalParticle[]>();
   private readonly foodCloudMergeBucketPool: ChemicalParticle[][] = [];
@@ -558,14 +671,26 @@ export class AbiogenesisSim {
   private ventLiftFlowScale = 1;
   private readonly protocellFlowScratch: FlowSample = { vx: 0, vy: 0 };
   private readonly protocellSwellScratch: FlowSample = { vx: 0, vy: 0 };
-  private cellSwellGrid = { key: "", tick: -1, width: 0, height: 0, vx: new Float32Array(0), vy: new Float32Array(0) };
+  private cellSwellGrid = { worldWidth: -1, worldHeight: -1, tick: -1, width: 0, height: 0, vx: new Float32Array(0), vy: new Float32Array(0) };
   private cellFloorTable = new Float32Array(0);
   private cellFloorKey = "";
+  private cellFloorWidth = -1;
+  private cellFloorHeight = -1;
+  private cellFloorVariant = "";
   private poreSites: PoreSite[] = [];
+  /** Pores where life can begin (the alkaline towers in the terrarium; every pore otherwise). */
+  private originPores: PoreSite[] = [];
   private poreIndex: PoreIndex | null = null;
+  private terrain: Terrain | null = null;
+  private terrainWidth = -1;
+  private terrainHeight = -1;
+  private terrainVariant = "";
+  private readonly terrainProbe: TerrainProbe = { d: 0, nx: 0, ny: -1 };
   private anchoredScratch = new Uint16Array(0);
   /** WP-42: graze efficiency of the cell currently feeding. */
   private grazeScale = 1;
+  /** Energy income by source (INCOME), cumulative; diagnostics only. */
+  readonly income = new Float64Array(INCOME.count);
   /** WP-56: render events since the last snapshot, flat [type, x, y, value] records (see SIM_EVENT). */
   private readonly eventBuffer: number[] = [];
 
@@ -584,6 +709,11 @@ export class AbiogenesisSim {
   private poreSiteKey = "";
   /** WP-44: crowding stress multiplier on upkeep, refreshed once per tick. */
   private crowdingMultiplier = 1;
+  /** The jump (if any) of the daughter createInheritedCell made last. */
+  private lastJump: FeatureJumpResult | null = null;
+  /** Crowding stress for buried cells, from last tick's buried count against the sediment's share of the cap. */
+  private mudCrowdingMultiplier = 1;
+  private buriedThisTick = 0;
   private readonly randomSource = (): number => this.nextRandom();
   /** WP-30 chemistry fields (T, R, O, C, light). Read-only consumers of flow; see env/fields.ts. */
   envFields: EnvironmentFields;
@@ -632,6 +762,7 @@ export class AbiogenesisSim {
     this.rebuildSpatialGrids();
     this.updateUpgradeParticles(dt);
     this.updateProtocells(dt);
+    this.stepViruses(dt);
     this.maybeSpontaneousOrigin(dt);
     for (const _milestone of updateMilestones(this.state, this.milestoneEnv)) this.emitEvent(SIM_EVENT.milestone, -1, -1, this.state.milestones?.log.length ?? 0);
     updateSpeciesStats(this.state, this.settings);
@@ -662,6 +793,7 @@ export class AbiogenesisSim {
       species: this.state.species,
       historyEvents: this.state.historyEvents,
       milestones: this.state.milestones?.log,
+      lineage: this.state.lineage,
       dominantSpeciesId: this.state.dominantSpeciesId,
       envFields: this.envFields,
       events: this.drainEvents()
@@ -1100,6 +1232,13 @@ export class AbiogenesisSim {
       case "setWorldSize":
         this.resizeWorld(command.width, command.height);
         break;
+      case "setSetting":
+        if (applyLiveSetting(this.settings, command.key, command.value)) applyLiveSetting(this.state.settings, command.key, command.value);
+        break;
+      case "setPopulationSoftCap":
+        this.settings.populationSoftCap = clamp(Math.floor(command.value), 50, 100_000);
+        this.state.settings.populationSoftCap = this.settings.populationSoftCap;
+        break;
     }
     this.captureRuntimeState();
   }
@@ -1253,6 +1392,8 @@ export class AbiogenesisSim {
     this.state.flowField = createFlowField(this.settings);
     this.markFlowFieldDirty();
     if (!remappingCurrentVariant) {
+      // Mats grew on the old seabed.
+      delete this.state.habitat;
       this.state.chemicalHaze = createChemicalHazeField(this.settings);
       this.state.chemicalParticles = [];
       this.state.foodClouds = [];
@@ -1382,7 +1523,9 @@ export class AbiogenesisSim {
     const bottomCurrentStrength = this.settings.bottomCurrentStrength;
     const emitterInfluences = this.createEmitterFlowInfluences();
     const imageMappedEnvironment = usesImageMappedEnvironment(this.settings);
-    const geometry = this.staticFlowGeometryFor(field.width, field.height, width, height, !imageMappedEnvironment);
+    const terrain = this.terrainFor();
+    // The classic ridge/channel flow features describe the classic seabed; solid terrain shapes its own flow.
+    const geometry = this.staticFlowGeometryFor(field.width, field.height, width, height, !imageMappedEnvironment && !terrain);
     const gridWidth = field.width;
     const gridHeight = field.height;
 
@@ -1494,6 +1637,10 @@ export class AbiogenesisSim {
     const terrainStart = geometry.terrainStart;
     const eddyOps = geometry.eddyOps;
     const eddyStart = geometry.eddyStart;
+    // Classic plumes push water outward from their axis (factor 1: multiplying by 1 is exact, so the
+    // golden flow is untouched). With solid terrain a plume would then act as a wall across the whole
+    // water column; real plumes entrain instead, so there the sideways terms pull inward.
+    const plumeSpreading = terrain ? -0.15 : 1;
     const vxMin = strataMap ? -0.5 : -0.42;
     const vxMax = strataMap ? 0.5 : 0.42;
     const vyMin = strataMap ? -0.28 : -0.72;
@@ -1567,11 +1714,11 @@ export class AbiogenesisSim {
           const falloff = Math.exp(-(dx * dx) / rowSpreadSq[r]) * rowPow[r];
           const plumeEdge = Math.abs(dx) / rowSpread[r];
           const swirl = Math.sin(rowSwirlBase[r] + dx * 0.015) * 0.015 * activity * falloff * (0.3 + plumeEdge) * plumeSwirlScale;
-          vx += (ventSideKick[v] * falloff + swirl * outputFlow + (dx / rowSpread[r]) * 0.006 * activity * outputFlow * falloff) * plumeFlowScale;
+          vx += (ventSideKick[v] * falloff + swirl * outputFlow + (dx / rowSpread[r]) * 0.006 * activity * outputFlow * falloff * plumeSpreading) * plumeFlowScale;
           vy -= ventLift[v] * falloff * plumeFlowScale;
 
           if (plumeEdge > 0.55 && plumeEdge < 1.4) {
-            vx += Math.sign(dx) * plumeEdgeKick * activity * falloff * plumeSwirlScale;
+            vx += Math.sign(dx) * plumeEdgeKick * activity * falloff * plumeSwirlScale * plumeSpreading;
             vy += ventEdgeLift[v] * falloff * plumeSwirlScale;
           }
         }
@@ -1637,6 +1784,55 @@ export class AbiogenesisSim {
         }
         field.vx[index] = clamp(vx, vxMin, vxMax);
         field.vy[index] = clamp(vy, vyMin, vyMax);
+      }
+    }
+
+    if (terrain) {
+      // Bend the field around rock: nothing flows inside it, the part heading into
+      // a wall turns along it, and a boundary layer slows the rest. The field keeps
+      // 96% of itself each update, so a steady ratio r needs the factor 25r / (1 + 24r).
+      const mask = terrain.flowMaskFor(gridWidth, gridHeight);
+      // Large-scale water movement, which is what lets life spread from the terrace:
+      //   entrainment  rising smoker plumes draw deep water in toward the mound from both sides;
+      //   prevailing   the upper water drifts steadily from the terrace side toward the shelf
+      //                (real vent fields sit in a prevailing bottom current that bends their
+      //                plumes downstream), slowing and sinking as it reaches the shelf.
+      // A drifting cell is drawn to the mound, lifted by a plume, carried over to the shelf side
+      // and dropped there. (This replaces the classic one-way surface drift.)
+      const entrainment = 0.0035 * Math.min(1.5, Math.max(0, this.settings.ventOutput));
+      const prevailing = 0.0045 * Math.min(1.5, Math.max(0, this.settings.bottomCurrentStrength));
+      for (let gy = 0; gy < gridHeight; gy += 1) {
+        const ny = geometry.nys[gy];
+        const deep = smoothstep(0.42, 0.55, ny) * (1 - smoothstep(0.82, 0.92, ny));
+        const upper = 1 - smoothstep(0.38, 0.48, ny);
+        const surfaceDrift = ny < 0.32 ? 0.004 : 0;
+        for (let gx = 0; gx < gridWidth; gx += 1) {
+          const nx = geometry.nxs[gx];
+          const side = clamp((nx - TERRARIUM_PLUME_CENTRE) / 0.18, -1, 1);
+          const index = gy * gridWidth + gx;
+          field.vx[index] -= side * deep * entrainment + upper * prevailing * smoothstep(0.02, 0.2, nx) + surfaceDrift;
+          field.vy[index] += upper * (1 - smoothstep(0.05, 0.3, nx)) * prevailing * 0.5;
+        }
+      }
+      for (let index = 0, count = gridWidth * gridHeight; index < count; index += 1) {
+        const wall = mask.wall[index];
+        if (wall <= 0) continue;
+        const ratio = mask.scale[index];
+        if (ratio <= 0) {
+          field.vx[index] = 0;
+          field.vy[index] = 0;
+          continue;
+        }
+        let vx = field.vx[index];
+        let vy = field.vy[index];
+        const into = vx * mask.nx[index] + vy * mask.ny[index];
+        if (into < 0) {
+          vx -= mask.nx[index] * into * wall;
+          vy -= mask.ny[index] * into * wall;
+        }
+        const keep = (25 * ratio) / (1 + 24 * ratio);
+        field.vx[index] = vx * keep;
+        field.vy[index] = vy * keep;
       }
     }
   }
@@ -1725,8 +1921,19 @@ export class AbiogenesisSim {
     return influences;
   }
 
+  /**
+   * settings.foodSupply: scales food particles, clouds and haze from sources, not their chemistry.
+   * Missing: TERRAIN_FOOD_SUPPLY in terrain worlds, 1 in classic.
+   */
+  private foodSupply(): number {
+    const value = this.settings.foodSupply;
+    if (typeof value === "number" && Number.isFinite(value)) return Math.max(0, value);
+    return this.terrainFor() ? TERRAIN_FOOD_SUPPLY : 1;
+  }
+
   private spawnFood(dt: number): void {
     const output = this.settings.ventOutput;
+    const foodSupply = this.foodSupply();
     const volcanicBoost = volcanicEventIntensity(this.volcanicEventTimer);
     const sourceCloudFraction = this.sourceCloudFraction();
     for (const [index, vent] of this.state.vents.entries()) {
@@ -1738,7 +1945,8 @@ export class AbiogenesisSim {
         (steadyTrickle +
           (activity * (0.02 + visual.jet * 0.01) + pulseBoost) * output +
           volcanicBoost * (0.34 + visual.jet * 0.18) * Math.max(1, output * 0.75)) *
-        dt;
+        dt *
+        foodSupply;
       this.foodEmitBudgets[index] += emissionRate;
       let spawnCount = Math.floor(this.foodEmitBudgets[index]);
       this.foodEmitBudgets[index] -= spawnCount;
@@ -1765,7 +1973,8 @@ export class AbiogenesisSim {
           (0.1 + activity * 0.09 + volcanicBoost * 0.42) *
           Math.max(0.35, output) *
           this.settings.chemicalHazeVentFraction *
-          dt;
+          dt *
+          foodSupply;
         this.addChemicalHaze(mouthX, vent.y + 4, hazeAmount, hazeRadius);
       }
     }
@@ -1826,7 +2035,7 @@ export class AbiogenesisSim {
     }
 
     const outputScale = Math.max(0, this.settings.ventOutput);
-    const multiplier = Math.max(0, this.settings.secondaryEmitterOutputMultiplier);
+    const multiplier = Math.max(0, this.settings.secondaryEmitterOutputMultiplier) * this.foodSupply();
     const volcanicBoost = volcanicEventIntensity(this.volcanicEventTimer);
 
     for (const [index, emitter] of this.state.foodEmitters.entries()) {
@@ -1872,7 +2081,7 @@ export class AbiogenesisSim {
       this.bottomSeepBudgets = this.state.bottomSeeps.map(() => 0);
     }
 
-    const outputScale = this.settings.bottomSeepOutput * Math.max(0.25, this.settings.ventOutput * 0.45);
+    const outputScale = this.settings.bottomSeepOutput * Math.max(0.25, this.settings.ventOutput * 0.45) * this.foodSupply();
     for (const [index, seep] of this.state.bottomSeeps.entries()) {
       const activity = this.effectiveBottomSeepActivity(seep);
       const particleFraction = clamp(seep.denseFraction + seep.floatyFraction, 0, 1);
@@ -2192,11 +2401,39 @@ export class AbiogenesisSim {
     const nextParticles: ChemicalParticle[] = [];
     const habitatBuckets = habitatZoneBucketsFor(this.state.habitatZones, width, height);
     this.prepareVentLift();
+    const terrain = this.terrainFor();
+    const rock = this.terrainProbe;
 
+    const dissolveRate = this.foodDissolveRate();
+    const dissolveKeep = dissolveRate > 0 ? Math.pow(1 - Math.min(0.5, dissolveRate), dt) : 1;
+    const carbonPerUnit = this.settings.environmentFieldsEnabled === false ? 0 : this.settings.foodEnergyValue * METABOLISM.dissolvedFoodCarbon;
     for (const particle of this.state.chemicalParticles) {
       if (particle.energy <= 0) continue;
       particle.age += dt;
-      const bottomY = substrateSurfaceY(particle.x, width, height, this.settings) - particle.size * 0.6;
+      if (dissolveKeep < 1 && !particle.settled) {
+        // Drifting food dissolves into organic carbon (ecology update). Settled food is left to the deposit.
+        const kept = particle.energy * dissolveKeep;
+        const gone = kept < FOOD_DISSOLVED_MIN ? particle.energy : particle.energy - kept;
+        if (carbonPerUnit > 0) this.envFields.deposit(ENV_C, particle.x, particle.y, gone * carbonPerUnit);
+        particle.energy -= gone;
+        if (particle.energy <= 0) continue;
+      }
+      if (terrain) {
+        // Rock is solid: a particle that drifted into a wall or a ceiling is put back outside and slides along it.
+        terrain.probe(particle.x, particle.y, rock);
+        if (rock.d < 0) {
+          particle.x += rock.nx * (0.5 - rock.d);
+          particle.y += rock.ny * (0.5 - rock.d);
+          const into = particle.vx * rock.nx + particle.vy * rock.ny;
+          if (into < 0) {
+            particle.vx -= rock.nx * into;
+            particle.vy -= rock.ny * into;
+          }
+        }
+      }
+      // Ledges catch sinking food, so the ground is whatever lies below the particle.
+      const bottomY =
+        (terrain ? terrain.groundBelow(particle.x, particle.y - 2) : substrateSurfaceY(particle.x, width, height, this.settings)) - particle.size * 0.6;
       const weight = foodWeightFactor(particle);
       if (shouldPrecompactSettledParticle(particle, compactSettledParticles, settledCompactionPressure, weight, bottomY)) {
         this.addFoodDeposit(particle.x, particle.energy);
@@ -2396,8 +2633,16 @@ export class AbiogenesisSim {
 
     const nextClouds: FoodCloud[] = [];
     const strataMap = isStrataVentMap(this.settings);
+    const dissolveRate = this.foodDissolveRate();
+    const dissolveKeep = dissolveRate > 0 ? Math.pow(1 - Math.min(0.5, dissolveRate), dt) : 1;
+    const carbonPerUnit = this.settings.environmentFieldsEnabled === false ? 0 : this.settings.foodEnergyValue * METABOLISM.dissolvedFoodCarbon;
     for (const cloud of this.state.foodClouds) {
       cloud.age += dt;
+      if (dissolveKeep < 1) {
+        const gone = cloud.energy * (1 - dissolveKeep);
+        if (carbonPerUnit > 0) this.envFields.deposit(ENV_C, cloud.x, cloud.y, gone * carbonPerUnit);
+        cloud.energy -= gone;
+      }
       const flow = this.sampleFlow(cloud.x, cloud.y);
       const kindFlow = foodCloudKindFlowMultiplier(cloud.kind);
       const settling = foodCloudKindSettling(cloud.kind);
@@ -2736,6 +2981,13 @@ export class AbiogenesisSim {
 
   private updateProtocells(dt: number): void {
     const width = this.settings.worldWidth;
+    const scavengeRate = finiteNumber(this.settings.scavengeRate, SCAVENGE.attemptRate, 0, 1);
+    // Evolution v4: viruses (terrain worlds by default; null when off).
+    const virusSettings = this.virusSettings();
+    const viruses = virusSettings ? this.virusState() : null;
+    const virusInfectivity = virusSettings?.infectivity ?? 0;
+    const virusLatent = virusSettings?.latentTicks ?? VIRUS_DEFAULTS.latentTicks;
+    const plasmidSpread = this.plasmidSpread();
     const deadIds = new Set<number>();
     const retiredIds = new Set<number>();
     const eatenFoodIds = new Set<number>();
@@ -2747,8 +2999,15 @@ export class AbiogenesisSim {
     if (pores) pores.occupancy.fill(0);
     const habitat = habitatOn ? this.habitatFor() : null;
     const anchored = habitat ? this.anchoredScratchFor(habitat.matHeight.length) : null;
+    const builders = anchored && this.matBandsOn() ? this.buildersScratchFor(anchored.length) : null;
+    const terrain = this.terrainFor();
+    const rock = this.terrainProbe;
+    const spacingStrength = this.settings.cellSpacingStrength ?? 0.22;
     const crowding = this.state.protocells.length / Math.max(1, this.settings.populationSoftCap);
     this.crowdingMultiplier = 1 + this.settings.crowdingCostStrength * crowding * crowding * crowding * crowding;
+    const mudCrowding = this.buriedThisTick / Math.max(1, this.settings.populationSoftCap * MUD_SHARE_OF_CAP);
+    this.mudCrowdingMultiplier = 1 + this.settings.crowdingCostStrength * mudCrowding * mudCrowding * mudCrowding * mudCrowding;
+    this.buriedThisTick = 0;
 
     for (const cell of this.state.protocells) {
       // A predator earlier in iteration order may already have consumed this cell.
@@ -2787,6 +3046,41 @@ export class AbiogenesisSim {
       cell.vx += (flow.vx * coupling + randomBetween(-0.5, 0.5) * jitter) * dt;
       cell.vy += (flow.vy * verticalCoupling * upwardLift + sinkRate + randomBetween(-0.5, 0.5) * jitter * 0.7) * dt;
 
+      // Crowding: with solid terrain, sinking cells collect in corners (the foot of a
+      // chimney, the back of a cave). Cells cannot share a spot, so a pile spreads
+      // into a carpet instead of collapsing into one point.
+      // Each cell is pushed every other tick, at twice the strength (half the neighbour queries).
+      if (terrain && spacingStrength > 0 && ((this.state.elapsedTicks + cell.id) & 1) === 0) {
+        let pushX = 0;
+        let pushY = 0;
+        const reach = cell.size + MAX_PROTOCELL_SIZE;
+        // Inline loop over a gathered list (same neighbours, same order as forEachRadius).
+        const near = this.neighbourScratch;
+        const count = this.cellGrid.gatherRadius(cell.x, cell.y, reach, near);
+        for (let k = 0; k < count; k += 1) {
+          const other = near[k];
+          if (other.id === cell.id) continue;
+          const dx = cell.x - other.x;
+          const dy = cell.y - other.y;
+          const spacing = (cell.size + other.size) * 0.9;
+          const distanceSq = dx * dx + dy * dy;
+          if (distanceSq >= spacing * spacing) continue;
+          if (distanceSq < 1e-6) {
+            // Exactly coincident (two daughters, two founders at one pore): part them by id, no randomness.
+            const angle = (cell.id * 2.399963) % 6.283185;
+            pushX += Math.cos(angle) * 0.5;
+            pushY += Math.sin(angle) * 0.5;
+            continue;
+          }
+          const distance = Math.sqrt(distanceSq);
+          const overlap = (spacing - distance) / spacing;
+          pushX += (dx / distance) * overlap;
+          pushY += (dy / distance) * overlap;
+        }
+        cell.vx += clamp(pushX, -1.5, 1.5) * spacingStrength * 2 * dt;
+        cell.vy += clamp(pushY, -1.5, 1.5) * spacingStrength * 2 * dt;
+      }
+
       // WP-41: evolved behaviour. The controller only modulates abilities the cell
       // already has (flagella force, steering, buoyancy, attacking).
       let thrustGate = 1;
@@ -2821,7 +3115,53 @@ export class AbiogenesisSim {
       cell.vy *= Math.pow(clamp(0.9 - cell.morphology.drag * 0.2 + movementSlip * 0.05, 0.66, 0.93), dt);
 
       const collisionRadius = cell.size * 1.25;
-      const floorY = this.cellFloorY(cell.x) - (habitat ? matHeightAt(habitat, cell.x) : 0) - collisionRadius - 2;
+      // Solid rock (cliffs, ledges, chimneys): push the cell out along the surface
+      // and stop it moving into the wall. Rough rock drags on a cell sliding over it.
+      let touchingRock = false;
+      let rockNx = 0;
+      let rockNy = -1;
+      let rockGap = 0;
+      // Burrowing (the burrow gene): soft sediment lets a burrower sink below the
+      // seabed surface, as deep as its gene allows and the sediment goes. Anything
+      // without the gene stays on top.
+      let dig = 0;
+      if (terrain && (cell.burrow ?? 0) >= BURROW_MIN && cell.y > terrain.floorY(cell.x) - collisionRadius - 6) {
+        dig = Math.min(terrain.sedimentDepth(cell.x), (cell.burrow ?? 0) * terrain.maxDig);
+      }
+      if (terrain) {
+        for (let pass = 0; pass < 3; pass += 1) {
+          terrain.probe(cell.x, cell.y, rock);
+          // Only the seabed (an upward-facing surface) is soft.
+          const limit = rock.ny < -0.5 ? collisionRadius - dig : collisionRadius;
+          if (rock.d >= limit + 1.8) break;
+          touchingRock = true;
+          rockNx = rock.nx;
+          rockNy = rock.ny;
+          rockGap = Math.max(0, rock.d - limit);
+          if (rock.d >= limit) break;
+          const push = limit - rock.d;
+          cell.x += rock.nx * push;
+          cell.y += rock.ny * push;
+          rockGap = 0;
+          const into = cell.vx * rock.nx + cell.vy * rock.ny;
+          if (into < 0) {
+            cell.vx -= rock.nx * into;
+            cell.vy -= rock.ny * into;
+            const drag = 0.92 - 0.3 * Math.max(0, -rock.ny);
+            cell.vx *= drag;
+            cell.vy *= drag;
+          }
+        }
+      }
+      const surfaceY = this.cellFloorY(cell.x) - (habitat ? matHeightAt(habitat, cell.x) : 0) - collisionRadius - 2;
+      const floorY = surfaceY + dig;
+      // Mud is thick: a buried cell moves slowly and the current cannot reach it.
+      const buried = dig > 0 && cell.y > surfaceY + 1;
+      if (buried) {
+        const mud = Math.pow(0.8, dt);
+        cell.vx *= mud;
+        cell.vy *= mud;
+      }
       let touchingSubstrate = false;
       const offscreenMargin = Math.max(32, collisionRadius * 3);
       if (cell.x < -offscreenMargin || cell.x > width + offscreenMargin || cell.y < -offscreenMargin) {
@@ -2841,12 +3181,36 @@ export class AbiogenesisSim {
       // WP-45: surface-sticky cells anchor to the floor (the beginning of a mat),
       // unless an evolved controller chooses to let go.
       const surfaceGrip = cell.adhesionSurface ?? 0;
-      if (touchingSubstrate && surfaceGrip >= 0.3 && (!cell.ctl || controllerOutput(cell.ctl, ACT.adhere) > -0.3)) {
+      const gripping = surfaceGrip >= HOLDFAST_GRIP && (!cell.ctl || controllerOutput(cell.ctl, ACT.adhere) > -0.3);
+      if (terrain && touchingRock && gripping && !touchingSubstrate) {
+        // A holdfast (the adhesion gene) lets a cell cling to walls and ceilings,
+        // where anything without one slides off or sinks. How hard it grips sets
+        // the fastest current it can stay in: a weak new holdfast only holds in
+        // slack water; a tuned one can sit in a vent's outflow.
+        const holdLimit = 0.05 + (surfaceGrip - HOLDFAST_GRIP) * 0.6;
+        if (flowStrength <= holdLimit) {
+          cell.x -= rockNx * rockGap;
+          cell.y -= rockNy * rockGap;
+          const hold = 0.55 + surfaceGrip * 0.4;
+          cell.vx *= 1 - hold;
+          cell.vy *= 1 - hold;
+        }
+      }
+      if (touchingSubstrate && gripping) {
         cell.vx *= 1 - surfaceGrip * 0.85;
         cell.vy = Math.min(cell.vy, 0) * (1 - surfaceGrip);
         if (anchored) {
           const bin = Math.max(0, Math.min(anchored.length - 1, Math.floor(cell.x / MAT_BIN_WIDTH)));
           anchored[bin] += 1;
+          if (builders) {
+            // Majority vote (Boyer-Moore): the bin's builder is its majority species, if it has one.
+            const votes = this.builderVotes;
+            if (votes[bin] === 0) {
+              builders[bin] = cell.speciesId;
+              votes[bin] = 1;
+            } else if (builders[bin] === cell.speciesId) votes[bin] += 1;
+            else votes[bin] -= 1;
+          }
         }
       }
 
@@ -2855,16 +3219,34 @@ export class AbiogenesisSim {
         if (!cell.ctl || controllerOutput(cell.ctl, ACT.engulf) > -0.2) this.tryPredation(cell, deadIds, retiredIds);
       } else if (cell.parasiteLevel > 0) {
         this.tryParasitism(cell, dt, deadIds, retiredIds);
+      } else if ((cell.pathways?.[ENZYME.engulf] ?? 0) >= SCAVENGE.minEngulf && scavengeRate > 0 && random() < scavengeRate * dt) {
+        this.tryScavenge(cell, deadIds, retiredIds);
       }
       // WP-42: diet is continuous. Anyone with a grazing enzyme grazes, at its
       // efficiency (predators pay a specialisation penalty); the unassimilated
       // part of grazed food leaks into the water as dissolved carbon.
       this.grazeScale = grazeEfficiency(cell.enzymes ? { enzymes: cell.enzymes } : undefined);
       if (this.grazeScale > 0.02) {
+        const income = this.income;
+        const grazeStart = cell.energy;
+        let before = cell.energy;
         this.absorbFood(cell, eatenFoodIds);
+        income[INCOME.particle] += cell.energy - before;
+        before = cell.energy;
         this.absorbFoodClouds(cell, dt);
+        income[INCOME.cloud] += cell.energy - before;
+        before = cell.energy;
         this.absorbChemicalHaze(cell, dt);
-        if (touchingSubstrate && cell.energy < cell.maxEnergy) this.absorbDeposit(cell);
+        income[INCOME.haze] += cell.energy - before;
+        // Buried cells live inside the deposit they feed on.
+        // Detritus that settles on mud is worked into it. A cell on the surface only reaches the
+        // top film; a buried cell lives inside the deposit. (On bare rock nothing changes.)
+        if ((touchingSubstrate || buried) && cell.energy < cell.maxEnergy) {
+          before = cell.energy;
+          this.absorbDeposit(cell, buried ? 2.5 : terrain && terrain.sedimentDepth(cell.x) > 0 ? 0.6 : 1);
+          income[INCOME.deposit] += cell.energy - before;
+        }
+        if (cell.grazeAccum !== undefined) cell.grazeAccum += cell.energy - grazeStart;
       }
       // WP-42: chemistry-driven metabolism (chemosynthesis, light, dissolved carbon, oxygen stress).
       if (cell.enzymes && this.settings.environmentFieldsEnabled !== false) {
@@ -2877,12 +3259,34 @@ export class AbiogenesisSim {
           this.envFields
         );
         if (metabolic.energy !== 0) cell.energy = clamp(cell.energy + metabolic.energy, 0, cell.maxEnergy);
+        this.income[INCOME.chemolith] += metabolic.chemolith;
+        this.income[INCOME.photo] += metabolic.photo;
+        this.income[INCOME.osmotroph] += metabolic.osmotroph;
+        this.income[INCOME.oxygen] += metabolic.oxygenDamage;
         if (metabolic.oxygenDamage > 0 && cell.energy <= 0) {
           this.recordCellDeath(cell.id, deadIds, "oxygen");
           this.releaseDetritus(cell.x, cell.y, bodyBiomass(cell));
           continue;
         }
       }
+      // Evolution v4: an infected cell counts down to its burst; others may catch a virus here.
+      if (cell.virusTimer !== undefined) {
+        cell.virusTimer -= dt;
+        if (cell.virusTimer <= 0) {
+          this.burstCell(cell, deadIds);
+          continue;
+        }
+      } else if (viruses && virusInfectivity > 0 && (Math.floor(this.state.elapsedTicks) + cell.id) % VIRUS.checkEvery === 0) {
+        const exposed = exposure(viruses, cell.x, cell.y, cell.receptor ?? 0);
+        if (exposed.weight > 0 && virusRandom(viruses) < virusInfectivity * exposed.weight * VIRUS.checkEvery * dt) {
+          cell.virusStrain = viruses.strains[exposed.slot]!.id;
+          cell.virusTimer = virusLatent;
+        }
+      }
+      // Evolution v4: a plasmid now and then crosses to a touching cell.
+      if (cell.plasmidPathway !== undefined && plasmidSpread > 0 && this.evolutionRandom() < (cell.plasmidTransfer ?? 0) * plasmidSpread * dt) this.tryPlasmidTransfer(cell, deadIds);
+      // Evolution v4: regulated cells re-tune which pathway they run (staggered by id).
+      if (cell.expression !== undefined && (Math.floor(this.state.elapsedTicks) + cell.id) % V4.regulateEvery === 0) this.regulateExpression(cell);
 
       // Failed attacks and other interactions can exhaust a cell. It must not
       // continue into visual growth or division after dying during the tick.
@@ -2908,7 +3312,12 @@ export class AbiogenesisSim {
       }
     }
 
-    if (habitat && anchored) updateMats(habitat, anchored, dt);
+    if (habitat && anchored) {
+      const growth = this.settings.matGrowth;
+      const rate = typeof growth === "number" && Number.isFinite(growth) ? Math.max(0, growth) : 1;
+      if (builders) updateMats(habitat, anchored, dt, builders, this.speciesColour, rate);
+      else updateMats(habitat, anchored, dt, undefined, undefined, rate);
+    }
 
     if (deadIds.size) {
       this.state.protocells = nextCells.filter((cell) => !deadIds.has(cell.id));
@@ -2944,7 +3353,9 @@ export class AbiogenesisSim {
    */
   private tryEndosymbiosis(predator: Protocell, prey: Protocell, deadIds: Set<number>): boolean {
     if (!(this.settings.endosymbiosisChance > 0) || (predator.symbionts?.length ?? 0) >= 3) return false;
-    const preyEnzymes = prey.enzymes ?? [1, 0, 0, 0, 0];
+    // The prey's own pathway strengths, not its diluted ones: a kept symbiont is a whole cell
+    // working for its host, free of the prey's other machinery (the specialist trade-off).
+    const preyEnzymes = prey.pathways ?? prey.enzymes ?? [1, 0, 0, 0, 0];
     // Keep whatever the prey does that the host does worst (the most novel pathway).
     let pathway = 0;
     let novelty = -Infinity;
@@ -2960,7 +3371,7 @@ export class AbiogenesisSim {
     const chance = this.settings.endosymbiosisChance * (1 + 10 * Math.max(preyEnzymes[1] ?? 0, preyEnzymes[2] ?? 0, preyEnzymes[4] ?? 0)) * (0.2 + novelty);
     if (random() >= chance) return false;
     predator.symbionts = [...(predator.symbionts ?? []), { pathway, efficiency: efficiency * 0.8, lineageId: prey.lineageId, acquiredAt: this.state.elapsedTicks }];
-    attachGenome(predator, this.settings, predator.genome);
+    deriveTraits(predator, this.settings, GENOME_LIMITS);
     // The host gains only a little energy: the prey is kept, not eaten.
     predator.energy = clamp(predator.energy + Math.max(0, prey.energy) * 0.15, 0, predator.maxEnergy);
     this.recordCellDeath(prey.id, deadIds, "symbiosis");
@@ -3023,7 +3434,7 @@ export class AbiogenesisSim {
   // ---- WP-31 habitat ---------------------------------------------------------
 
   private poreIndexFor(): PoreIndex {
-    const key = `${this.settings.worldWidth}x${this.settings.worldHeight}:${this.state.randomSeed}`;
+    const key = `${this.settings.worldWidth}x${this.settings.worldHeight}:${this.state.randomSeed}:${this.settings.environmentVariant}`;
     if (this.poreIndex?.buckets.key !== key) this.poreIndex = buildPoreIndex(this.poreSitesForWorld(), this.settings.worldWidth, this.settings.worldHeight, key);
     return this.poreIndex;
   }
@@ -3040,9 +3451,34 @@ export class AbiogenesisSim {
       // World resized: resample the mats onto the new bins.
       const old = habitat.matHeight;
       habitat.matHeight = Array.from({ length: bins }, (_, bin) => old[Math.min(old.length - 1, Math.floor((bin / Math.max(1, bins - 1)) * (old.length - 1)))] ?? 0);
+      // The layer record is per bin; after a resize it restarts as one unrecorded layer per bin.
+      habitat.bands = undefined;
+      habitat.pending = undefined;
     }
     return habitat;
   }
+
+  /** Evolution v4 banded stromatolites: on by default in terrain worlds (setting `matBands`). */
+  private matBandsOn(): boolean {
+    const value = this.settings.matBands;
+    if (typeof value === "number" && Number.isFinite(value)) return value > 0;
+    return this.terrainFor() !== null;
+  }
+
+  private buildersScratch: (string | undefined)[] = [];
+
+  private builderVotes = new Uint16Array(0);
+
+  private buildersScratchFor(length: number): (string | undefined)[] {
+    if (this.buildersScratch.length !== length) this.buildersScratch = new Array<string | undefined>(length).fill(undefined);
+    else this.buildersScratch.fill(undefined);
+    if (this.builderVotes.length !== length) this.builderVotes = new Uint16Array(length);
+    else this.builderVotes.fill(0);
+    return this.buildersScratch;
+  }
+
+  /** A species' colour as 0xRRGGBB (read only when a stromatolite layer starts). */
+  private readonly speciesColour = (species: string): number => parseHexColour(this.state.species[species]?.color);
 
   private anchoredScratchFor(length: number): Uint16Array {
     if (this.anchoredScratch.length !== length) this.anchoredScratch = new Uint16Array(length);
@@ -3052,6 +3488,12 @@ export class AbiogenesisSim {
 
   /** True when prey hides in a pore too small for this predator. */
   private sheltered(prey: Protocell, predator: Protocell): boolean {
+    const terrain = this.terrainFor();
+    if (terrain && (prey.burrow ?? 0) >= BURROW_MIN) {
+      // A buried cell is out of reach of any predator that cannot dig as deep.
+      const depth = prey.y - (terrain.floorY(prey.x) - prey.size * 1.25 - 2);
+      if (depth > 3 && terrain.sedimentDepth(prey.x) > 0 && (predator.burrow ?? 0) * terrain.maxDig < depth) return true;
+    }
     if (!this.poreIndex || !this.settings.habitatEnabled) return false;
     const pore = poreAt(this.poreIndex, prey.x, prey.y);
     return pore >= 0 && predator.size > this.poreIndex.sites[pore].radius * 1.2;
@@ -3061,6 +3503,7 @@ export class AbiogenesisSim {
   private decaySediment(dt: number): void {
     if (!this.settings.habitatEnabled) return;
     const fieldsOn = this.settings.environmentFieldsEnabled !== false;
+    const terrain = this.terrainFor();
     const cells = this.state.depositCells;
     const width = this.settings.worldWidth;
     const height = this.settings.worldHeight;
@@ -3071,7 +3514,9 @@ export class AbiogenesisSim {
       cells[index].amount = amount - decayed;
       if (!fieldsOn) continue;
       const x = ((index + 0.5) / cells.length) * width;
-      const y = substrateSurfaceY(x, width, height, this.settings) - 6;
+      // Deposits rot inside the sediment where there is some (its porewater turns reducing), else just above the floor.
+      const mud = terrain ? terrain.sedimentDepth(x) : 0;
+      const y = substrateSurfaceY(x, width, height, this.settings) + (mud > 0 ? mud * 0.4 : -6);
       this.envFields.deposit(ENV_C, x, y, decayed * SEDIMENT_CARBON);
       const oxygen = this.envFields.sample(ENV_O, x, y);
       if (oxygen < 0.05) this.envFields.deposit(ENV_R, x, y, decayed * SEDIMENT_REDUCTANT * (1 - oxygen / 0.05));
@@ -3079,6 +3524,136 @@ export class AbiogenesisSim {
   }
 
   /** WP-42: the assimilated share of grazed energy; the rest leaks into the C field. */
+  /**
+   * Share of drifting food dissolving per tick: the setting, else FOOD_DISSOLVE_RATE in terrain
+   * worlds and 0 in classic (dissolving changes how much food is in the water, which would move
+   * the classic world's random stream and its frozen flow; tests/golden-flow.ts).
+   */
+  /**
+   * Evolution v4 controls for the next division, or null when every v4 genetics setting is off
+   * (classic by default). One reused object; its rng is the v4 stream (state.evolution).
+   */
+  private v4Genetics(): V4Genetics | null {
+    const terrain = !!this.terrainFor();
+    const read = (value: number | undefined, fallback: number, max: number): number =>
+      typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.min(max, value)) : terrain ? fallback : 0;
+    const v4 = this.v4Controls;
+    v4.duplication = read(this.settings.geneDuplication, V4_DEFAULTS.geneDuplication, 1);
+    v4.wakeRate = read(this.settings.dormantWakeRate, V4_DEFAULTS.dormantWakeRate, 1);
+    v4.silenceRate = read(this.settings.geneSilenceRate, V4_DEFAULTS.geneSilenceRate, 1);
+    v4.stepSizeEvolution = read(this.settings.stepSizeEvolution, V4_DEFAULTS.stepSizeEvolution, 1);
+    v4.switchingJump = read(this.settings.switchingJumpRate, V4_DEFAULTS.switchingJumpRate, 1);
+    v4.plasmidJump = read(this.settings.plasmidJumpRate, V4_DEFAULTS.plasmidJumpRate, 1);
+    return v4.duplication > 0 || v4.wakeRate > 0 || v4.silenceRate > 0 || v4.stepSizeEvolution > 0 || v4.switchingJump > 0 || v4.plasmidJump > 0 ? v4 : null;
+  }
+
+  /** The v4 random stream: its own state, saved with the world, seeded from the world seed. */
+  private readonly evolutionRandom = (): number => {
+    const stream = (this.state.evolution ??= { rng: ((this.state.randomSeed ^ 0x0e70e4) >>> 0) || 1 });
+    stream.rng = (stream.rng + 0x6d2b79f5) >>> 0;
+    let value = stream.rng;
+    value = Math.imul(value ^ (value >>> 15), value | 1);
+    value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
+    return ((value ^ (value >>> 14)) >>> 0) / 0x100000000;
+  };
+
+  private readonly v4Controls: V4Genetics = { rng: this.evolutionRandom, duplication: 0, wakeRate: 0, silenceRate: 0, stepSizeEvolution: 0, switchingJump: 0, plasmidJump: 0 };
+
+  /** Evolution v4: plasmid transfers per tick per unit of transfer trait (terrain default; 0 in classic). */
+  private plasmidSpread(): number {
+    const value = this.settings.plasmidSpread;
+    if (typeof value === "number" && Number.isFinite(value)) return Math.max(0, Math.min(1, value));
+    return this.terrainFor() ? V4_DEFAULTS.plasmidSpread : 0;
+  }
+
+  /**
+   * Evolution v4: a plasmid copies itself into the nearest touching cell that has none (any
+   * neighbour, kin or not). The recipient works the carried pathway at once, and pays for it; a
+   * thin gold thread is shown between the two.
+   */
+  private tryPlasmidTransfer(donor: Protocell, deadIds: Set<number>): void {
+    // Copying the plasmid across costs the donor; a starving cell does not try.
+    const cost = donor.maxEnergy * V4.plasmidConjugationCost;
+    if (!(donor.energy > cost * 2)) return;
+    const reach = donor.size * 2.2;
+    let best: Protocell | null = null;
+    let bestDistanceSq = reach * reach;
+    this.cellGrid.forEachRadius(donor.x, donor.y, reach + MAX_PROTOCELL_SIZE, (other) => {
+      if (other.id === donor.id || other.plasmidPathway !== undefined || deadIds.has(other.id)) return;
+      const dx = other.x - donor.x;
+      const dy = other.y - donor.y;
+      const touch = (donor.size + other.size) * 1.15;
+      const distanceSq = dx * dx + dy * dy;
+      if (distanceSq >= bestDistanceSq || distanceSq > touch * touch) return;
+      best = other;
+      bestDistanceSq = distanceSq;
+    });
+    const recipient = best as Protocell | null;
+    if (!recipient) return;
+    recipient.plasmidPathway = donor.plasmidPathway;
+    recipient.plasmidStrength = donor.plasmidStrength;
+    recipient.plasmidTransfer = donor.plasmidTransfer;
+    if (recipient.enzymeTemp && donor.enzymeTemp && donor.plasmidPathway !== undefined && !((recipient.pathways?.[donor.plasmidPathway] ?? 0) > 0)) {
+      // The carried enzyme keeps its own temperature optimum.
+      recipient.enzymeTemp[donor.plasmidPathway] = donor.enzymeTemp[donor.plasmidPathway];
+    }
+    deriveTraits(recipient, this.settings, GENOME_LIMITS);
+    donor.energy -= cost;
+    this.state.plasmidTransfers = (this.state.plasmidTransfers ?? 0) + 1;
+    const dx = Math.max(-127, Math.min(127, Math.round(recipient.x - donor.x)));
+    const dy = Math.max(-127, Math.min(127, Math.round(recipient.y - donor.y)));
+    this.emitEvent(SIM_EVENT.plasmidTransfer, donor.x, donor.y, (dx + 128) * 256 + (dy + 128));
+  }
+
+  /**
+   * Evolution v4, switching on demand (every V4.regulateEvery ticks, regulated cells only): turn up
+   * the pathway that pays best here and turn the others down toward V4.expressionFloor, at a speed
+   * set by the cell's regulator. Grazing is judged by what the cell actually grazed lately, the
+   * chemistries by what they would pay at this spot (reductant, oxidant, light, carbon, temperature).
+   */
+  private regulateExpression(cell: Protocell): void {
+    const pathways = cell.pathways!;
+    const expression = cell.expression!;
+    const grazeUnit = Math.max(0.05, grazeEfficiency(cell.enzymes ? { enzymes: cell.enzymes } : undefined));
+    cell.grazeRate = (cell.grazeRate ?? 0) * 0.6 + 0.4 * ((cell.grazeAccum ?? 0) / V4.regulateEvery / grazeUnit);
+    cell.grazeAccum = 0;
+    let working = 0;
+    for (let k = 0; k < pathways.length; k += 1) if (pathways[k] > 0 && k !== ENZYME.engulf) working += 1;
+    if (working < 2) return;
+    const fields = this.settings.environmentFieldsEnabled !== false;
+    const sizeFactor = (cell.baseSize / FOUNDER_SIZE) ** 2;
+    const temps = cell.enzymeTemp ?? DEFAULT_ENZYME_TEMPS;
+    let best = -1;
+    let bestYield = 0;
+    for (let k = 0; k < pathways.length; k += 1) {
+      if (!(pathways[k] > 0) || k === ENZYME.engulf) continue;
+      const pays = k === ENZYME.graze ? cell.grazeRate : fields ? pathwayPotential(k, temps[k] ?? 0.5, cell.x, cell.y, sizeFactor, this.envFields) : 0;
+      if (pays > bestYield) {
+        bestYield = pays;
+        best = k;
+      }
+    }
+    if (best < 0) return;
+    const rate = clamp(cell.switching ?? 0, 0, 1) * V4.regulateRate;
+    for (let k = 0; k < pathways.length; k += 1) {
+      if (!(pathways[k] > 0) || k === ENZYME.engulf) continue;
+      const target = k === best ? 1 : V4.expressionFloor;
+      expression[k] = clamp(expression[k] + (target - expression[k]) * rate, V4.expressionFloor, 1);
+    }
+    deriveTraits(cell, this.settings, GENOME_LIMITS);
+  }
+
+  private foodDissolveRate(): number {
+    const rate = this.settings.foodDissolveRate ?? (this.terrainFor() ? FOOD_DISSOLVE_RATE : 0);
+    return Number.isFinite(rate) ? Math.max(0, rate) : 0;
+  }
+
+  /** Water temperature at (x, y), or undefined when the chemistry fields are off. */
+  private localTemperature(x: number, y: number): number | undefined {
+    if (this.settings.localPathwayTuning === false || this.settings.environmentFieldsEnabled === false) return undefined;
+    return this.envFields.sample(ENV_T, x, y);
+  }
+
   private assimilate(cell: Protocell, energy: number): number {
     const scale = this.grazeScale;
     if (scale < 1 && this.settings.environmentFieldsEnabled !== false) {
@@ -3115,14 +3690,13 @@ export class AbiogenesisSim {
     }
   }
 
-  /** WP-43: copy one non-essential gene from the nearest touching cell; it is expressed in the recipient's daughters. */
+  /** WP-43: pick up one ability from the nearest touching cell (horizontal gene transfer); it works at once. */
   private tryGeneTransfer(cell: Protocell, deadIds: Set<number>): void {
-    if (!cell.genome) return;
     const reach = cell.size * 2.4;
     let donor: Protocell | null = null;
     let bestDistanceSq = reach * reach;
     this.cellGrid.forEachRadius(cell.x, cell.y, reach + MAX_PROTOCELL_SIZE, (other) => {
-      if (other.id === cell.id || deadIds.has(other.id) || !other.genome) return;
+      if (other.id === cell.id || deadIds.has(other.id)) return;
       const dx = other.x - cell.x;
       const dy = other.y - cell.y;
       const distanceSq = dx * dx + dy * dy;
@@ -3131,9 +3705,9 @@ export class AbiogenesisSim {
       bestDistanceSq = distanceSq;
     });
     const source = donor as Protocell | null;
-    if (!source?.genome) return;
-    if (transferGene(cell.genome, source.genome, random)) {
-      attachGenome(cell, this.settings, cell.genome);
+    if (!source) return;
+    if (transferTrait(cell, source, random)) {
+      deriveTraits(cell, this.settings, GENOME_LIMITS);
       this.state.genesTransferred = (this.state.genesTransferred ?? 0) + 1;
     }
   }
@@ -3159,7 +3733,8 @@ export class AbiogenesisSim {
     inputs[SENSE.foodLocal] = clamp((ahead + behind) / 8, 0, 1);
     const depth = clamp(cell.y / height, 0, 1);
     inputs[SENSE.depth] = depth;
-    inputs[SENSE.light] = Math.exp(-depth * 3.2);
+    const terrain = this.terrainFor();
+    inputs[SENSE.light] = Math.exp(-depth * 3.2) * (terrain ? terrain.sky(cell.x, cell.y) : 1);
     let threat = 0;
     let prey = 0;
     let contact = 0;
@@ -3219,11 +3794,80 @@ export class AbiogenesisSim {
 
     cost += armsRaceMaintenanceCostFor(cell, this.settings);
     cost += parasitismMaintenanceCostFor(cell, this.settings);
+    // Crowding stress is competition for room. The mud is separate room: buried cells
+    // feel only how full the sediment is, not how full the water is. An empty sediment
+    // is therefore an open niche when the water is packed.
+    const terrain = this.terrain;
+    if (terrain && (cell.burrow ?? 0) >= BURROW_MIN && cell.y > terrain.floorY(cell.x) + 2 && terrain.sedimentDepth(cell.x) > 0) {
+      this.buriedThisTick += 1;
+      return Math.max(0, cost * this.mudCrowdingMultiplier);
+    }
     return Math.max(0, cost * this.crowdingMultiplier);
   }
 
   private canDivide(cell: Protocell): boolean {
-    return cell.energy >= cell.maxEnergy - 0.0001;
+    // Evolution v4: an infected cell is making virions, not daughters.
+    return cell.energy >= cell.maxEnergy - 0.0001 && cell.virusTimer === undefined;
+  }
+
+  /** Evolution v4 virus settings, or null when viruses are off (classic by default). */
+  private virusSettings(): { infectivity: number; originRate: number; latentTicks: number } | null {
+    const terrain = !!this.terrainFor();
+    const read = (value: number | undefined, fallback: number, max: number): number =>
+      typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.min(max, value)) : terrain ? fallback : 0;
+    const infectivity = read(this.settings.virusInfectivity, VIRUS_DEFAULTS.infectivity, 1);
+    const originRate = read(this.settings.virusOriginRate, VIRUS_DEFAULTS.originRate, 1);
+    if (infectivity <= 0 && originRate <= 0) return null;
+    const latent = this.settings.virusLatentTicks;
+    return { infectivity, originRate, latentTicks: typeof latent === "number" && Number.isFinite(latent) ? Math.max(1, latent) : VIRUS_DEFAULTS.latentTicks };
+  }
+
+  private virusState(): VirusState {
+    let viruses = this.state.viruses;
+    const width = Math.max(2, Math.ceil(this.settings.worldWidth / VIRUS.cell));
+    const height = Math.max(2, Math.ceil(this.settings.worldHeight / VIRUS.cell));
+    if (!viruses || viruses.width !== width || viruses.height !== height) {
+      viruses = createVirusState(this.state.randomSeed, this.settings.worldWidth, this.settings.worldHeight);
+      this.state.viruses = viruses;
+    }
+    return viruses;
+  }
+
+  /** Evolution v4: virus fields spread and fade; now and then a new strain arises on the commonest receptor. */
+  private stepViruses(dt: number): void {
+    const settings = this.virusSettings();
+    if (!settings && !this.state.viruses) return;
+    const viruses = this.virusState();
+    const tick = Math.floor(this.state.elapsedTicks);
+    if (tick % VIRUS.updateEvery === 0) stepVirusFields(viruses, VIRUS.updateEvery, this.virusScratch);
+    if (!settings || settings.originRate <= 0) return;
+    const cells = this.state.protocells;
+    if (cells.length < VIRUS.originMinCells || virusRandom(viruses) >= settings.originRate * dt) return;
+    const common = commonestReceptor(cells);
+    // A strain on that surface is already circulating: no second copy.
+    if (!common || viruses.strains.some((strain) => strain?.key === common.receptor)) return;
+    const slot = addStrain(viruses, common.receptor, tick);
+    if (slot >= 0) deposit(viruses, slot, common.cell.x, common.cell.y, VIRUS.burst * 4);
+  }
+
+  private readonly virusScratch: number[] = [];
+
+  /** Evolution v4: an infected cell bursts: it dies, its body becomes detritus, virions spread (sometimes a new strain). */
+  private burstCell(cell: Protocell, deadIds: Set<number>): void {
+    this.recordCellDeath(cell.id, deadIds, "virus");
+    this.releaseDetritus(cell.x, cell.y, bodyBiomass(cell) + Math.max(0, cell.energy));
+    this.emitEvent(SIM_EVENT.virusBurst, cell.x, cell.y, cell.size);
+    const viruses = this.state.viruses;
+    if (!viruses) return;
+    let slot = viruses.strains.findIndex((strain) => strain?.id === cell.virusStrain);
+    if (slot < 0) return;
+    viruses.strains[slot]!.kills += 1;
+    const receptor = (cell.receptor ?? 0) & 0xffff;
+    if (receptor !== viruses.strains[slot]!.key && virusRandom(viruses) < VIRUS.mutantChance) {
+      const mutant = addStrain(viruses, receptor, Math.floor(this.state.elapsedTicks));
+      if (mutant >= 0) slot = mutant;
+    }
+    deposit(viruses, slot, cell.x, cell.y, VIRUS.burst);
   }
 
   private divisionEnergyCostFor(cell: Protocell): number {
@@ -3286,6 +3930,7 @@ export class AbiogenesisSim {
       Math.max(0, prey.energy) * this.settings.predatorDigestionEfficiency
     );
     predator.energy = clamp(predator.energy + gained, 0, predator.maxEnergy);
+    this.income[INCOME.prey] += gained;
     predator.energyUnitsConsumed += gained;
     predator.foodEatenSinceDivision += 1;
     predator.foodCount = predator.foodEatenSinceDivision;
@@ -3295,6 +3940,50 @@ export class AbiogenesisSim {
     this.emitEvent(SIM_EVENT.predation, prey.x, prey.y, prey.size);
     // WP-43: sloppy feeding. What the predator does not assimilate becomes detritus.
     this.releaseDetritus(prey.x, prey.y, Math.max(0, prey.energy - gained) + bodyBiomass(prey) * (1 - this.settings.predatorDigestionEfficiency));
+  }
+
+  /**
+   * A grazer with weak engulfing (SCAVENGE) swallows a much smaller, unwalled, non-predator
+   * neighbour outside its own colony. Weaker than predation in every way: smaller prey, lower
+   * odds, a share of the prey's energy that grows with engulfing.
+   */
+  private tryScavenge(cell: Protocell, deadIds: Set<number>, retiredIds: Set<number>): void {
+    const threshold = 1 / Math.max(1, Math.floor(this.settings.maxPredatorLevel));
+    const engulf = Math.min(threshold, cell.pathways?.[ENZYME.engulf] ?? 0);
+    const strength = engulf / threshold;
+    const maxPreySize = cell.size * (SCAVENGE.sizeBase + engulf * SCAVENGE.sizePerEngulf);
+    const captureRadius = cell.morphology.captureRadius * (cell.morphology.contactFactor ?? 1) + cell.size * 0.72;
+    let best: Protocell | null = null;
+    let bestDistanceSq = captureRadius * captureRadius;
+    this.cellGrid.forEachRadius(cell.x, cell.y, captureRadius + MAX_PROTOCELL_SIZE, (prey) => {
+      if (prey.id === cell.id || deadIds.has(prey.id) || retiredIds.has(prey.id)) return;
+      if (prey.features.carnivorous || prey.features.cellWall) return;
+      if (cell.colonyId !== undefined && prey.colonyId === cell.colonyId) return;
+      if (effectivePreySize(prey) >= maxPreySize) return;
+      const dx = prey.x - cell.x;
+      const dy = prey.y - cell.y;
+      const distanceSq = dx * dx + dy * dy;
+      if (distanceSq >= bestDistanceSq || this.sheltered(prey, cell)) return;
+      best = prey;
+      bestDistanceSq = distanceSq;
+    });
+    const prey = best as Protocell | null;
+    if (!prey) return;
+    if (random() > SCAVENGE.successAtThreshold * strength) {
+      cell.energy = Math.max(0, cell.energy - SCAVENGE.failCost);
+      return;
+    }
+    ensureEnergyFields(prey, this.settings);
+    const share = this.settings.predatorDigestionEfficiency * strength;
+    const gained = Math.max(0, prey.energy) * share;
+    cell.energy = clamp(cell.energy + gained, 0, cell.maxEnergy);
+    this.income[INCOME.prey] += gained;
+    cell.energyUnitsConsumed += gained;
+    recordSpeciesPredation(this.state, this.settings, cell, prey);
+    this.recordCellDeath(prey.id, deadIds, "predation");
+    this.state.counters.predationEvents += 1;
+    this.emitEvent(SIM_EVENT.predation, prey.x, prey.y, prey.size);
+    this.releaseDetritus(prey.x, prey.y, Math.max(0, prey.energy - gained) + bodyBiomass(prey) * (1 - share));
   }
 
   private tryParasitism(
@@ -3358,6 +4047,7 @@ export class AbiogenesisSim {
 
     targetHost.energy = Math.max(0, targetHost.energy - drained);
     parasite.energy = clamp(parasite.energy + drained * this.settings.parasiteSiphonEfficiency, 0, parasite.maxEnergy);
+    this.income[INCOME.parasite] += drained * this.settings.parasiteSiphonEfficiency;
     parasite.energyUnitsConsumed += drained / Math.max(0.001, this.settings.foodEnergyValue);
 
     const dx = targetHost.x - parasite.x;
@@ -3386,7 +4076,9 @@ export class AbiogenesisSim {
       cell.foodEatenSinceDivision += 1;
       cell.foodCount = cell.foodEatenSinceDivision;
       cell.energyUnitsConsumed += 1;
-      cell.energy = clamp(cell.energy + this.assimilate(cell, this.settings.foodEnergyValue * Math.max(0.5, particle.energy)), 0, cell.maxEnergy);
+      // A particle is worth exactly what it holds (ecology update: it used to be at least half a
+      // unit, so particles holding 0.24-0.5 paid out more than they carried into the deposit).
+      cell.energy = clamp(cell.energy + this.assimilate(cell, this.settings.foodEnergyValue * particle.energy), 0, cell.maxEnergy);
       updateVisualGrowthSize(cell, this.settings);
       return false;
     });
@@ -3412,14 +4104,18 @@ export class AbiogenesisSim {
 
       const falloff = 1 - distance / Math.max(1, effectiveRadius);
       const kindAccess = cloud.kind === "sedimentCloud" ? 0.88 : cloud.kind === "mixedCloud" ? 0.96 : 1;
+      // A cloud holds food in particle units (merged particles' energy; it settles into the
+      // deposit in the same units), so a unit taken from it is worth foodEnergyValue, exactly
+      // like a particle or a deposit unit. (Ecology update: it used to give 1, a twelfth.)
+      const unitValue = Math.max(0.001, this.settings.foodEnergyValue);
       const uptake = this.settings.foodCloudAbsorptionRate * captureEfficiency * cloud.density * falloff * kindAccess * dt;
-      const absorbed = Math.min(cloud.energy, uptake, Math.max(0, cell.maxEnergy - cell.energy));
+      const absorbed = Math.min(cloud.energy, uptake, Math.max(0, cell.maxEnergy - cell.energy) / unitValue);
       if (absorbed <= 0) return;
 
       cloud.energy -= absorbed;
       updateFoodCloudDensity(cloud);
-      cell.energy = clamp(cell.energy + this.assimilate(cell, absorbed), 0, cell.maxEnergy);
-      const foodEquivalent = absorbed / Math.max(0.001, this.settings.foodEnergyValue);
+      cell.energy = clamp(cell.energy + this.assimilate(cell, absorbed * unitValue), 0, cell.maxEnergy);
+      const foodEquivalent = absorbed;
       cell.foodEatenSinceDivision += foodEquivalent;
       cell.foodCount = cell.foodEatenSinceDivision;
       cell.energyUnitsConsumed += foodEquivalent;
@@ -3459,14 +4155,16 @@ export class AbiogenesisSim {
     if (absorbed <= 0) return;
 
     cell.energy = clamp(cell.energy + this.assimilate(cell, absorbed), 0, cell.maxEnergy);
-    const removal = absorbed * 0.25;
+    // What the cell takes leaves the haze (ecology update: it used to remove a quarter,
+    // so three quarters of every uptake was energy from nothing).
+    const removal = absorbed;
     field.energy[i00] = Math.max(0, field.energy[i00] - removal * (1 - tx) * (1 - ty));
     field.energy[i10] = Math.max(0, field.energy[i10] - removal * tx * (1 - ty));
     field.energy[i01] = Math.max(0, field.energy[i01] - removal * (1 - tx) * ty);
     field.energy[i11] = Math.max(0, field.energy[i11] - removal * tx * ty);
   }
 
-  private absorbDeposit(cell: Protocell): void {
+  private absorbDeposit(cell: Protocell, reach = 1): void {
     const energyNeeded = Math.max(0, cell.maxEnergy - cell.energy);
     if (energyNeeded <= 0) return;
 
@@ -3474,7 +4172,7 @@ export class AbiogenesisSim {
     const start = depositIndexForX(cell.x - captureWidth, this.settings.worldWidth, this.state.depositCells.length);
     const end = depositIndexForX(cell.x + captureWidth, this.settings.worldWidth, this.state.depositCells.length);
     const cellWidth = this.settings.worldWidth / this.state.depositCells.length;
-    const uptakeRate = DEPOSIT_UPTAKE_RATE * (cell.morphology.feedingEfficiency ?? 1) * (1 + clamp(cell.size / FOUNDER_SIZE - 1, 0, 1) * 0.25);
+    const uptakeRate = DEPOSIT_UPTAKE_RATE * reach * (cell.morphology.feedingEfficiency ?? 1) * (1 + clamp(cell.size / FOUNDER_SIZE - 1, 0, 1) * 0.25);
     let remaining = Math.min(energyNeeded / Math.max(0.001, this.settings.foodEnergyValue), uptakeRate);
 
     for (let index = start; index <= end && remaining > 0; index += 1) {
@@ -3496,20 +4194,21 @@ export class AbiogenesisSim {
   }
 
   // WP-40: daughters inherit a mutated copy of the parent's genome and express it.
-  // Size, buoyancy, membrane and every feature now change only through gene
-  // mutations (point, duplication, deletion, silencing, pathway switch, de novo).
+  // Evolution v3 (bio/heredity.ts): each daughter is a copy of the parent's traits
+  // with small changes, now and then a level step, and rarely a weak new ability.
   private splitCell(parent: Protocell): Protocell[] {
     const angle = random() * Math.PI * 2;
-    if (!parent.genome) attachGenome(parent, this.settings);
     // The trait surcharge on top of the base division threshold is the cost of
     // dividing; the rest is split evenly between the daughters.
     const surcharge = Math.max(0, parent.maxEnergy - this.settings.maxProtocellEnergy);
     const inheritedEnergy = Math.max(1, (parent.energy - surcharge) / 2);
     const first = this.createInheritedCell(parent, inheritedEnergy, angle);
+    const firstJump = this.lastJump;
     const second = this.createInheritedCell(parent, inheritedEnergy, angle + Math.PI);
+    const secondJump = this.lastJump;
     this.assignColony(parent, first, second);
-    const firstInnovation = featureInnovation(parent, first);
-    const secondInnovation = featureInnovation(parent, second);
+    const firstInnovation = featureInnovation(parent, first, firstJump);
+    const secondInnovation = featureInnovation(parent, second, secondJump);
     if (firstInnovation?.gained) first.colorGenome = mutateColorGenome(first.colorGenome, COLOR_INNOVATION_SHIFT_MULTIPLIER, true);
     if (secondInnovation?.gained) second.colorGenome = mutateColorGenome(second.colorGenome, COLOR_INNOVATION_SHIFT_MULTIPLIER, true);
     this.countInnovation(firstInnovation);
@@ -3581,7 +4280,7 @@ export class AbiogenesisSim {
       }
       const entry = colonies.get(cell.colonyId)!;
       if (entry.n < 2) {
-        delete cell.colonyId;
+        cell.colonyId = undefined;
         cell.colonySize = 1;
         continue;
       }
@@ -3594,7 +4293,7 @@ export class AbiogenesisSim {
       const rest = Math.sqrt(entry.n) * (entry.size / entry.n) * 1.3;
       const kin = cell.adhesionKin ?? 0;
       if (distance > rest * 4 || random() < (1 - kin) * 0.0004 * dt) {
-        delete cell.colonyId;
+        cell.colonyId = undefined;
         cell.colonySize = 1;
         continue;
       }
@@ -3618,9 +4317,9 @@ export class AbiogenesisSim {
   }
 
   private createInheritedCell(parent: Protocell, energy: number, angle: number): Protocell {
-    const { genome } = mutateGenome(parent.genome!, this.settings, GENOME_LIMITS, random);
-    const phenotype = expressGenome(genome, this.settings, GENOME_LIMITS, parent.features.movement);
-    const baseSize = phenotype.baseSize;
+    const traits = copyHeritable(parent);
+    this.lastJump = mutateHeritable(traits, this.settings, GENOME_LIMITS, random, 1, this.localTemperature(parent.x, parent.y), this.v4Genetics());
+    const baseSize = traits.baseSize;
     const offset = Math.max(baseSize, parent.baseSize) * 0.62;
     const cell: Protocell = {
       id: this.state.counters.nextProtocellId++,
@@ -3632,7 +4331,7 @@ export class AbiogenesisSim {
       angularVelocity: parent.angularVelocity * 0.35 + randomBetween(-0.012, 0.012),
       size: baseSize,
       baseSize,
-      buoyancy: phenotype.buoyancy,
+      buoyancy: traits.buoyancy,
       energy,
       maxEnergy: parent.maxEnergy,
       energyUnitsConsumed: parent.energyUnitsConsumed * 0.48,
@@ -3642,28 +4341,38 @@ export class AbiogenesisSim {
       lineageId: parent.lineageId,
       speciesId: parent.speciesId,
       colorGenome: mutateColorGenome(parent.colorGenome),
-      parasiteLevel: phenotype.parasiteLevel,
-      parasiteResistance: phenotype.parasiteResistance,
-      membrane: phenotype.membrane,
-      morphology: computeMorphology(phenotype.membrane, baseSize),
-      features: phenotype.features,
-      genome,
-      geneUpkeep: phenotype.geneUpkeep,
-      sizeCostFactor: phenotype.sizeCostFactor,
-      receptor: phenotype.receptor,
-      parasiteKey: phenotype.parasiteKey,
-      ...(phenotype.controller ? { controller: phenotype.controller, ctl: createControllerState() } : {}),
-      adhesionKin: phenotype.adhesionKin,
-      adhesionSurface: phenotype.adhesionSurface,
-      enzymes: phenotype.enzymes,
-      enzymeTemp: phenotype.enzymeTemp,
-      oxygenTolerance: phenotype.oxygenTolerance,
+      parasiteLevel: traits.parasiteLevel,
+      parasiteResistance: traits.parasiteResistance,
+      membrane: traits.membrane,
+      morphology: computeMorphology(traits.membrane, baseSize),
+      features: traits.features,
+      receptor: traits.receptor,
+      parasiteKey: traits.parasiteKey,
+      ...(traits.controller ? { controller: traits.controller, ctl: createControllerState() } : {}),
+      adhesionKin: traits.adhesionKin,
+      adhesionSurface: traits.adhesionSurface,
+      burrow: traits.burrow,
+      pathways: traits.pathways,
+      enzymeTemp: traits.enzymeTemp,
+      detox: traits.detox,
+      mutator: traits.mutator,
+      predatorCost: traits.predatorCost,
+      dormant: traits.dormant,
+      dormantTemp: traits.dormantTemp,
+      stepScale: traits.stepScale,
+      switching: traits.switching,
+      plasmidPathway: traits.plasmidPathway,
+      plasmidStrength: traits.plasmidStrength,
+      plasmidTransfer: traits.plasmidTransfer,
+      // A daughter starts in its parent's regulatory state (cytoplasm is inherited).
+      expression: traits.switching && parent.expression ? parent.expression.slice() : undefined,
+      grazeRate: traits.switching ? parent.grazeRate : undefined,
       ...(parent.symbionts?.length ? { symbionts: parent.symbionts.map((symbiont) => ({ ...symbiont })) } : {})
     };
-    applySymbionts(cell);
+    deriveTraits(cell, this.settings, GENOME_LIMITS);
     ensureBodyOrientation(cell, parent.orientation);
     ensureEnergyFields(cell, this.settings);
-    return cell;
+    return shapeProtocell(cell);
   }
 
   private recordArmsRaceTraitOrigins(parent: Protocell, daughter: Protocell): void {
@@ -3671,8 +4380,8 @@ export class AbiogenesisSim {
     if (!parent.features.movement?.rhythmicBeating && daughter.features.movement?.rhythmicBeating) {
       recordArmsRaceEvent(this.state, this.settings, daughter, {
         type: "innovation_acquired",
-        title: `Rhythmic beating evolved in ${species?.name ?? "a swimming lineage"}`,
-        description: `${species?.name ?? "A swimming lineage"} began pulsing flagella in a looping beat sequence.`,
+        title: `Rhythmic beating evolved in ${species ? speciesLabel(species) : "a swimming lineage"}`,
+        description: `${species ? speciesLabel(species) : "A swimming lineage"} began pulsing flagella in a looping beat sequence.`,
         data: { beats: daughter.features.movement.pulsePattern.length, generation: daughter.generation }
       });
     }
@@ -3680,8 +4389,8 @@ export class AbiogenesisSim {
     if (!parent.features.cellWall && daughter.features.cellWall) {
       recordArmsRaceEvent(this.state, this.settings, daughter, {
         type: "innovation_acquired",
-        title: `Cell Wall evolved in ${species?.name ?? "a prey lineage"}`,
-        description: `${species?.name ?? "A prey lineage"} acquired a protective cell wall at level ${daughter.features.cellWall.level}.`,
+        title: `Cell Wall evolved in ${species ? speciesLabel(species) : "a prey lineage"}`,
+        description: `${species ? speciesLabel(species) : "A prey lineage"} acquired a protective cell wall at level ${daughter.features.cellWall.level}.`,
         data: { level: daughter.features.cellWall.level, generation: daughter.generation }
       });
     }
@@ -3689,8 +4398,8 @@ export class AbiogenesisSim {
     if (!parent.features.lyticBreach && daughter.features.lyticBreach) {
       recordArmsRaceEvent(this.state, this.settings, daughter, {
         type: "innovation_acquired",
-        title: `Lytic Breach evolved in ${species?.name ?? "a predator lineage"}`,
-        description: `${species?.name ?? "A predator lineage"} acquired lytic breach at level ${daughter.features.lyticBreach.level}.`,
+        title: `Lytic Breach evolved in ${species ? speciesLabel(species) : "a predator lineage"}`,
+        description: `${species ? speciesLabel(species) : "A predator lineage"} acquired lytic breach at level ${daughter.features.lyticBreach.level}.`,
         data: { level: daughter.features.lyticBreach.level, generation: daughter.generation }
       });
     }
@@ -3698,8 +4407,8 @@ export class AbiogenesisSim {
     if ((parent.parasiteLevel ?? 0) <= 0 && daughter.parasiteLevel > 0) {
       recordArmsRaceEvent(this.state, this.settings, daughter, {
         type: "innovation_acquired",
-        title: `Parasitism evolved in ${species?.name ?? "a siphoning lineage"}`,
-        description: `${species?.name ?? "A lineage"} began siphoning energy from nearby host cells.`,
+        title: `Parasitism evolved in ${species ? speciesLabel(species) : "a siphoning lineage"}`,
+        description: `${species ? speciesLabel(species) : "A lineage"} began siphoning energy from nearby host cells.`,
         data: { level: daughter.parasiteLevel, generation: daughter.generation }
       });
     }
@@ -3707,8 +4416,8 @@ export class AbiogenesisSim {
     if ((parent.parasiteResistance ?? 0) <= 0 && daughter.parasiteResistance > 0) {
       recordArmsRaceEvent(this.state, this.settings, daughter, {
         type: "innovation_acquired",
-        title: `Parasite resistance evolved in ${species?.name ?? "a host lineage"}`,
-        description: `${species?.name ?? "A lineage"} acquired resistance to energy siphoning.`,
+        title: `Parasite resistance evolved in ${species ? speciesLabel(species) : "a host lineage"}`,
+        description: `${species ? speciesLabel(species) : "A lineage"} acquired resistance to energy siphoning.`,
         data: { level: daughter.parasiteResistance, generation: daughter.generation }
       });
     }
@@ -3729,38 +4438,20 @@ export class AbiogenesisSim {
     if (usesImageMappedEnvironment(this.settings)) {
       spawn = this.protocellSpawnPoint(0, 1);
     } else {
-      const pores = this.poreSitesForWorld();
+      this.poreSitesForWorld();
+      const pores = this.originPores;
       const pore = pores[Math.floor(random() * pores.length)];
       spawn = pore
         ? { x: pore.x + pore.nx * (FOUNDER_SIZE + 2), y: pore.y + pore.ny * (FOUNDER_SIZE + 2) }
         : this.protocellSpawnPoint(0, 1);
     }
-    const cell = createFounderCell(this.state, this.settings, spawn.x, spawn.y);
-    // Each origin is chemically distinct: a strongly varied copy of the minimal genome.
-    const varied = mutateGenome(cell.genome!, { ...this.settings, baseMutationRate: this.settings.baseMutationRate * 6 }, GENOME_LIMITS, random).genome;
-    const phenotype = expressGenome(varied, this.settings, GENOME_LIMITS);
-    cell.genome = varied;
-    cell.baseSize = phenotype.baseSize;
-    cell.size = phenotype.baseSize;
-    cell.buoyancy = phenotype.buoyancy;
-    cell.membrane = phenotype.membrane;
-    cell.morphology = computeMorphology(phenotype.membrane, phenotype.baseSize);
-    cell.features = phenotype.features;
-    cell.parasiteLevel = phenotype.parasiteLevel;
-    cell.parasiteResistance = phenotype.parasiteResistance;
-    cell.geneUpkeep = phenotype.geneUpkeep;
-    cell.sizeCostFactor = phenotype.sizeCostFactor;
-    cell.receptor = phenotype.receptor;
-    cell.parasiteKey = phenotype.parasiteKey;
-    cell.enzymes = phenotype.enzymes;
-    cell.enzymeTemp = phenotype.enzymeTemp;
-    cell.oxygenTolerance = phenotype.oxygenTolerance;
-    cell.adhesionKin = phenotype.adhesionKin;
-    cell.adhesionSurface = phenotype.adhesionSurface;
-    if (phenotype.controller) {
-      cell.controller = phenotype.controller;
-      cell.ctl = createControllerState();
-    }
+    const founder = createFounderCell(this.state, this.settings, spawn.x, spawn.y);
+    // Each origin is chemically distinct: a strongly varied copy of the minimal founder.
+    const traits = copyHeritable(founder);
+    mutateHeritable(traits, this.settings, GENOME_LIMITS, random, 6, this.localTemperature(spawn.x, spawn.y), this.v4Genetics());
+    const cell = shapeProtocell({ ...founder, ...traits, size: traits.baseSize, morphology: computeMorphology(traits.membrane, traits.baseSize) });
+    if (cell.controller) cell.ctl = createControllerState();
+    deriveTraits(cell, this.settings, GENOME_LIMITS);
     ensureEnergyFields(cell, this.settings);
     this.state.protocells.push(cell);
     this.state.spontaneousOrigins = (this.state.spontaneousOrigins ?? 0) + 1;
@@ -3768,12 +4459,29 @@ export class AbiogenesisSim {
   }
 
   private poreSitesForWorld(): PoreSite[] {
-    const key = `${this.settings.worldWidth}x${this.settings.worldHeight}:${this.state.randomSeed}`;
+    const variant = this.settings.environmentVariant;
+    const key = `${this.settings.worldWidth}x${this.settings.worldHeight}:${this.state.randomSeed}:${variant}`;
     if (this.poreSiteKey !== key) {
-      this.poreSites = generatePoreSites(DEFAULT_VENTS, this.settings.worldWidth, this.settings.worldHeight, this.state.randomSeed);
+      this.poreSites = geometryPoreSites(variant, this.settings.worldWidth, this.settings.worldHeight, this.state.randomSeed);
+      // Abiogenesis happens in the alkaline towers: warm, porous, hydrogen-rich, with a natural proton gradient.
+      const alkaline = this.poreSites.filter((site) => geometryVentChemistry(variant, site.ventIndex).kind === "alkaline");
+      this.originPores = alkaline.length > 0 ? alkaline : this.poreSites;
       this.poreSiteKey = key;
     }
     return this.poreSites;
+  }
+
+  /** Solid terrain of the current world, or null (classic and image worlds have only a floor height). */
+  private terrainFor(): Terrain | null {
+    // Called per cell and per food particle: compare the parts instead of building a key string.
+    const settings = this.settings;
+    if (this.terrainWidth !== settings.worldWidth || this.terrainHeight !== settings.worldHeight || this.terrainVariant !== settings.environmentVariant) {
+      this.terrain = geometryTerrain(settings.environmentVariant, settings.worldWidth, settings.worldHeight);
+      this.terrainWidth = settings.worldWidth;
+      this.terrainHeight = settings.worldHeight;
+      this.terrainVariant = settings.environmentVariant;
+    }
+    return this.terrain;
   }
 
   private seedProtocells(count: number, x?: number, y?: number): void {
@@ -3800,6 +4508,13 @@ export class AbiogenesisSim {
           y: clamp(zone.y * height + Math.sin(angle) * distance * 0.72, FOUNDER_SIZE + 2, height - FOUNDER_SIZE - 2)
         };
       }
+    }
+
+    if (x === undefined && y === undefined && this.terrainFor()) {
+      // Seeded founders start where life starts: at the mouths of the alkaline pores.
+      this.poreSitesForWorld();
+      const pore = this.originPores[(index * 7 + 3) % Math.max(1, this.originPores.length)];
+      if (pore) return { x: pore.x + pore.nx * (FOUNDER_SIZE + 2), y: pore.y + pore.ny * (FOUNDER_SIZE + 2) };
     }
 
     const slot = count === 1 ? 0.5 : (index + 0.5) / count;
@@ -3880,8 +4595,8 @@ export class AbiogenesisSim {
     const finishUpgrade = (applied: boolean): boolean => {
       if (applied) {
         cell.colorGenome = mutateColorGenome(cell.colorGenome, COLOR_INNOVATION_SHIFT_MULTIPLIER, true);
-        // WP-40: write the lab's edit into the genome so daughters inherit it.
-        attachGenome(cell, this.settings, genomeFromPhenotype(cell, this.settings, GENOME_LIMITS, cell.genome));
+        // The edit is to the cell's heritable traits, so daughters inherit it.
+        deriveTraits(cell, this.settings, GENOME_LIMITS);
       }
       return applied;
     };
@@ -3901,19 +4616,12 @@ export class AbiogenesisSim {
     }
 
     if (type === "carnivorous") {
-      const current = cell.features.carnivorous;
-      const normalized = normalizeCarnivorousTrait(current, this.settings.predatorMinCostMultiplier, this.settings.maxPredatorLevel);
-      cell.features.carnivorous = current
-        ? {
-            ...normalized,
-            level: Math.min(
-              Math.max(1, Math.floor(this.settings.maxPredatorLevel)),
-              normalized.level + 1
-            )
-          }
-        : createInitialCarnivorousTrait();
-      delete cell.features.cellWall;
-      cell.parasiteLevel = 0;
+      // Predation is the engulfing pathway: raise it to the next predator level.
+      const maxLevel = Math.max(1, Math.floor(this.settings.maxPredatorLevel));
+      const pathways = cell.pathways ?? (cell.pathways = [1, 0, 0, 0, 0]);
+      const level = Math.floor(clamp(pathways[ENZYME.engulf], 0, 1) * maxLevel);
+      if (level >= maxLevel) return finishUpgrade(false);
+      pathways[ENZYME.engulf] = Math.min(1, (level + 1.05) / maxLevel);
       return finishUpgrade(true);
     }
 
@@ -3970,7 +4678,7 @@ export class AbiogenesisSim {
       for (const [index, vent] of this.state.vents.entries()) {
         const visual = this.ventSpec(index);
         vent.x = visual.x * nextWidth;
-        vent.y = ventMouthYFromGeometry(visual, nextWidth, nextHeight);
+        vent.y = geometryVentMouthY(this.settings.environmentVariant, visual, nextWidth, nextHeight);
         vent.radius = visual.radius * nextWidth;
       }
     }
@@ -4041,6 +4749,8 @@ export class AbiogenesisSim {
     const habitatFlowMultiplier = 1 + (habitat.flowMultiplier - 1) * habitatScale;
     out.vx = clamp(out.vx * habitatFlowMultiplier + habitat.vx * habitatScale, -0.5, 0.5);
     out.vy = clamp(out.vy * habitatFlowMultiplier + habitat.vy * habitatScale, -0.78, 0.22);
+    const terrain = this.terrainFor();
+    if (terrain) terrain.shapeFlow(x, y, out, this.terrainProbe);
     return out;
   }
 
@@ -4048,9 +4758,9 @@ export class AbiogenesisSim {
   private cellSwellGridFor(): { width: number; height: number; vx: Float32Array; vy: Float32Array } {
     const width = this.settings.worldWidth;
     const height = this.settings.worldHeight;
-    const key = `${width}x${height}`;
     const grid = this.cellSwellGrid;
-    if (grid.key === key && this.state.elapsedTicks - grid.tick < 3 && this.state.elapsedTicks >= grid.tick) return grid;
+    // Per-cell call: compare numbers, not a key string.
+    if (grid.worldWidth === width && grid.worldHeight === height && this.state.elapsedTicks - grid.tick < 3 && this.state.elapsedTicks >= grid.tick) return grid;
     const gridWidth = 64;
     const gridHeight = 36;
     if (grid.vx.length !== gridWidth * gridHeight) {
@@ -4082,7 +4792,8 @@ export class AbiogenesisSim {
         grid.vy[row * gridWidth + col] = sample.vy;
       }
     }
-    grid.key = key;
+    grid.worldWidth = width;
+    grid.worldHeight = height;
     grid.tick = this.state.elapsedTicks;
     return grid;
   }
@@ -4093,11 +4804,18 @@ export class AbiogenesisSim {
       return substrateSurfaceY(x, this.settings.worldWidth, this.settings.worldHeight, this.settings);
     }
     const width = Math.max(1, Math.round(this.settings.worldWidth));
-    const key = `${width}x${this.settings.worldHeight}`;
+    // Per-cell call: only build the key string when the world could have changed.
+    if (this.cellFloorWidth !== width || this.cellFloorHeight !== this.settings.worldHeight || this.cellFloorVariant !== this.settings.environmentVariant) {
+      this.cellFloorWidth = width;
+      this.cellFloorHeight = this.settings.worldHeight;
+      this.cellFloorVariant = this.settings.environmentVariant;
+      this.cellFloorKey = "";
+    }
+    const key = this.cellFloorKey || `${width}x${this.settings.worldHeight}:${this.settings.environmentVariant}`;
     if (this.cellFloorKey !== key) {
       this.cellFloorTable = new Float32Array(width + 2);
       for (let px = 0; px <= width + 1; px += 1) {
-        this.cellFloorTable[px] = classicFloorY(px, this.settings.worldWidth, this.settings.worldHeight);
+        this.cellFloorTable[px] = geometryFloorY(this.settings.environmentVariant, px, this.settings.worldWidth, this.settings.worldHeight);
       }
       this.cellFloorKey = key;
     }
@@ -4144,6 +4862,8 @@ export class AbiogenesisSim {
     const habitatFlowMultiplier = 1 + (habitat.flowMultiplier - 1) * habitatScale;
     out.vx = clamp(out.vx * habitatFlowMultiplier + habitat.vx * habitatScale, -0.5, 0.5);
     out.vy = clamp(out.vy * habitatFlowMultiplier + habitat.vy * habitatScale, -0.78, 0.22);
+    const terrain = this.terrainFor();
+    if (terrain) terrain.shapeFlow(x, y, out, this.terrainProbe);
     return out;
   }
 }
@@ -4180,6 +4900,7 @@ function createInitialState(
       nextFoodCloudId: 1,
       nextUpgradeParticleId: 1,
       nextSpeciesIndex: 1,
+      nextGenusIndex: 1,
       nextHistoryEventId: 1,
       births: 0,
       deaths: 0,
@@ -4326,6 +5047,18 @@ function normalizeLoadedSettings(input: unknown): AbiogenesisSettings {
     }
   }
 
+  // Optional settings (lab live controls such as vent food, specialist advantage and the v4
+  // controls) are not in DEFAULT_SETTINGS: keep the ones the save carried, within their ranges,
+  // so a reload does not quietly put them back to their defaults.
+  for (const live of LIVE_SETTINGS) {
+    if (live.key in DEFAULT_SETTINGS) continue;
+    const value = raw[live.key];
+    if (typeof value === "number" && Number.isFinite(value)) mutableSettings[live.key] = Math.max(live.min, Math.min(live.max, value));
+  }
+  if (typeof raw.taxonomyRanks === "number" && Number.isFinite(raw.taxonomyRanks)) settings.taxonomyRanks = raw.taxonomyRanks;
+  if (typeof raw.matBands === "number" && Number.isFinite(raw.matBands)) settings.matBands = raw.matBands;
+  if (typeof raw.localPathwayTuning === "boolean") settings.localPathwayTuning = raw.localPathwayTuning;
+
   if (!isEnvironmentVariantId(settings.environmentVariant)) settings.environmentVariant = "classic";
   settings.backgroundImagePath = typeof settings.backgroundImagePath === "string"
     ? settings.backgroundImagePath
@@ -4354,6 +5087,8 @@ function normalizeLoadedSettings(input: unknown): AbiogenesisSettings {
   settings.crowdingCostStrength = finiteNumber(settings.crowdingCostStrength, DEFAULT_SETTINGS.crowdingCostStrength, 0, 20);
   settings.parasiteKeyTolerance = Math.round(finiteNumber(settings.parasiteKeyTolerance, DEFAULT_SETTINGS.parasiteKeyTolerance, 0, 16));
   settings.horizontalTransferRate = finiteNumber(settings.horizontalTransferRate, DEFAULT_SETTINGS.horizontalTransferRate, 0, 1);
+  // A save still at the old default (1/30000) was never set by hand: it follows the new default (off).
+  if (Math.abs(settings.horizontalTransferRate - 1 / 30000) < 1e-12) settings.horizontalTransferRate = DEFAULT_SETTINGS.horizontalTransferRate;
   settings.endosymbiosisChance = finiteNumber(settings.endosymbiosisChance, DEFAULT_SETTINGS.endosymbiosisChance, 0, 1);
   settings.forcingEnabled = typeof settings.forcingEnabled === "boolean" ? settings.forcingEnabled : DEFAULT_SETTINGS.forcingEnabled;
   settings.dayNightMode = DAY_NIGHT_MODES.includes(settings.dayNightMode as DayNightMode) ? settings.dayNightMode : DEFAULT_SETTINGS.dayNightMode;
@@ -4396,7 +5131,7 @@ function normalizeLoadedState(
     spontaneousOrigins: Math.floor(finiteNumber(raw.spontaneousOrigins, 0, 0, Number.MAX_SAFE_INTEGER)),
     genesTransferred: Math.floor(finiteNumber(raw.genesTransferred, 0, 0, Number.MAX_SAFE_INTEGER)),
     ...(isRecord(raw.habitat) && Array.isArray(raw.habitat.matHeight)
-      ? { habitat: { matHeight: raw.habitat.matHeight.map((value) => finiteNumber(value, 0, 0, MAT_MAX_HEIGHT)) } }
+      ? { habitat: { matHeight: raw.habitat.matHeight.map((value) => finiteNumber(value, 0, 0, MAT_MAX_HEIGHT)), ...normalizeMatBands(raw.habitat, raw.habitat.matHeight.length) } }
       : {}),
     ...(isRecord(raw.forcing)
       ? {
@@ -4408,6 +5143,8 @@ function normalizeLoadedState(
           }
         }
       : {}),
+    // Evolution v4: its random stream resumes where it was.
+    ...(isRecord(raw.evolution) ? { evolution: { rng: Math.floor(finiteNumber(raw.evolution.rng, 1, 0, 0xffffffff)) >>> 0 } } : {}),
     milestones: normalizeMilestoneLog(raw.milestones),
     nextColonyId: Math.floor(finiteNumber(raw.nextColonyId, 1, 1, Number.MAX_SAFE_INTEGER)),
     vents: Array.isArray(raw.vents) ? raw.vents.map((vent, index) => normalizeVent(vent, base.vents[index] ?? base.vents[0])) : base.vents,
@@ -4438,6 +5175,10 @@ function normalizeLoadedState(
       ? raw.habitatZones.map((zone) => normalizeHabitatZone(zone)).filter((zone): zone is HabitatZone => Boolean(zone))
       : base.habitatZones,
     species: normalizeLoadedSpecies(raw.species),
+    ...(normalizeLoadedGenera(raw.genera) ? { genera: normalizeLoadedGenera(raw.genera) } : {}),
+    ...(normalizeLineage(raw.lineage) ? { lineage: normalizeLineage(raw.lineage) } : {}),
+    ...(normalizeVirusState(raw.viruses, settings.worldWidth, settings.worldHeight) ? { viruses: normalizeVirusState(raw.viruses, settings.worldWidth, settings.worldHeight) } : {}),
+    ...(typeof raw.plasmidTransfers === "number" && Number.isFinite(raw.plasmidTransfers) ? { plasmidTransfers: Math.floor(Math.max(0, raw.plasmidTransfers)) } : {}),
     historyEvents: loadedHistoryEvents.slice(-settings.maxHistoryEvents),
     dominantSpeciesId: typeof raw.dominantSpeciesId === "string" ? raw.dominantSpeciesId as SpeciesId : undefined
   };
@@ -4507,7 +5248,7 @@ function normalizeLoadedCounters(input: unknown, fallback: AbiogenesisCounters):
   return next;
 }
 
-const PROTOCELL_DEATH_CAUSES: readonly ProtocellDeathCause[] = ["starvation", "movementCost", "predatorExhaustion", "predation", "driftedOff"];
+const PROTOCELL_DEATH_CAUSES: readonly ProtocellDeathCause[] = ["starvation", "movementCost", "predatorExhaustion", "predation", "driftedOff", "oxygen", "symbiosis", "virus"];
 
 // Saves from before the per-cause breakdown existed load with an empty record;
 // their earlier deaths simply stay unattributed.
@@ -4591,8 +5332,33 @@ function normalizeSpeciesRecord(id: SpeciesId, input: unknown): SpeciesRecord {
           }
         : {}),
       ...(relationships.compacted !== undefined ? { compacted: Boolean(relationships.compacted) } : {})
-    }
+    },
+    // Evolution v4 taxonomy (kept only when the save carried it).
+    ...(typeof raw.genusId === "string" ? { genusId: raw.genusId } : {}),
+    ...(typeof raw.family === "string" ? { family: raw.family } : {}),
+    ...(typeof raw.latinName === "string" ? { latinName: raw.latinName } : {}),
+    ...(typeof raw.pendingInnovation === "string" ? { pendingInnovation: raw.pendingInnovation } : {})
   };
+}
+
+/** Evolution v4: genera from a save (absent in older saves). */
+function normalizeLoadedGenera(input: unknown): Record<string, GenusRecord> | undefined {
+  if (!isRecord(input) || Array.isArray(input)) return undefined;
+  const genera: Record<string, GenusRecord> = {};
+  for (const [id, value] of Object.entries(input)) {
+    if (!isRecord(value)) continue;
+    genera[id] = {
+      id,
+      name: typeof value.name === "string" ? value.name : id,
+      family: typeof value.family === "string" ? value.family : "graze",
+      founderSpeciesId: typeof value.founderSpeciesId === "string" ? value.founderSpeciesId : "species_0",
+      ...(typeof value.parentGenusId === "string" ? { parentGenusId: value.parentGenusId } : {}),
+      innovation: typeof value.innovation === "string" ? value.innovation : "way",
+      createdAtTimeYears: finiteNumber(value.createdAtTimeYears, 0, 0, Number.MAX_SAFE_INTEGER),
+      ...(Array.isArray(value.convergentWith) ? { convergentWith: value.convergentWith.filter((item): item is string => typeof item === "string") } : {})
+    };
+  }
+  return genera;
 }
 
 function normalizeTraitVector(input: unknown): TraitVector {
@@ -4616,7 +5382,13 @@ function normalizeTraitVector(input: unknown): TraitVector {
     parasiteResistance: finiteNumber(raw.parasiteResistance, 0, 0, 100),
     hasRhythmicBeating: finiteNumber(raw.hasRhythmicBeating, 0, 0, 1),
     movementForce: finiteNumber(raw.movementForce, 0, 0, 100),
-    movementInterval: finiteNumber(raw.movementInterval, 0, 0, 100)
+    movementInterval: finiteNumber(raw.movementInterval, 0, 0, 100),
+    chemolith: finiteNumber(raw.chemolith, 0, 0, 1),
+    photo: finiteNumber(raw.photo, 0, 0, 1),
+    osmotroph: finiteNumber(raw.osmotroph, 0, 0, 1),
+    holdfast: finiteNumber(raw.holdfast, 0, 0, 1),
+    burrower: finiteNumber(raw.burrower, 0, 0, 1),
+    hasController: finiteNumber(raw.hasController, 0, 0, 1)
   };
   const flatness = optionalFiniteNumber(raw.flatness);
   if (flatness !== undefined) traits.flatness = clamp(flatness, 0, 100);
@@ -4912,22 +5684,28 @@ function normalizeProtocell(input: unknown, settings: AbiogenesisSettings): Prot
   if (typeof input.colonyId === "number" && Number.isFinite(input.colonyId)) cell.colonyId = Math.floor(input.colonyId);
   // WP-41: controller state persists so a resumed world continues exactly.
   if (Array.isArray(input.ctl)) cell.ctl = input.ctl.map((value) => finiteNumber(value, 0, -1, 1));
-  // WP-40: keep a saved genome; saves from before genomes get one built from the phenotype.
-  attachGenome(cell, settings, normalizeGenome(input.genome));
+  restoreHeritableTraits(cell, input, settings);
   ensureEnergyFields(cell, settings);
   updateVisualGrowthSize(cell, settings);
-  return cell;
+  return shapeProtocell(cell);
 }
 
-const INNOVATION_KINDS: CellFeatureKind[] = ["carnivorous", "parasitism", "rhythmicBeating", "movement"];
+const INNOVATION_KINDS: CellFeatureKind[] = ["carnivorous", "parasitism", "rhythmicBeating", "movement", "holdfast", "burrower", "chemolith", "photo", "osmotroph"];
 
-/** The first heritable feature a daughter gained (or else lost) relative to its parent. */
-function featureInnovation(parent: Protocell, daughter: Protocell): FeatureJumpResult | null {
+/**
+ * The first ability a daughter gained (or else lost) relative to its parent. A
+ * weak new pathway counts once it is established (0.25), which may be many
+ * generations after its jump; carnivory counts when engulfing crosses the
+ * predator threshold. With no such change, the daughter's jump (if any) is
+ * reported, so an extra flagellum still shifts the lineage colour as it did in
+ * the original.
+ */
+function featureInnovation(parent: Protocell, daughter: Protocell, jump: FeatureJumpResult | null): FeatureJumpResult | null {
   const before = featureKinds(parent);
   const after = featureKinds(daughter);
   for (const kind of INNOVATION_KINDS) if (after.has(kind) && !before.has(kind)) return { feature: kind, gained: true };
   for (const kind of INNOVATION_KINDS) if (before.has(kind) && !after.has(kind)) return { feature: kind, gained: false };
-  return null;
+  return jump;
 }
 
 /** WP-48: restore a saved milestone log, or start a fresh one. */
@@ -4963,18 +5741,6 @@ const MAX_COLONY_SIZE = 32;
 
 const DEFAULT_ENZYME_TEMPS = [0.5, 0.5, 0.5, 0.5, 0.5];
 
-/** WP-46: merge a cell's symbionts into its enzyme profile and upkeep. */
-function applySymbionts(cell: Protocell): void {
-  if (!cell.symbionts?.length || !cell.enzymes) return;
-  const enzymes = cell.enzymes.slice();
-  for (const symbiont of cell.symbionts) {
-    const pathway = Math.max(0, Math.min(enzymes.length - 1, Math.floor(symbiont.pathway)));
-    enzymes[pathway] = Math.max(enzymes[pathway] ?? 0, symbiont.efficiency);
-  }
-  cell.enzymes = enzymes;
-  cell.geneUpkeep = (cell.geneUpkeep ?? 0) + 0.0002 * cell.symbionts.length;
-}
-
 /** WP-56: render event types in snapshot.events ([type, x, y, value] records). */
 export const SIM_EVENT = {
   division: 1,
@@ -4983,7 +5749,11 @@ export const SIM_EVENT = {
   speciation: 4,
   milestone: 5,
   volcanic: 6,
-  origin: 7
+  origin: 7,
+  /** Evolution v4: a virus-infected cell bursts (value = cell size). */
+  virusBurst: 8,
+  /** Evolution v4: a plasmid crosses to a touching cell (x, y = donor; value = (dx + 128) x 256 + (dy + 128) to the recipient). */
+  plasmidTransfer: 9
 } as const;
 const MAX_PENDING_EVENTS = 2048;
 
@@ -4993,7 +5763,7 @@ function bodyBiomass(cell: Protocell): number {
 }
 
 /** Shared limits for genome expression (the sim's size and membrane bounds). */
-const GENOME_LIMITS: GenomeLimits = {
+const GENOME_LIMITS: HeredityLimits = {
   founderSize: FOUNDER_SIZE,
   minSize: MIN_PROTOCELL_SIZE,
   maxSize: MAX_PROTOCELL_SIZE,
@@ -5001,27 +5771,73 @@ const GENOME_LIMITS: GenomeLimits = {
 };
 
 /**
- * Give a cell a genome (the provided one, or one rebuilt from its phenotype) and
- * refresh the genome-derived cost fields. Does not change the cell's phenotype:
- * expression only happens at birth, so lab edits and old saves stay as they are.
+ * Heritable traits of a loaded cell. A v3 save stores them on the cell. A save
+ * from the gene-list period (WP-40 to v3) stores a genome: it is read once, so
+ * the cell keeps exactly the traits it had. Older saves get founder defaults for
+ * what they lack. Derived fields are then recomputed.
  */
-function attachGenome(cell: Protocell, settings: AbiogenesisSettings, genome?: Genome): void {
-  const attached = genome ?? genomeFromPhenotype(cell, settings, GENOME_LIMITS, cell.genome);
-  cell.genome = attached;
-  const expressed = expressGenome(attached, settings, GENOME_LIMITS, cell.features.movement);
-  cell.geneUpkeep = expressed.geneUpkeep;
-  cell.receptor = expressed.receptor;
-  cell.parasiteKey = expressed.parasiteKey;
-  cell.controller = expressed.controller ?? undefined;
-  cell.adhesionKin = expressed.adhesionKin;
-  cell.enzymes = expressed.enzymes;
-  cell.enzymeTemp = expressed.enzymeTemp;
-  cell.oxygenTolerance = expressed.oxygenTolerance;
-  applySymbionts(cell);
-  cell.adhesionSurface = expressed.adhesionSurface;
+function restoreHeritableTraits(cell: Protocell, input: Record<string, unknown>, settings: AbiogenesisSettings): void {
+  const numbers = (value: unknown, length: number, fallback: number[], min: number, max: number): number[] | null =>
+    Array.isArray(value) && value.length === length ? value.map((item, index) => finiteNumber(item, fallback[index], min, max)) : null;
+  const legacy = Array.isArray(input.pathways) ? undefined : normalizeGenome(input.genome);
+  if (legacy) {
+    const expressed = expressGenome(legacy, settings, GENOME_LIMITS, cell.features.movement);
+    cell.pathways = expressed.enzymes.slice();
+    cell.enzymeTemp = expressed.enzymeTemp.slice();
+    cell.detox = Math.max(0, expressed.oxygenTolerance - 0.15);
+    cell.mutator = expressed.mutator;
+    cell.predatorCost = cell.features.carnivorous?.costMultiplier ?? 1;
+    cell.receptor = expressed.receptor;
+    cell.parasiteKey = expressed.parasiteKey;
+    cell.controller = expressed.controller ? expressed.controller.slice() : undefined;
+    cell.adhesionKin = expressed.adhesionKin;
+    cell.adhesionSurface = expressed.adhesionSurface;
+    cell.burrow = expressed.burrow;
+  } else {
+    const savedEnzymes = numbers(input.enzymes, 5, [1, 0, 0, 0, 0], 0, 1);
+    cell.pathways = numbers(input.pathways, 5, [1, 0, 0, 0, 0], 0, 1) ?? savedEnzymes ?? [1, 0, 0, 0, 0];
+    cell.enzymeTemp = numbers(input.enzymeTemp, 5, [0.5, 0.5, 0.5, 0.5, 0.5], 0, 1) ?? [0.5, 0.5, 0.5, 0.5, 0.5];
+    cell.detox = finiteNumber(input.detox, 0, 0, 1);
+    cell.mutator = finiteNumber(input.mutator, 1, 0.2, 4);
+    cell.predatorCost = finiteNumber(input.predatorCost, cell.features.carnivorous?.costMultiplier ?? 1, 0, 1);
+    cell.receptor = Math.floor(finiteNumber(input.receptor, (Math.abs(cell.lineageId) * 2654435761) % 65536, 0, 65535));
+    cell.parasiteKey = Math.floor(finiteNumber(input.parasiteKey, 0, 0, 65535));
+    cell.controller = Array.isArray(input.controller) ? input.controller.map((value) => finiteNumber(value, 0, -4, 4)) : undefined;
+    cell.adhesionKin = finiteNumber(input.adhesionKin, 0, 0, 1);
+    cell.adhesionSurface = finiteNumber(input.adhesionSurface, 0, 0, 1);
+    cell.burrow = finiteNumber(input.burrow, 0, 0, 1);
+    // Evolution v4 (optional; older saves have none).
+    const dormant = numbers(input.dormant, 5, [0, 0, 0, 0, 0], 0, 1);
+    if (dormant && dormant.some((value) => value > 0)) {
+      cell.dormant = dormant;
+      cell.dormantTemp = numbers(input.dormantTemp, 5, [0.5, 0.5, 0.5, 0.5, 0.5], 0, 1) ?? [0.5, 0.5, 0.5, 0.5, 0.5];
+    } else {
+      cell.dormant = undefined;
+      cell.dormantTemp = undefined;
+    }
+    cell.stepScale = input.stepScale === undefined ? undefined : finiteNumber(input.stepScale, 1, 0.25, 3);
+    cell.switching = input.switching === undefined ? undefined : finiteNumber(input.switching, 0, 0, 1) || undefined;
+    cell.expression = cell.switching ? numbers(input.expression, 5, [1, 1, 1, 1, 1], 0.1, 1) ?? undefined : undefined;
+    cell.grazeRate = cell.switching ? finiteNumber(input.grazeRate, 0, 0, 10) : undefined;
+    cell.grazeAccum = cell.switching ? finiteNumber(input.grazeAccum, 0, 0, 1000) : undefined;
+    cell.virusTimer = input.virusTimer === undefined ? undefined : finiteNumber(input.virusTimer, 1, 0, 1_000_000);
+    const plasmidPathway = input.plasmidPathway === undefined ? undefined : Math.floor(finiteNumber(input.plasmidPathway, -1, -1, 4));
+    if (plasmidPathway !== undefined && plasmidPathway >= 0) {
+      cell.plasmidPathway = plasmidPathway;
+      cell.plasmidStrength = finiteNumber(input.plasmidStrength, 0, 0, 1);
+      cell.plasmidTransfer = finiteNumber(input.plasmidTransfer, 0, 0, 1);
+    } else {
+      cell.plasmidPathway = cell.plasmidStrength = cell.plasmidTransfer = undefined;
+    }
+    cell.virusStrain = cell.virusTimer === undefined ? undefined : Math.floor(finiteNumber(input.virusStrain, 0, 0, Number.MAX_SAFE_INTEGER));
+    // Before genomes, a carnivore's level lived only on features.carnivorous: carry it into engulfing.
+    if (!Array.isArray(input.pathways) && cell.features.carnivorous && !savedEnzymes) {
+      cell.pathways[ENZYME.engulf] = Math.min(1, (cell.features.carnivorous.level + 0.5) / Math.max(1, Math.floor(settings.maxPredatorLevel)));
+    }
+  }
   if (cell.controller && (!Array.isArray(cell.ctl) || cell.ctl.length !== CONTROLLER_STATE_SIZE)) cell.ctl = createControllerState();
-  if (!cell.controller) delete cell.ctl;
-  cell.sizeCostFactor = Math.pow(cell.baseSize / FOUNDER_SIZE, finiteNumber(settings.metabolicSizeExponent, 2.25, 0, 4));
+  if (!cell.controller) cell.ctl = undefined;
+  deriveTraits(cell, settings, GENOME_LIMITS);
 }
 
 function normalizeCellFeatures(input: unknown, settings: AbiogenesisSettings): Protocell["features"] {
@@ -5176,7 +5992,7 @@ function createDefaultVents(settings: AbiogenesisSettings): Vent[] {
   return activeVentSpecs(settings).map((vent, index) => ({
     id: index + 1,
     x: vent.x * settings.worldWidth,
-    y: ventMouthYFromGeometry(vent, settings.worldWidth, settings.worldHeight),
+    y: geometryVentMouthY(settings.environmentVariant, vent, settings.worldWidth, settings.worldHeight),
     radius: vent.radius * settings.worldWidth,
     activity: vent.activity,
     targetActivity: vent.activity,
@@ -5244,7 +6060,7 @@ function createDefaultFoodEmitters(settings: AbiogenesisSettings, vents: Vent[])
   for (const [index, vent] of vents.entries()) {
     const visual = ventSpecs[index];
     const parentVentId = `vent_${vent.id}`;
-    const baseY = ventBaseYFromGeometry(visual, settings.worldWidth, settings.worldHeight);
+    const baseY = geometryVentBaseY(settings.environmentVariant, visual, settings.worldWidth, settings.worldHeight);
     const largeVent = visual.height >= 0.15 || visual.jet > 0.9;
     const basePoreCount = largeVent ? (visual.jet > 1 ? 8 : 6) : visual.height > 0.115 ? 4 : 3;
     const poreCount = Math.ceil(basePoreCount * 2.5);
@@ -5255,7 +6071,7 @@ function createDefaultFoodEmitters(settings: AbiogenesisSettings, vents: Vent[])
       const stagger = Math.sin((pore + 1) * 2.17 + index * 0.8) * 0.018;
       const topToBase = clamp(0.16 + t * 0.74 + stagger, 0.14, 0.9);
       const inset = 0.46 + ((pore + index) % 5) * 0.045;
-      const surface = chimneySurfacePoint(visual, settings.worldWidth, settings.worldHeight, side, topToBase, inset);
+      const surface = geometryChimneyPoint(settings.environmentVariant, visual, settings.worldWidth, settings.worldHeight, side, topToBase, inset);
       const outputScale = 0.22 + ((pore + index) % 4) * 0.018;
       emitters.push({
         id: `vent_${vent.id}_side_pore_${pore + 1}`,
@@ -5275,7 +6091,7 @@ function createDefaultFoodEmitters(settings: AbiogenesisSettings, vents: Vent[])
     }
 
     const crackSide = index % 2 === 0 ? -1 : 1;
-    const crack = chimneySurfacePoint(visual, settings.worldWidth, settings.worldHeight, crackSide, 0.95, 0.88);
+    const crack = geometryChimneyPoint(settings.environmentVariant, visual, settings.worldWidth, settings.worldHeight, crackSide, 0.95, 0.88);
     emitters.push({
       id: `vent_${vent.id}_base_crack`,
       kind: "baseCrack",
@@ -5495,11 +6311,10 @@ function createFounderCell(
     morphology: computeMorphology(membrane, baseSize),
     features: {}
   };
-  attachGenome(cell, settings, createFounderGenome(GENOME_LIMITS, membrane, random));
-  // Phenotype follows the founder genome's body gene (buoyancy varies by founder).
-  cell.buoyancy = cell.genome!.genes.find((gene) => gene.k === "body")?.v[1] ?? cell.buoyancy;
+  founderTraits(cell, random);
+  deriveTraits(cell, settings, GENOME_LIMITS);
   assignFounderSpecies(cell, state, settings);
-  return cell;
+  return shapeProtocell(cell);
 }
 
 function createFounderColorGenome(): ColorGenome {
@@ -5911,7 +6726,7 @@ function substrateSurfaceY(x: number, width: number, height: number, settings?: 
     return imageMappedSubstrateSurfaceY(x, settings);
   }
 
-  return classicFloorY(x, width, height);
+  return geometryFloorY(settings?.environmentVariant, x, width, height);
 }
 
 function imageMappedSubstrateSurfaceY(x: number, settings: AbiogenesisSettings): number {
@@ -6462,21 +7277,22 @@ function applyEddyZones(vx: number, vy: number, px: number, py: number, width: n
 function habitatZoneBucketsFor(zones: HabitatZone[], width: number, height: number): CircleBuckets {
   // Zones are never mutated in place (a new array replaces them), so the array
   // identity plus world size and zone count identify the geometry.
+  // Called per cell per tick: compare numbers first, build the key string only on a miss.
+  const cached = habitatBucketCache.get(zones);
+  if (cached && cached.width === width && cached.height === height && cached.count === zones.length) return cached.buckets;
   const radiusScale = Math.min(width, height);
   const key = `${width}x${height}:${zones.length}`;
-  const cached = habitatBucketCache.get(zones);
-  if (cached && cached.key === key) return cached;
   const buckets = buildCircleBuckets(
     key,
     zones.map((zone) => ({ cx: zone.x * width, cy: zone.y * height, radius: Math.max(1, zone.radius * radiusScale) })),
     width,
     height
   );
-  habitatBucketCache.set(zones, buckets);
+  habitatBucketCache.set(zones, { width, height, count: zones.length, buckets });
   return buckets;
 }
 
-const habitatBucketCache = new WeakMap<HabitatZone[], CircleBuckets>();
+const habitatBucketCache = new WeakMap<HabitatZone[], { width: number; height: number; count: number; buckets: CircleBuckets }>();
 
 function sampleHabitatZones(
   zones: HabitatZone[] | undefined,
@@ -6711,7 +7527,8 @@ function isEnvironmentVariantId(value: unknown): value is AbiogenesisSettings["e
     value === "basinVentMap" ||
     value === "ecologyVentMap" ||
     value === "cavernVentMap" ||
-    value === "strataVentMap"
+    value === "strataVentMap" ||
+    value === "terrarium"
   );
 }
 

@@ -8,8 +8,8 @@
 // The calm zone thins motes by a stable per-particle hash (no popping as they drift).
 import { FoodFlag, RENDER_DEBUG, recordDebugProbe, type FrameInputs } from "../frameInputs";
 import type { Pass, RenderContext, RenderLayer } from "../frameGraph";
-import { DynamicBuffer, GLSL_WORLD_TO_CLIP, createBuffer, createProgram, createVertexArray, deleteProgram, type Program } from "../gl";
-import { CALM_ZONE, DETRITUS, FOOD, FOOD_CLOUDS, trailAdditiveGain } from "../tokens";
+import { DynamicBuffer, GLSL_VIEW_WORLD_TO_CLIP, IDENTITY_VIEW, createBuffer, createProgram, createVertexArray, deleteProgram, type LensView, type Program } from "../gl";
+import { CALM_ZONE, DETRITUS, FOOD, FOOD_CLOUDS, TRAILS, trailAdditiveGain } from "../tokens";
 import { debugGpuTime } from "./cells";
 
 const FLOATS = 6;
@@ -36,7 +36,7 @@ uniform vec3 uDetritusColor;
 uniform vec3 uSettledFoodColor;
 uniform vec3 uSettledDetritusColor;
 out vec3 vColor;
-${GLSL_WORLD_TO_CLIP}
+${GLSL_VIEW_WORLD_TO_CLIP}
 void main() {
   float nx = aMote.x / uWorld.x;
   float calm = 1.0 - smoothstep(uCalmWidth - uCalmFeather, uCalmWidth + uCalmFeather, nx);
@@ -88,7 +88,7 @@ uniform float uTime;
 out vec2 vUv;
 flat out vec4 vTint;
 flat out float vAlpha;
-${GLSL_WORLD_TO_CLIP}
+${GLSL_VIEW_WORLD_TO_CLIP}
 void main() {
   vUv = aCorner;
   vTint = aTint;
@@ -247,10 +247,17 @@ export class ParticlesLayer implements RenderLayer {
     else this.drawParticles(pass);
   }
 
+  /** The magnifier: food through `view` at its steady-state strength (no trails in the lens). */
+  drawLens(frame: FrameInputs, view: LensView): void {
+    this.drawWith(frame, view, 1 / (1 - TRAILS.retainPer60));
+  }
+
   private drawParticles(pass: Pass): void {
+    this.drawWith(pass.frame, IDENTITY_VIEW, trailAdditiveGain(pass.frame.dtSeconds));
+  }
+
+  private drawWith(frame: FrameInputs, view: LensView, gain: number): void {
     const gl = this.ctx.gl;
-    const frame = pass.frame;
-    const gain = trailAdditiveGain(frame.dtSeconds);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
@@ -258,6 +265,7 @@ export class ParticlesLayer implements RenderLayer {
     if (clouds && this.cloudVao && this.cloudCount > 0) {
       gl.useProgram(clouds.handle);
       gl.uniform2f(clouds.u("uWorld"), frame.worldWidth, frame.worldHeight);
+      gl.uniform3f(clouds.u("uView"), view.x, view.y, view.zoom);
       gl.uniform1f(clouds.u("uTime"), frame.timeSeconds);
       gl.uniform1f(clouds.u("uGain"), gain);
       gl.bindVertexArray(this.cloudVao);
@@ -268,7 +276,8 @@ export class ParticlesLayer implements RenderLayer {
     if (program && this.vao && this.count > 0) {
       gl.useProgram(program.handle);
       gl.uniform2f(program.u("uWorld"), frame.worldWidth, frame.worldHeight);
-      gl.uniform1f(program.u("uPxPerWorld"), this.ctx.deviceWidth / Math.max(1, frame.worldWidth));
+      gl.uniform3f(program.u("uView"), view.x, view.y, view.zoom);
+      gl.uniform1f(program.u("uPxPerWorld"), (this.ctx.deviceWidth / Math.max(1, frame.worldWidth)) * view.zoom);
       gl.uniform1f(program.u("uMinSize"), FOOD.minSizePx);
       gl.uniform1f(program.u("uSizeScale"), FOOD.sizeScale);
       gl.uniform1f(program.u("uDetritusSize"), FOOD.sizeScale * DETRITUS.sizeScale);

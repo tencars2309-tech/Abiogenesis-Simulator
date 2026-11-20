@@ -11,7 +11,8 @@
 //                  7 cells
 //   bloom chain    10 bloom (bright-pass of scene-over-trail, quarter + eighth res)
 //   screen         9+11 composite: scene over trail + bloom, tonemap, grade, vignette, dither
-//                  8 snowNear: drawn last, over everything (vignetted in its own shader)
+//                  8 snowNear: drawn over everything (vignetted in its own shader)
+//                  lens: the magnifier, over the finished screen (only while it is on)
 //                  12 DOM HUD/captions are outside WebGL.
 // Entities draw straight into the faded trail buffer, which is the "entity layer":
 // over-blending onto the faded copy is exactly `trail*retain + current`, without a
@@ -31,7 +32,7 @@ import {
   type RenderTarget,
   type TextureFormat
 } from "./gl";
-import { DEVICE } from "./tokens";
+import { DEVICE, RENDER_SCALE } from "./tokens";
 
 export type PassId =
   | "background"
@@ -44,7 +45,8 @@ export type PassId =
   | "cells"
   | "bloom"
   | "composite"
-  | "snowNear";
+  | "snowNear"
+  | "lens";
 
 type PassTargetKind = "scene" | "trail" | "custom" | "screen";
 
@@ -59,7 +61,8 @@ export const PASS_ORDER: ReadonlyArray<{ id: PassId; target: PassTargetKind }> =
   { id: "cells", target: "trail" },
   { id: "bloom", target: "custom" },
   { id: "composite", target: "screen" },
-  { id: "snowNear", target: "screen" }
+  { id: "snowNear", target: "screen" },
+  { id: "lens", target: "custom" }
 ];
 
 export type FrameTargets = {
@@ -152,6 +155,8 @@ export class FrameGraph implements RenderContext {
   private lost = false;
   private disposed = false;
   private readonly dprCap: number;
+  /** RENDER_SCALE.resolution as of the last resize (a live change from the lab pane resizes the targets). */
+  private seenResolution = Number.NaN;
   private dprQuery: MediaQueryList | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private timerExt: { TIME_ELAPSED_EXT: number; GPU_DISJOINT_EXT: number } | null = null;
@@ -200,7 +205,7 @@ export class FrameGraph implements RenderContext {
   render(frame: FrameInputs): boolean {
     if (this.lost || this.disposed) return false;
     const gl = this.gl;
-    if (this.sizeDirty) this.applySize();
+    if (this.sizeDirty || RENDER_SCALE.resolution !== this.seenResolution) this.applySize();
     const targets = this.targets;
 
     this.pollTimer();
@@ -378,7 +383,10 @@ export class FrameGraph implements RenderContext {
   private applySize(): void {
     this.sizeDirty = false;
     const css = this.measureCss();
-    const dpr = Math.max(0.5, Math.min(window.devicePixelRatio || 1, this.dprCap));
+    // The screen's own resolution (capped), times the live render scale.
+    const resolution = Math.min(RENDER_SCALE.maxResolution, Math.max(RENDER_SCALE.minResolution, RENDER_SCALE.resolution || 1));
+    this.seenResolution = RENDER_SCALE.resolution;
+    const dpr = Math.max(0.25, Math.min(window.devicePixelRatio || 1, this.dprCap) * resolution);
     const deviceWidth = Math.max(1, Math.round(css.width * dpr));
     const deviceHeight = Math.max(1, Math.round(css.height * dpr));
     const changed = deviceWidth !== this.deviceWidth || deviceHeight !== this.deviceHeight || dpr !== this.dpr || !this.currentTargets;

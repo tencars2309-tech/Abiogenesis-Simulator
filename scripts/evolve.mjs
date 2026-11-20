@@ -13,6 +13,7 @@
  *   --ticks   ticks to simulate (default 100000); each tick is sim.step(1)
  *   --every   metrics interval K in ticks (default 1000)
  *   --cells   founder protocells seeded at tick 0 (default 12)
+ *   --variant environment variant: classic (default) or terrarium (solid vent-field terrain)
  *   --out     output directory (default runs/<timestamp>-seed<n>; runs/ is gitignored)
  *   --quiet   no progress lines
  *   --smoke   CI gate: 3,000 ticks, seed 1, 12 cells, no files unless --out is given.
@@ -84,7 +85,7 @@ import { build } from "esbuild";
 const projectRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
 
 function parseArgs(argv) {
-  const options = { seed: 1, ticks: 100_000, every: 1000, cells: 12, out: undefined, smoke: false, quiet: false };
+  const options = { seed: 1, ticks: 100_000, every: 1000, cells: 12, out: undefined, smoke: false, quiet: false, variant: "classic" };
   const integerFlags = new Set(["seed", "ticks", "every", "cells"]);
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
@@ -95,6 +96,7 @@ function parseArgs(argv) {
       const value = inlineValue ?? argv[++index];
       if (value === undefined) throw new Error(`Missing value for --${rawName}`);
       if (rawName === "out") options.out = value;
+      else if (rawName === "variant") options.variant = value;
       else if (integerFlags.has(rawName)) {
         const number = Number(value);
         if (!Number.isInteger(number) || number < 0) throw new Error(`--${rawName} must be a non-negative integer, got ${value}`);
@@ -199,7 +201,7 @@ async function main() {
   };
 
   const { AbiogenesisSim, computeEvolutionMetrics } = await loadSimModules();
-  const sim = new AbiogenesisSim({ environmentVariant: "classic" }, options.seed);
+  const sim = new AbiogenesisSim({ environmentVariant: options.variant }, options.seed);
   sim.applyCommand({ type: "seedProtocells", count: options.cells });
   const founders = sim.state.protocells.length;
 

@@ -136,11 +136,33 @@ export const GUILD_COLORS = {
   parasite: [0.62, 0.54, 0.8]
 } as const;
 
+/**
+ * Each guild owns a family of hues (degrees, in bio.guild order: graze, chemolith,
+ * photo, engulf, osmotroph). The families do not overlap, so guild reads at a glance;
+ * lineage picks the place inside the family. Chosen for the abyss: sea-green to azure,
+ * ember to gold, lime to emerald, magenta to crimson, indigo to purple.
+ */
+export const GUILD_HUES: ReadonlyArray<readonly [number, number]> = [
+  [168, 214],
+  [30, 54],
+  [84, 138],
+  [308, 358],
+  [236, 286]
+];
+
 export const LINEAGE = {
-  /** Max hue shift from the guild colour, degrees. */
+  /** Kept for the legacy 2D sketch mapping (max hue shift, degrees). */
   hueRange: 15,
-  /** Lightness variation (+-) from the colour genome brightness. */
-  lightnessRange: 0.14
+  /** How strongly the colour genome's drift from white moves a lineage (tanh gain on a 0-1 channel difference). */
+  genomeGain: 11,
+  /** Shares of a guild's hue range moved by the genome drift and by the per-species offset. */
+  genomeShare: 0.7,
+  speciesShare: 0.75,
+  /** Pre-boost lightness and saturation (the 1.4x saturation formula is applied on top) and their lineage ranges (+-). */
+  lightness: 0.54,
+  lightnessRange: 0.12,
+  saturation: 0.52,
+  saturationRange: 0.1
 } as const;
 
 // --- cells & particles (WP-53/54) ---
@@ -209,6 +231,30 @@ export const COLONY_BRIDGES = {
   rimAlpha: 0.32
 } as const;
 
+/**
+ * How evolved terrain traits read (src/world/cellPose.ts). A buried cell is seen
+ * through the silt: darker, tinted toward the mud, its glow mostly smothered. A
+ * cell holding rock with a holdfast stands on a short tapered stalk with a
+ * flared foot pressed to the surface.
+ */
+export const CELL_POSE = {
+  /** Buried: share of the cell's own colour kept, and the silt colour mixed in. */
+  buriedKeep: 0.34,
+  buriedSilt: [0.5, 0.42, 0.32] as const,
+  buriedSiltMix: 0.16,
+  /** Buried: energy (brightness and halo) scale. */
+  buriedEnergy: 0.45,
+  /** Stalk: radius where it leaves the body and at the foot, as fractions of the cell radius. */
+  stalkNeck: 0.34,
+  stalkFoot: 0.8,
+  /** The foot sits this far into the rock (world px), so no seam shows at the surface. */
+  stalkEmbed: 1.2,
+  /** Flagellum length (x the full length) at the weakest force: a short stub, a filopodium. */
+  filopodiumLength: 0.3,
+  /** Stalk colour: the cell's colour, slightly brightened so the 2 px stalk reads against rock. */
+  stalkLum: 1.05
+} as const;
+
 /** Detritus (dense food, lysis remains) and settled particles. */
 export const DETRITUS = {
   /** Warmer, dimmer specks than food. */
@@ -243,10 +289,9 @@ export const WATER = {
   /** Depth (0 = top, 1 = bottom) of the mid colour stop. */
   midStop: 0.6,
   bottom: hexRgb("#020509"),
-  /** God-ray alpha (barely there). Will be modulated by the light field (WP-30). */
+  /** The 2D sketch's god-ray values (alpha, count, drift). The shafts are now drawn from WATER_LIGHT; kept as the record of the sketch. */
   godRayAlpha: 0.007,
   godRayCount: 5,
-  /** God-ray drift, world widths per second. */
   godRayDrift: 0.004
 } as const;
 
@@ -264,7 +309,7 @@ export const VENTS = {
   /** Hot core at the mouth itself (fraction of mouth radius) and its alpha. */
   mouthCoreScale: 0.9,
   mouthCoreAlpha: 0.1,
-  /** Warm tint on the chimney body just under the mouth (added to the mineral colour). */
+  /** The first pass's throat tint; the wall under a mouth is now lit by CHIMNEYS.throatGlow. */
   throatTint: 0.025,
   chimneyRimAlpha: 0.125
 } as const;
@@ -371,6 +416,174 @@ export const SEDIMENT = {
   darkSideRim: 0.82
 } as const;
 
+// --- terrarium terrain look ---
+// The solid terrain reads as four materials lit from above (where the sky map says
+// light arrives) and from the smokers (baked warm light map). Colours are the rock
+// as seen under neutral light; the light terms multiply them, so the scene stays
+// dark wherever nothing lights it.
+
+/** World-build-time bake (terrainMaps.ts). Lengths are fractions of the world width unless noted. */
+export const TERRAIN_BAKE = {
+  /** Smoker light: reach of the mouth lamp and of the glow at the chimney foot, and the foot's relative strength. */
+  mouthLightRadius: 0.05,
+  baseLightRadius: 0.032,
+  baseLightStrength: 0.7,
+  /** Warm light is kept only this far into the rock from its surface. */
+  lightBand: 0.06,
+  /** Sulfide staining: sideways reach from each smoker, and its e-folding depth into the crust (fraction of world height). */
+  sulfideReach: 0.05,
+  sulfideDepth: 0.14,
+  /** Carbonate crust e-folding depth (fraction of world height). */
+  carbonateDepth: 0.2,
+  /** Glowing-fissure zones: reach around seeps and smoker feet; distances below the source are scaled by this (cracks run down). */
+  fissureReach: 0.034,
+  fissureDepthStretch: 0.55,
+  diffuseFissureStrength: 0.55,
+  /** Neighbourhood radius of the openness (ambient and contact shadow) map. */
+  opennessRadius: 0.02,
+  /** How far light from above reaches down into the rock below a top surface (e-folding). */
+  sunDepth: 0.026
+} as const;
+
+export const TERRAIN = {
+  /** Pillow basalt (shelf, cliff, walls): surface tone and the deep interior. */
+  basalt: hexRgb("#111922"),
+  basaltDeep: hexRgb("#0a0e14"),
+  /** Pillow lobes: size (reference px), dome relief (+-), seam darkness (0-1). */
+  pillowSize: 30,
+  pillowRelief: 0.55,
+  pillowSeam: 0.5,
+  /** Sulfide mound: dark matrix, rust and ochre staining, sulphur-yellow crust specks. */
+  sulfideDark: hexRgb("#120e0c"),
+  sulfideRust: hexRgb("#4a2410"),
+  sulfideOchre: hexRgb("#5c4316"),
+  sulfideYellow: hexRgb("#8a7424"),
+  /** Carbonate (alkaline terrace, flange): pale crust and its blue-grey shade. */
+  carbonate: hexRgb("#48545b"),
+  carbonateShade: hexRgb("#18212a"),
+  /** Soft sediment: silt at the seabed surface and the darker, organic-rich mud at the bottom of the layer. */
+  silt: hexRgb("#303234"),
+  siltDeep: hexRgb("#191a17"),
+  /** Lamina contrast (+-) and thickness (reference px). */
+  siltLamina: 0.42,
+  siltLaminaPx: 1.5,
+  /** Depth (reference px) over which the lit surface band fades into the interior. */
+  bandDepth: 58,
+  /** Ambient light on rock (multiplies the rock colour) and how much of it survives where no sky is visible. */
+  ambient: [0.8, 0.9, 1.0] as const,
+  shadeFloor: 0.5,
+  /** Light from above on surfaces that face up: colour, strength at the surface (x surfaceLight x dayFactor x exp(-k depth) x sky). */
+  sunRgb: [0.5, 0.78, 0.9] as const,
+  sunStrength: 13,
+  /** Rock light reaches a little deeper than the sim's own L (same softening idea as the god rays). */
+  sunDepthSoftening: 0.62,
+  /** Undersides keep this fraction of the light; enclosed corners lose up to this much (contact shadow). */
+  undersideLight: 0.4,
+  contactShadow: 0.6,
+  /** Smoker light on rock (x VENTS.emberRgb). */
+  warmStrength: 3.4,
+  /** Slow caustic shimmer on lit tops: strength (x sun light) and feature size (reference px). */
+  causticStrength: 0.9,
+  causticScale: 13,
+  /** Glowing seams in the crust near vents and seeps: hot and cold colours, seam width (cell units), peak strength. */
+  fissureWarmRgb: [1.0, 0.42, 0.12] as const,
+  fissureCoolRgb: [0.3, 0.95, 0.72] as const,
+  fissureWidth: 0.05,
+  fissureStrength: 0.9,
+  /** Rim light along the rock outline (x the local light colour). */
+  rimAlpha: 0.11
+} as const;
+/** Chimney walls. Smokers are dark sulfide with rust and ochre growth bands; alkaline towers are pale carbonate. */
+export const CHIMNEYS = {
+  smokerBody: hexRgb("#090a0d"),
+  smokerBand: hexRgb("#1c130e"),
+  smokerCrust: hexRgb("#3b3119"),
+  /** Staining is heaviest on the young top of the chimney; e-folding distance below the mouth (reference px). */
+  stainReach: 170,
+  towerBody: hexRgb("#66747c"),
+  towerShade: hexRgb("#1d2832"),
+  /** Ember light on the wall under a smoker's mouth: strength and reach (in mouth half-widths). */
+  throatGlow: 0.3,
+  throatReach: 2.6,
+  /** Hot core at a smoker's mouth (added to the ember colour). */
+  mouthCoreRgb: [1.0, 0.8, 0.52] as const
+} as const;
+
+/** Alkaline vents: warm, clear fluid. A cool shimmering haze instead of an ember and smoke. */
+export const ALKALINE = {
+  hazeRgb: [0.5, 0.84, 0.96] as const,
+  /** Mouth glow relative to a smoker's ember (alpha) and core. */
+  glowScale: 0.5,
+  coreScale: 0.35,
+  /** Haze dye: injection per second at activity 1, half-life (s), alpha when drawn. */
+  hazeInject: 1.3,
+  hazeHalfLife: 4.5,
+  hazeAlpha: 0.075
+} as const;
+
+/** Black-smoker plumes: a dark billowing smoke carried by the plume dye, lit from the mouth below. */
+export const SMOKE = {
+  /** Smoke dye: injection per second at activity 1 and half-life (s). */
+  inject: 1.8,
+  halfLife: 9,
+  /** Old smoke (sooty blue-grey, just lighter than the water) and fresh smoke in the ember light. */
+  coolRgb: [0.045, 0.052, 0.064] as const,
+  litRgb: [0.27, 0.115, 0.045] as const,
+  /** How strongly the baked smoker light (terrainMaps light map) lights the smoke, and the share lit by its own heat. */
+  litGain: 1,
+  heatLit: 0.12,
+  /** Optical density per unit dye, and how much of the scene behind full smoke is hidden. */
+  density: 2.2,
+  absorb: 0.72,
+  /** Billows per world width, and how fast the billow pattern rolls upward (pattern units per second). */
+  billowScale: 30,
+  billowRise: 0.16
+} as const;
+/**
+ * Seeps and secondary emitters (layers/seeps.ts): small glows on the rock and streams of
+ * rising motes. Lengths are reference px (1280-wide world) unless noted; alphas are additive.
+ */
+export const SEEPS = {
+  /** Cold methane seeps, warm sediment-hosted vents, cracks and stacks on the smoker mound, pores on alkaline towers, diffuse bands. */
+  coldRgb: [0.62, 0.84, 1.0] as const,
+  sedimentVentRgb: [1.0, 0.68, 0.36] as const,
+  hotRgb: [1.0, 0.52, 0.2] as const,
+  alkalineRgb: [0.55, 0.9, 0.95] as const,
+  bandRgb: [0.4, 0.86, 0.66] as const,
+  /** Crack seeps: glow spacing along the crack, alpha, motes per px of crack, rise (fraction of world height). */
+  crackGlowSpacing: 13,
+  crackAlpha: 0.22,
+  crackMotesPerPx: 0.7,
+  crackRise: 0.13,
+  /** Micro seeps and sediment vents. */
+  microAlpha: 0.26,
+  microMotes: 16,
+  microRise: 0.11,
+  sedimentVentRise: 0.15,
+  /** Diffuse bands and diffuse seeps: wide and faint. */
+  bandGlowSpacing: 34,
+  bandGlowHeight: 7,
+  bandAlpha: 0.075,
+  bandMotesPerPx: 0.07,
+  bandRise: 0.07,
+  diffuseMotes: 8,
+  /** Side pores on chimney walls (they flare now and then) and the crack at each chimney foot. */
+  poreGlowRadius: 5,
+  poreAlpha: 0.3,
+  baseCrackAlpha: 0.2,
+  baseCrackMotes: 5,
+  baseCrackRise: 0.05,
+  /** Micro-stacks: mineral colour and the glow at the tip. */
+  stackRgb: [0.06, 0.05, 0.045] as const,
+  stackTipAlpha: 0.9,
+  /** Motes: climbs per second, size, sideways wobble, alpha. */
+  moteCyclesPerSecond: 0.11,
+  moteSize: 2.4,
+  moteWobble: 3.5,
+  moteAlpha: 0.8
+} as const;
+// --- end terrarium terrain look ---
+
 export const PORES = {
   /** generatePoreSites seed (the sim's randomSeed is not in the snapshot). */
   seed: 0x5eed,
@@ -396,12 +609,23 @@ export const MATS = {
   alpha: 0.95,
   /** Faint living sheen along the mat's top surface (additive). */
   sheenRgb: [0.4, 0.62, 0.42] as const,
-  sheenAlpha: 0.06
+  sheenAlpha: 0.06,
+  /**
+   * Evolution v4 banded stromatolites (terrain worlds): each layer takes a dark shade of the
+   * colour of the species that built it (bandShade x colour, mixed in at bandTint), with a thin
+   * darker line where one layer ends and the next begins.
+   */
+  bandTint: 0.6,
+  bandShade: 0.4,
+  bandLine: 0.55,
+  bandLinePx: 0.9
 } as const;
 
 export const FAR_FIELD = {
   /** Silhouettes and the distant ridge: darken the water behind them by this much (0-1) per depth. */
   darkness: [0.3, 0.45] as const,
+  /** Worlds with solid terrain have their own foreground: the far field there keeps only this share of its darkness. */
+  terrainScale: 0.3,
   /** Faint fog-lit top edge on each silhouette (additive, water colour). */
   edgeLight: 0.25,
   /** Distant ridge line base (fraction of world height) per depth and its relief (fraction). */
@@ -414,12 +638,34 @@ export const FAR_FIELD = {
   ]
 } as const;
 
+/**
+ * Light and volume in the water. Everything here is multiplied by the sim's light
+ * (surfaceLight x dayFactor x exp(-k depth)) and by the terrain's sky map, so it is
+ * gone at night and under rock.
+ */
+export const WATER_LIGHT = {
+  /** In-scattered light from above: colour and alpha at the surface. */
+  scatterRgb: [0.1, 0.36, 0.5] as const,
+  scatterAlpha: 0.2,
+  /** Water under ledges and roofs keeps this fraction of its colour (cave, roofed trench). */
+  shade: 0.42,
+  /** Light shafts: alpha (x GOD_RAYS.rgb), slant (world heights of sideways travel per height of depth), bands per world height, drift per second. */
+  shaftAlpha: 0.2,
+  shaftSlant: 0.3,
+  shaftBands: 4.6,
+  shaftDrift: 0.012,
+  /** Shafts on the side away from the sunlit shelf keep this fraction. */
+  shaftFarSide: 0.4,
+  /** Slow drifting turbidity in the lit volume (+- fraction). */
+  turbidity: 0.32
+} as const;
+
 export const GOD_RAYS = {
-  /** Ray colour; alpha is WATER.godRayAlpha x the analytic light L (surfaceLight x dayFactor x exp(-k y/H)). */
+  /** Shaft colour; alpha is WATER_LIGHT.shaftAlpha x the analytic light L (surfaceLight x dayFactor x exp(-k y/H)). */
   rgb: [0.62, 0.8, 0.86] as const,
   /** L falls fast (k = 4.5); rays use exp(-k * depth * this) so they reach a little deeper than L itself. */
   depthSoftening: 0.55,
-  /** Slow caustic flicker amplitude near the surface (0-1). */
+  /** Unused since the shafts moved to WATER_LIGHT (caustics are drawn on lit rock: TERRAIN.causticStrength). */
   caustic: 0.35
 } as const;
 // --- end environment (WP-50/51/52) ---
@@ -501,12 +747,15 @@ export const BLOOM = {
 /** Moments (WP-56): subtle, event-driven accents. Alphas are per 1/60 s frame before trail accumulation. */
 export const MOMENTS = {
   /** Instance pool size (all kinds) and per-kind live caps. */
-  poolSize: 256,
+  poolSize: 384,
   maxRipples: 48,
   maxFlashes: 16,
   maxMotes: 96,
   maxBlooms: 12,
   maxSparks: 8,
+  maxBurstRings: 16,
+  maxVirions: 96,
+  maxBridgeDots: 60,
   /** New ripples per rendered frame (divisions can arrive in bursts). */
   maxNewRipplesPerFrame: 4,
   /** Calm zone: moments dim by this much on the left (desktop icons). */
@@ -517,6 +766,11 @@ export const MOMENTS = {
   motes: { count: 6, life: 1.6, speed: 9, size: 1.1, alpha: 0.12, rgb: [0.86, 0.68, 0.46] as const },
   bloom: { life: 1.8, radiusScale: 6, minRadius: 14, alpha: 0.09, rgb: [0.84, 0.8, 1.0] as const },
   spark: { life: 2.8, radius: 12, alpha: 0.2, rgb: [1.0, 0.66, 0.38] as const },
+  /** Evolution v4: a virus-infected cell bursts: a bright lime ring and a spray of virions. */
+  virusRing: { life: 1.5, startScale: 0.9, endScale: 7, minRadius: 4, alpha: 0.5, rgb: [0.66, 1.0, 0.5] as const },
+  virions: { count: 12, life: 2.4, speed: 16, size: 1.5, alpha: 0.5, rgb: [0.78, 1.0, 0.6] as const },
+  /** Evolution v4: a plasmid crossing to a touching cell: a short gold thread of dots between them. */
+  plasmid: { dots: 5, life: 1.1, size: 0.9, alpha: 0.5, rgb: [1.0, 0.82, 0.42] as const },
   /** Milestone: slow global light swell (seconds) and its strength. */
   swell: { rise: 2.5, hold: 1.5, fall: 6, exposure: 0.09, bloom: 0.35 },
   /** Volcanic: low-frequency shake (device px, <= 3) and brief warmth. Duration comes from the event (ticks / 60). */
@@ -545,6 +799,66 @@ export const DEVICE = {
   dprCap: 1.5,
   dprCapLowPower: 1.0
 } as const;
+
+/**
+ * Live render scale (lab pane "Rendering"): the drawing buffer is the screen's own
+ * resolution (devicePixelRatio, capped by DEVICE) times `resolution`. Below 1 the whole
+ * picture is drawn at fewer pixels and stretched to the screen: cheaper, softer.
+ * The frame graph re-reads it every frame, so a change takes effect on the next frame.
+ */
+export const RENDER_SCALE = {
+  resolution: 1,
+  minResolution: 0.3,
+  maxResolution: 1
+};
+
+// ---------------------------------------------------------------- magnifier
+
+/**
+ * Magnifier lens (the original Canvas2D renderer's magnifier, rebuilt in WebGL): a
+ * circle in which food and cells are drawn again at `zoom` x, always in full detail,
+ * over the scene behind them. Radius and zoom are live (lab pane); the rest are looks.
+ */
+export const LENS = {
+  /** Lens radius in CSS px (original 132), never more than 20% of the width or 24% of the height. */
+  radius: 132,
+  minRadius: 70,
+  maxRadius: 260,
+  /** Magnification (original 4.4). */
+  zoom: 4.4,
+  minZoom: 2,
+  maxZoom: 10,
+  /** At most this many cells are drawn inside the lens when the screen is in a cheaper tier (original 900). */
+  maxCells: 900,
+  /**
+   * Inside the lens nothing has trails, so each element is drawn once at its steady-state
+   * strength: additive glow x 1 / (1 - retain) and over-blended alpha with this exponent
+   * (0.42 fill reaches ~0.66, close to its ~0.69 steady state in the trail).
+   */
+  alphaExponent: 2,
+  /** Glass tint inside the lens (added, linear) and how much the edge darkens. */
+  tintRgb: [0.003, 0.01, 0.011] as const,
+  edgeDarken: 0.2,
+  /**
+   * The original lens's glass: a dark teal radial fill (rgb, alpha at the centre, 58% out
+   * and the edge) laid over the magnified scene, which is soft at this zoom. `backdrop`
+   * scales the fill (1 = the original's opacity, 0 = the bare magnified scene).
+   */
+  fillCenter: [0.071, 0.247, 0.267, 0.74] as const,
+  fillMid: [0.02, 0.094, 0.122, 0.7] as const,
+  fillEdge: [0.004, 0.035, 0.055, 0.84] as const,
+  backdrop: 0.85,
+  /** Rim: a thin bright ring at the edge and a faint outer glow out to radius x rimOuter. */
+  rimRgb: [0.886, 1.0, 0.988] as const,
+  rimAlpha: 0.72,
+  rimWidthPx: 1.3,
+  rimOuter: 1.08,
+  rimGlowRgb: [0.43, 0.96, 0.85] as const,
+  rimGlowAlpha: 0.22,
+  /** Crosshair at the centre (half length in CSS px, alpha). */
+  crossPx: 10,
+  crossAlpha: 0.24
+};
 
 // ---------------------------------------------------------------- helpers
 
@@ -596,4 +910,60 @@ export function applyLook(look: RuntimeLook): void {
   calm.particleDensity = look.calmZone ? -0.3 : 0;
   calm.bloom = look.calmZone ? -0.2 : 0;
   LOOK_STATE.version += 1;
+}
+
+/**
+ * Cell level of detail by population, the original renderer's scaling scheme:
+ * full membranes up to `detailedLimit` cells, simple discs up to `simpleLimit`,
+ * and beyond that every cell as a few pixels in one low-resolution buffer.
+ * Mutable on purpose: the lab pane and URL parameters change it while running.
+ */
+export const CELL_LOD = {
+  detailedLimit: 1200,
+  simpleLimit: 4000,
+  /** Longest side (device px) of the dense-field buffer; the screen is drawn from it by nearest-neighbour upscale. */
+  denseBufferLongestSide: 980,
+  /** The dense buffer is never smaller than this fraction of the screen (original clamp 0.44..1). */
+  denseMinScale: 0.44,
+  /** Opacity of the dense field when it is painted over the scene (original globalAlpha 0.92). */
+  denseAlpha: 0.92,
+  /** Dense body pixel alpha: plain cells and cells with a feature (movement / predator), per 1/60 s. */
+  denseBodyAlpha: 0.52,
+  denseFeatureAlpha: 0.65,
+  /** A tier is left downward only below limit x this (no flicker at the boundary). */
+  hysteresis: 0.9,
+  /** Cross-fade between tiers, seconds. */
+  fadeSeconds: 0.35
+};
+
+/**
+ * URL overrides for the tier limits: ?detailLimit=N&simpleLimit=M (integers, 0 allowed).
+ * `?detailLimit=0` forces the simple tier, `?detailLimit=0&simpleLimit=0` the dense one.
+ * `denseSide=N` sets the dense buffer's longest side and `lodFade=S` the cross-fade in
+ * seconds (0 = hard switch). Returns true when anything changed.
+ */
+export function applyCellLodParams(params: URLSearchParams): boolean {
+  const integer = (key: string, min: number, max: number): number | null => {
+    const raw = params.get(key);
+    if (raw === null || raw.trim() === "") return null;
+    const value = Number(raw);
+    return Number.isFinite(value) ? Math.min(max, Math.max(min, Math.round(value))) : null;
+  };
+  const detailed = integer("detailLimit", 0, 1_000_000);
+  const simple = integer("simpleLimit", 0, 1_000_000);
+  const side = integer("denseSide", 64, 8192);
+  if (detailed !== null) CELL_LOD.detailedLimit = detailed;
+  if (simple !== null) CELL_LOD.simpleLimit = simple;
+  if (side !== null) CELL_LOD.denseBufferLongestSide = side;
+  const fadeRaw = params.get("lodFade");
+  const fade = fadeRaw === null || fadeRaw.trim() === "" ? Number.NaN : Number(fadeRaw);
+  if (Number.isFinite(fade)) CELL_LOD.fadeSeconds = Math.min(60, Math.max(0, fade));
+  return detailed !== null || simple !== null || side !== null || Number.isFinite(fade);
+}
+
+// Read once at load (the wallpaper page's own look-parameter parsing lives outside the renderer).
+try {
+  if (typeof location !== "undefined") applyCellLodParams(new URLSearchParams(location.search));
+} catch {
+  // Not a page (tests, tools): keep the defaults.
 }

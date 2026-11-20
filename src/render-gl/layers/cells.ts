@@ -8,8 +8,9 @@
 //     as one fused body
 //  3. bodies: SDF quad per cell
 //     - 16 membrane radii, periodic Catmull-Rom between them
-//     - colour from the real metabolic guild (enzyme-weighted blend for mixotrophs),
-//       lineage varies hue within +-15 deg and lightness, then the owner saturation formula
+//     - colour: the guild picks a family of hues (enzyme-weighted blend for mixotrophs),
+//       the lineage its place, lightness and saturation inside it (colour genome drift plus
+//       a per-species offset), then the owner saturation formula
 //     - a lit translucent body (bright centre, darker edge, brighter on the lit side) and a
 //       rim highlight that is strong on the lit side and faint on the shadow side, so a
 //       3-5 px cell reads as a glowing body rather than a ring
@@ -17,6 +18,21 @@
 //       on larger cells, endosymbionts as larger tinted dots, parasite specks
 //     - engulfer spiky rim, wall double rim, additive halo r x 2.36
 //     - LOD: below 3 device px radius only body, rim and halo
+//
+// Population tiers (the original Canvas2D renderer's scaling scheme, CELL_LOD in tokens.ts),
+// chosen each frame from the cell count:
+//   detailed  count <= detailedLimit: the three passes above
+//   simple    count <= simpleLimit:   bodies only, as flat lit discs with a rim and small
+//             predator / wall / parasite markers (no membrane spline, no flagella,
+//             bridges or organelles), from a compact 12-float instance record
+//   dense     above that: every cell is one gl.POINTS sprite of a few texels (body texel,
+//             plus-shaped edge, marker texels for wall / predator / parasite / pulse),
+//             additively blended into ONE reduced-resolution buffer (longest side
+//             CELL_LOD.denseBufferLongestSide), which is then painted into the trail
+//             target with a single nearest-neighbour upscale. Cost is O(cells) with a
+//             trivial fragment shader, and the chunky upscale is the look.
+// A tier is entered at its limit and left again only below limit x CELL_LOD.hysteresis;
+// the two tiers cross-fade for CELL_LOD.fadeSeconds.
 import {
   BIO_PATHWAYS,
   CellFlag,
@@ -29,20 +45,42 @@ import {
   type FrameInputs
 } from "../frameInputs";
 import type { Pass, RenderContext, RenderLayer } from "../frameGraph";
-import { DynamicBuffer, GLSL_WORLD_TO_CLIP, createBuffer, createProgram, createVertexArray, deleteProgram, type Program } from "../gl";
+import {
+  DynamicBuffer,
+  FULLSCREEN_VS,
+  GLSL_VIEW_WORLD_TO_CLIP,
+  IDENTITY_VIEW,
+  bindTarget,
+  bindTexture,
+  createBuffer,
+  createProgram,
+  createRenderTarget,
+  createVertexArray,
+  deleteProgram,
+  deleteRenderTarget,
+  rgba8,
+  type LensView,
+  type Program,
+  type RenderTarget
+} from "../gl";
+import { lensGeometry } from "../lensState";
 import {
   CELLS,
+  CELL_LOD,
   CELL_LOOK,
+  CELL_POSE,
   COLONY_BRIDGES,
   GLOW,
   GUILD_BLEND,
-  GUILD_COLORS,
+  GUILD_HUES,
   GUILD_PALETTE,
+  LENS,
   LINEAGE,
   SATURATION,
   applySaturation,
   frameAlphaExponent,
   LOOK_STATE,
+  TRAILS,
   trailAdditiveGain
 } from "../tokens";
 
@@ -50,8 +88,18 @@ const BODY_FLOATS = 32;
 const FLAGELLUM_FLOATS = 12;
 const FLAGELLUM_SEGMENTS = 10;
 const BRIDGE_FLOATS = 12;
+/** Compact per-cell record of the simple and dense tiers: body (4), colour + flags (4), misc (4). */
+const LITE_FLOATS = 12;
 /** Cell index bits in the colony sort key (colony id * this + index; exact in float64). */
 const INDEX_RADIX = 32768;
+/** World px past the lens edge within which a cell still shows in the magnifier (halo, flagella, stalk). */
+const LENS_CELL_MARGIN = 24;
+
+/** Population tiers (CELL_LOD). */
+const TIER_DETAILED = 0;
+const TIER_SIMPLE = 1;
+const TIER_DENSE = 2;
+export const CELL_TIER_NAMES = ["detailed", "simple", "dense"] as const;
 
 const BODY_VS = `#version 300 es
 precision highp float;
@@ -78,7 +126,7 @@ flat out vec4 vMisc;
 flat out vec4 vSym;
 flat out vec2 vLight;
 flat out float vR;
-${GLSL_WORLD_TO_CLIP}
+${GLSL_VIEW_WORLD_TO_CLIP}
 void main() {
   float r = aBody.z;
   float maxM = max(max(max(aM0.x, aM0.y), max(aM0.z, aM0.w)), max(max(aM1.x, aM1.y), max(aM1.z, aM1.w)));
@@ -141,6 +189,7 @@ uniform float uSpikeAmp;
 uniform float uMinEnergy;
 uniform float uAddGain;
 uniform float uAlphaExp;
+uniform float uFade;
 out vec4 outColor;
 
 const float TAU = 6.28318530718;
@@ -273,7 +322,258 @@ void main() {
   vec3 rgb = a > 0.0 ? dst.rgb * (aEff / a) : vec3(0.0);
   rgb += color * halo * uAddGain;
   if (aEff <= 0.0 && halo <= 0.0) discard;
-  outColor = vec4(rgb, aEff);
+  outColor = vec4(rgb, aEff) * uFade;
+}`;
+
+// ---------------------------------------------------------------- simple tier
+//
+// Same quad and the same lit-body / rim / halo maths as the detailed body, but a
+// plain circle: no membrane spline, no atan, no loops.
+
+const SIMPLE_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 aCorner;
+layout(location = 1) in vec4 aBody;   // x, y, radius, orientation
+layout(location = 2) in vec4 aColor;  // rgb, flags
+layout(location = 3) in vec4 aMisc;   // seed, energy, impulseFlash, parasite
+uniform vec2 uWorld;
+uniform float uPxPerWorld;
+uniform float uHaloScale;
+uniform vec2 uLightDir;
+out vec2 vLocal;
+flat out vec4 vColor;
+flat out vec4 vMisc;
+flat out vec2 vLight;
+flat out float vR;
+${GLSL_VIEW_WORLD_TO_CLIP}
+void main() {
+  float r = aBody.z;
+  float extent = r * max(uHaloScale, 1.5) + 2.0 / uPxPerWorld;
+  vec2 offset = aCorner * extent;
+  float c = cos(aBody.w);
+  float s = sin(aBody.w);
+  vLocal = vec2(c * offset.x + s * offset.y, -s * offset.x + c * offset.y);
+  vLight = vec2(c * uLightDir.x + s * uLightDir.y, -s * uLightDir.x + c * uLightDir.y);
+  vColor = aColor;
+  vMisc = aMisc;
+  vR = r;
+  gl_Position = worldToClip(aBody.xy + offset);
+}`;
+
+const SIMPLE_FS = `#version 300 es
+precision highp float;
+in vec2 vLocal;
+flat in vec4 vColor;
+flat in vec4 vMisc;
+flat in vec2 vLight;
+flat in float vR;
+uniform float uPxPerWorld;
+uniform float uTime;
+uniform float uHaloScale;
+uniform float uHaloAlpha;
+uniform float uRimAlpha;
+uniform float uRimShadow;
+uniform float uFillAlpha;
+uniform float uFillCenter;
+uniform float uFillEdge;
+uniform float uLitSide;
+uniform float uBreathe;
+uniform float uRimWidth;
+uniform float uWallOffset;
+uniform float uWallAlpha;
+uniform float uMinEnergy;
+uniform float uAddGain;
+uniform float uAlphaExp;
+uniform float uFade;
+out vec4 outColor;
+
+const float TAU = 6.28318530718;
+
+void over(inout vec4 dst, vec3 color, float alpha) {
+  dst.rgb = color * alpha + dst.rgb * (1.0 - alpha);
+  dst.a = alpha + dst.a * (1.0 - alpha);
+}
+
+float band(float x, float halfWidth, float aa) {
+  return 1.0 - smoothstep(halfWidth, halfWidth + aa, abs(x));
+}
+
+void main() {
+  int flags = int(vColor.w + 0.5);
+  bool carnivore = (flags & 4) != 0;
+  bool wall = (flags & 8) != 0;
+  bool parasite = (flags & 32) != 0;
+  float seed = vMisc.x;
+  float energy = mix(uMinEnergy, 1.0, clamp(vMisc.y, 0.0, 1.0));
+  float flash = clamp(vMisc.z, 0.0, 1.0);
+  vec3 color = vColor.rgb;
+
+  float aa = 1.0 / uPxPerWorld;
+  float d = length(vLocal);
+  float sd = d - vR;
+  float u = clamp(d / max(vR, 1e-4), 0.0, 1.0);
+  vec2 n = d > 1e-5 ? vLocal / d : vec2(0.0);
+  float facing = dot(n, vLight);
+  float lit = smoothstep(-0.35, 0.8, facing);
+  float inside = 1.0 - smoothstep(-0.5 * aa, 0.5 * aa, sd);
+
+  vec4 dst = vec4(0.0);
+  float breathe = 1.0 + uBreathe * sin(uTime * (0.9 + 0.5 * seed) + seed * TAU);
+  float lum = (mix(uFillCenter, uFillEdge, u * u) + uLitSide * facing * u) * breathe;
+  over(dst, color * lum, uFillAlpha * inside * energy);
+
+  // Markers (original drawSimpleProtocell colours): predator dot on the leading edge,
+  // parasite speck off-centre. Never smaller than about a device pixel.
+  if (carnivore) {
+    float mr = max(vR * 0.3, 0.7 * aa);
+    float m = 1.0 - smoothstep(mr - 0.5 * aa, mr + 0.5 * aa, length(vLocal - vec2(vR * 0.85, 0.0)));
+    over(dst, vec3(1.0, 0.22, 0.44), 0.85 * m * energy);
+  }
+  if (parasite) {
+    float mr = max(vR * 0.22, 0.6 * aa);
+    float m = 1.0 - smoothstep(mr - 0.5 * aa, mr + 0.5 * aa, length(vLocal - vec2(-0.32, 0.36) * vR));
+    over(dst, vec3(0.4, 1.0, 0.57), 0.8 * m * inside * energy);
+  }
+
+  float rimHalf = max(0.5 * aa, 0.5 * vR * uRimWidth);
+  float rim = band(sd + rimHalf, rimHalf, aa);
+  float rimLit = mix(uRimShadow, 1.0, lit);
+  vec3 rimColor = mix(color, vec3(1.0), 0.06 + 0.14 * lit + 0.35 * flash);
+  over(dst, rimColor, min(1.0, uRimAlpha * rim * rimLit * energy * (1.0 + 0.3 * flash)));
+  if (wall) {
+    float wallRim = band(sd - vR * uWallOffset, max(0.4 * aa, rimHalf * 0.7), aa);
+    over(dst, mix(color, vec3(0.85, 0.9, 1.0), 0.5), uRimAlpha * uWallAlpha * wallRim * mix(0.45, 1.0, lit) * energy);
+  }
+
+  float hr = vR * uHaloScale;
+  float h = clamp(1.0 - d / hr, 0.0, 1.0);
+  float halo = h * h * uHaloAlpha * energy * (1.0 + 0.6 * flash);
+
+  float a = dst.a;
+  float aEff = a > 0.0 ? 1.0 - pow(1.0 - min(a, 0.999), uAlphaExp) : 0.0;
+  vec3 rgb = a > 0.0 ? dst.rgb * (aEff / a) : vec3(0.0);
+  rgb += color * halo * uAddGain;
+  if (aEff <= 0.0 && halo <= 0.0) discard;
+  outColor = vec4(rgb, aEff) * uFade;
+}`;
+
+// ---------------------------------------------------------------- dense tier
+//
+// One point sprite per cell, snapped to a texel centre of the low-resolution buffer,
+// so the fragment shader can address its footprint in whole texels exactly like the
+// original plotPopulationPixel calls (offsets and colours follow drawDenseProtocellField).
+// Blending is additive in colour and alpha; the RGBA8 target clamps at 1 like the
+// original Uint8ClampedArray did.
+
+const DENSE_VS = `#version 300 es
+precision highp float;
+layout(location = 1) in vec4 aBody;   // x, y, radius, orientation
+layout(location = 2) in vec4 aColor;  // rgb, flags
+layout(location = 3) in vec4 aMisc;   // seed, energy, impulseFlash, parasite
+uniform vec2 uWorld;
+uniform vec2 uBuffer;                 // dense buffer size in texels
+uniform float uMinEnergy;
+uniform float uBodyAlpha;
+uniform float uFeatureAlpha;
+flat out vec3 vColor;
+flat out vec4 vInfo;                  // body alpha, edge alpha, flags, pulse alpha
+flat out vec4 vShape;                 // forward direction, radius in texels, footprint size
+void main() {
+  vec2 texel = floor(aBody.xy / uWorld * uBuffer) + 0.5;
+  gl_Position = vec4(texel.x / uBuffer.x * 2.0 - 1.0, 1.0 - texel.y / uBuffer.y * 2.0, 0.0, 1.0);
+  int flags = int(aColor.w + 0.5);
+  bool carnivore = (flags & 4) != 0;
+  bool feature = carnivore || (flags & 1) != 0;
+  float energy = mix(uMinEnergy, 1.0, clamp(aMisc.y, 0.0, 1.0));
+  float alpha = (feature ? uFeatureAlpha : uBodyAlpha) * energy;
+  float flash = clamp(aMisc.z, 0.0, 1.0);
+  // 5x5 texels hold body, edge, wall, parasite and pulse marks; predators need 7x7.
+  float size = carnivore ? 7.0 : 5.0;
+  gl_PointSize = size;
+  vColor = aColor.rgb;
+  vInfo = vec4(alpha, alpha * (feature ? 0.52 : 0.36), aColor.w, flash > 0.08 ? flash * 0.41 : 0.0);
+  vShape = vec4(cos(aBody.w), sin(aBody.w), aBody.z * uBuffer.x / uWorld.x, size);
+}`;
+
+const DENSE_FS = `#version 300 es
+precision highp float;
+flat in vec3 vColor;
+flat in vec4 vInfo;
+flat in vec4 vShape;
+out vec4 outColor;
+
+const vec3 WALL = vec3(0.737, 0.933, 1.0);
+const vec3 PREDATOR = vec3(1.0, 0.22, 0.44);
+const vec3 PREDATOR_FLANK = vec3(1.0, 0.5, 0.28);
+const vec3 BREACH = vec3(1.0, 0.447, 0.33);
+const vec3 PARASITE = vec3(0.4, 1.0, 0.57);
+const vec3 MOVEMENT = vec3(1.0, 0.706, 0.373);
+const vec3 RHYTHMIC = vec3(0.388, 0.847, 1.0);
+
+bool at(vec2 o, vec2 p) {
+  return o.x == p.x && o.y == p.y;
+}
+
+vec2 nearest(vec2 p) {
+  return floor(p + 0.5);
+}
+
+void main() {
+  // Whole-texel offset from the cell's texel (x right, y down, like the world).
+  vec2 o = floor(gl_PointCoord * vShape.w) - (vShape.w - 1.0) * 0.5;
+  vec2 ao = abs(o);
+  float manhattan = ao.x + ao.y;
+  float reach = max(ao.x, ao.y);
+  int flags = int(vInfo.z + 0.5);
+  bool movement = (flags & 1) != 0;
+  bool carnivore = (flags & 4) != 0;
+  float alpha = vInfo.x;
+  float edge = vInfo.y;
+  float radius = vShape.z;
+
+  vec4 sum = vec4(0.0);
+  if (manhattan == 0.0) {
+    sum += vec4(vColor, 1.0) * alpha;
+  } else if (manhattan == 1.0) {
+    if (radius > 1.0 || movement || carnivore) sum += vec4(vColor, 1.0) * edge;
+  } else if (reach == 1.0) {
+    // Diagonal neighbours: large cells fill out to 3x3; hunters carry the movement tint.
+    if (radius > 2.5) sum += vec4(vColor, 1.0) * (edge * 0.6);
+    if (movement && carnivore && o.x == o.y) sum += vec4((flags & 2) != 0 ? RHYTHMIC : MOVEMENT, 1.0) * (alpha * 0.48);
+  } else if (manhattan == 2.0) {
+    if ((flags & 8) != 0) sum += vec4(WALL, 1.0) * (alpha * 0.42);
+    sum += vec4(vColor, 1.0) * vInfo.w;
+  }
+  if ((flags & 32) != 0 && (at(o, vec2(-2.0, 1.0)) || at(o, vec2(2.0, -1.0)))) sum += vec4(PARASITE, 1.0) * (alpha * 0.41);
+  if (carnivore) {
+    vec2 dir = vShape.xy;
+    vec2 side = vec2(-dir.y, dir.x);
+    float predator = alpha * 0.86;
+    if (at(o, nearest(dir * 3.0))) sum += vec4(PREDATOR, 1.0) * predator;
+    if (at(o, nearest((dir + side) * 1.5)) || at(o, nearest((dir - side) * 1.5))) sum += vec4(PREDATOR_FLANK, 1.0) * (predator * 0.78);
+    if (at(o, nearest(dir * -1.5))) sum += vec4(PREDATOR, 1.0) * (predator * 0.44);
+    if ((flags & 16) != 0 && (at(o, vec2(-2.0)) || at(o, vec2(2.0)))) sum += vec4(BREACH, 1.0) * (alpha * 0.4);
+  }
+  if (sum.a <= 0.0) discard;
+  outColor = sum;
+}`;
+
+/** Paints the dense buffer over the trail target: one nearest-neighbour upscale. */
+const DENSE_BLIT_FS = `#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uDense;
+uniform float uAlpha;
+uniform float uAlphaExp;
+uniform float uFade;
+out vec4 outColor;
+void main() {
+  vec4 field = texture(uDense, vUv);
+  float a = min(field.a, 1.0) * uAlpha;
+  if (a <= 0.0) discard;
+  // Same frame-rate independent coverage as the bodies (alpha tuned per 1/60 s).
+  float aEff = 1.0 - pow(1.0 - min(a, 0.999), uAlphaExp);
+  outColor = vec4(field.rgb * uAlpha * (aEff / a), aEff) * uFade;
 }`;
 
 const BRIDGE_VS = `#version 300 es
@@ -288,7 +588,7 @@ out vec2 vP;                           // along (world px from A), across
 flat out float vLen;
 flat out vec4 vRad;
 flat out vec3 vColor;
-${GLSL_WORLD_TO_CLIP}
+${GLSL_VIEW_WORLD_TO_CLIP}
 void main() {
   vec2 a = aSeg.xy;
   vec2 b = aSeg.zw;
@@ -319,22 +619,27 @@ uniform float uFillLum;
 uniform float uRimAlpha;
 uniform float uMinEnergy;
 uniform float uAlphaExp;
+uniform float uFade;
 out vec4 outColor;
 void main() {
   float aa = 1.0 / uPxPerWorld;
   float rA = vRad.x;
   float rB = vRad.y;
   float t = clamp(vP.x / vLen, 0.0, 1.0);
-  // Hourglass neck: full radius at the centres, narrow waist between them.
+  // Stalk mode (aRad.w = 1, a holdfast): a taper from a thin neck at the body to a
+  // flared foot at B, clipped only by the body. Otherwise a colony bridge:
+  // hourglass neck, full radius at the centres, narrow waist between them.
+  bool stalk = vRad.w > 0.5;
   float waist = min(rA, rB) * uWaist;
   float k = 2.0 * t - 1.0;
-  float w = mix(waist, mix(rA, rB, t) * 0.92, k * k);
+  float w = stalk ? mix(rA * ${CELL_POSE.stalkNeck.toFixed(3)}, rB, t * t * t) : mix(waist, mix(rA, rB, t) * 0.92, k * k);
   float e = abs(vP.y) - w;
-  float inside = 1.0 - smoothstep(-0.5 * aa, 0.5 * aa, e);
-  // Only the part outside both bodies (the bodies draw on top, translucent).
+  float inside = 1.0 - smoothstep(-0.5 * aa, 0.5 * aa, e) ;
+  if (stalk) inside *= 1.0 - smoothstep(vLen - aa, vLen, vP.x);
+  // Only the part outside the bodies (the bodies draw on top, translucent).
   float dA = length(vP) - rA * 0.92;
   float dB = length(vec2(vP.x - vLen, vP.y)) - rB * 0.92;
-  float outside = smoothstep(-0.5 * aa, 0.5 * aa, min(dA, dB));
+  float outside = smoothstep(-0.5 * aa, 0.5 * aa, stalk ? dA : min(dA, dB));
   float energy = mix(uMinEnergy, 1.0, clamp(vRad.z, 0.0, 1.0));
   float rimHalf = max(0.5 * aa, 0.06 * min(rA, rB));
   float rim = 1.0 - smoothstep(rimHalf, rimHalf + aa, abs(e + rimHalf));
@@ -344,15 +649,15 @@ void main() {
   float a = dst.a;
   if (a <= 0.001) discard;
   float aEff = 1.0 - pow(1.0 - min(a, 0.999), uAlphaExp);
-  outColor = vec4(dst.rgb * (aEff / a), aEff);
+  outColor = vec4(dst.rgb * (aEff / a), aEff) * uFade;
 }`;
 
 const FLAGELLUM_VS = `#version 300 es
 precision highp float;
 layout(location = 0) in vec2 aStrip;      // t 0..1 along, side -1/+1
 layout(location = 1) in vec4 aRoot;       // x, y, radius, absolute angle
-layout(location = 2) in vec4 aTint;       // rgb, phase seed
-layout(location = 3) in vec4 aBeat;       // drive (thrust or flash), energy, membrane multiplier, rhythmic
+layout(location = 2) in vec4 aTint;       // rgb, beat interval (integer part, ticks) + phase seed (fraction)
+layout(location = 3) in vec4 aBeat;       // drive (thrust or flash), energy, membrane multiplier, rhythmic (1) + force (0..0.4)
 uniform vec2 uWorld;
 uniform float uPxPerWorld;
 uniform float uTime;
@@ -367,25 +672,33 @@ out float vSide;
 out float vAlpha;
 out vec3 vColor;
 out float vWidthScale;
-${GLSL_WORLD_TO_CLIP}
+${GLSL_VIEW_WORLD_TO_CLIP}
 void main() {
   float t = aStrip.x;
   float r = aRoot.z;
   vec2 dir = vec2(cos(aRoot.w), sin(aRoot.w));
   vec2 nrm = vec2(-dir.y, dir.x);
   float drive = clamp(aBeat.x, 0.0, 1.0);
-  float hz = uBeatHz * (aBeat.w > 0.5 ? 1.5 : 1.0) + uFlashBeatHz * drive;
-  float phase = aTint.w * 6.2832 + uTime * hz * 6.2832;
-  float len = r * uLength * (1.0 + 0.15 * drive);
-  float wave = sin(t * 7.0 - phase) * uAmplitude * r * t * mix(uIdleAmp, uDriveAmp, drive);
+  float rhythmic = step(1.0, aBeat.w);
+  // How strong the flagellum has evolved to be (0.01..0.4): a weak one is a short,
+  // thin, limp stub (a filopodium); a strong one is a long, stiff, beating whip.
+  float strength = pow(clamp((aBeat.w - rhythmic) / 0.4, 0.0, 1.0), 0.75);
+  float interval = max(30.0, floor(aTint.w));
+  float seed = fract(aTint.w);
+  // Beat speed follows the evolved pulse interval (190 ticks = the base rate).
+  float hz = uBeatHz * clamp(190.0 / interval, 0.5, 2.5) * (rhythmic > 0.5 ? 1.5 : 1.0) + uFlashBeatHz * drive;
+  float phase = seed * 6.2832 + uTime * hz * 6.2832;
+  float len = r * uLength * mix(${CELL_POSE.filopodiumLength.toFixed(3)}, 1.6, strength) * (1.0 + 0.15 * drive);
+  // A filopodium does not beat: the wave only comes in as the flagellum strengthens.
+  float wave = sin(t * 7.0 - phase) * uAmplitude * r * t * mix(uIdleAmp, uDriveAmp, drive) * smoothstep(0.12, 0.8, strength);
   vec2 p = aRoot.xy + dir * (r * aBeat.z * 0.95 + len * t) + nrm * wave;
   // Keep at least ~1.3 device px wide for AA; fade alpha by the true coverage.
-  float trueWidth = uWidth * (1.0 - 0.65 * t);
+  float trueWidth = uWidth * mix(0.45, 1.15, strength) * (1.0 - 0.65 * t);
   float drawWidth = max(trueWidth, 1.3 / uPxPerWorld);
   vWidthScale = trueWidth / drawWidth;
   p += nrm * aStrip.y * drawWidth * 0.5;
   vSide = aStrip.y;
-  vAlpha = (1.0 - t * 0.75) * mix(0.55, 1.0, clamp(aBeat.y, 0.0, 1.0)) * (0.8 + 0.2 * drive);
+  vAlpha = (1.0 - t * 0.75) * mix(0.55, 1.0, clamp(aBeat.y, 0.0, 1.0)) * (0.8 + 0.2 * drive) * mix(0.75, 1.35, strength);
   vColor = aTint.rgb;
   gl_Position = worldToClip(p);
 }`;
@@ -398,18 +711,29 @@ in vec3 vColor;
 in float vWidthScale;
 uniform float uAlpha;
 uniform float uAlphaExp;
+uniform float uFade;
 out vec4 outColor;
 void main() {
   float edge = 1.0 - smoothstep(0.4, 1.0, abs(vSide));
   float a = uAlpha * vAlpha * edge * vWidthScale;
   float aEff = 1.0 - pow(1.0 - min(a, 0.999), uAlphaExp);
-  outColor = vec4(mix(vColor, vec3(1.0), 0.2) * aEff, aEff);
+  outColor = vec4(mix(vColor, vec3(1.0), 0.2) * aEff, aEff) * uFade;
 }`;
 
 // ---------------------------------------------------------------- colour
+//
+// Guild decides which family of hues a cell belongs to (teal-blues graze, ambers
+// are chemolithotrophs, greens photosynthesise, rose-reds engulf, violets are
+// osmotrophs); lineage decides where in that family it sits, and how light and how
+// saturated it is. The colour genome starts white and drifts a few steps per
+// division, so its drift away from white is read on two opponent axes (red-green
+// moves the hue inside the guild's range, yellow-blue moves the tone): relatives
+// stay alike and distant lineages drift apart. The species id adds a fixed offset
+// so two species never share a colour just because their genomes are still close.
 
-const DEG = Math.PI / 180;
-const HUE_LIMIT = LINEAGE.hueRange * DEG;
+function clampInterval(interval: number): number {
+  return Number.isFinite(interval) ? Math.max(30, Math.min(600, interval)) : 190;
+}
 
 function hashUnit(value: number): number {
   let t = (value * 0x9e3779b1) >>> 0;
@@ -418,29 +742,51 @@ function hashUnit(value: number): number {
   return ((t ^ (t >>> 15)) >>> 0) / 4294967296;
 }
 
-/** Rotate an RGB colour's hue by `angle` radians around the grey axis (in place). */
-function rotateHue(rgb: Float32Array, o: number, angle: number): void {
-  const c = Math.cos(angle);
-  const s = Math.sin(angle);
-  const k = (1 - c) / 3;
-  const q = Math.sqrt(1 / 3) * s;
-  const r = rgb[o];
-  const g = rgb[o + 1];
-  const b = rgb[o + 2];
-  rgb[o] = r * (c + k) + g * (k - q) + b * (k + q);
-  rgb[o + 1] = r * (k + q) + g * (c + k) + b * (k - q);
-  rgb[o + 2] = r * (k - q) + g * (k + q) + b * (c + k);
+const speciesSeeds = new Map<string, number>();
+
+/** A stable integer per species (per lineage when the snapshot carries no species id). */
+function speciesSeed(frame: FrameInputs, index: number): number {
+  const cells = frame.source?.protocells;
+  const id = cells && index < cells.length ? cells[index].speciesId : undefined;
+  if (typeof id !== "string") return (frame.cellLineage[index] + 0x51ed) >>> 0;
+  let seed = speciesSeeds.get(id);
+  if (seed === undefined) {
+    let h = 0x811c9dc5;
+    for (let k = 0; k < id.length; k += 1) h = Math.imul(h ^ id.charCodeAt(k), 0x01000193);
+    seed = h >>> 0;
+    if (speciesSeeds.size > 8192) speciesSeeds.clear();
+    speciesSeeds.set(id, seed);
+  }
+  return seed;
 }
 
-/** Guild base colour: enzyme-weighted blend of the guild palette (mixotrophs blend). */
-function guildBaseColor(frame: FrameInputs, index: number, out: Float32Array, o: number): void {
+function hueChannel(p: number, q: number, t: number): number {
+  const h = t < 0 ? t + 1 : t > 1 ? t - 1 : t;
+  if (h < 1 / 6) return p + (q - p) * 6 * h;
+  if (h < 0.5) return q;
+  if (h < 2 / 3) return p + (q - p) * (2 / 3 - h) * 6;
+  return p;
+}
+
+const guildScratch = new Float32Array(3);
+
+/** One guild's colour at a lineage position (0-1 across its hue range), saturation and lightness. */
+function guildColorAt(guild: number, position: number, saturation: number, lightness: number, out: Float32Array, o: number): void {
+  const range = GUILD_HUES[guild] ?? GUILD_HUES[0];
+  const hue = (((range[0] + (range[1] - range[0]) * position) % 360) + 360) % 360 / 360;
+  const q = lightness < 0.5 ? lightness * (1 + saturation) : lightness + saturation - lightness * saturation;
+  const p = 2 * lightness - q;
+  out[o] = hueChannel(p, q, hue + 1 / 3);
+  out[o + 1] = hueChannel(p, q, hue);
+  out[o + 2] = hueChannel(p, q, hue - 1 / 3);
+}
+
+/** Guild colour for a cell: the enzyme-weighted blend of the guild families (mixotrophs blend). */
+function guildBaseColor(frame: FrameInputs, index: number, out: Float32Array, o: number, position: number, saturation: number, lightness: number): void {
   if (frame.bioSource === "none") {
     // No bio data (old saves): legacy trait proxy.
     const flags = frame.cellFlags[index];
-    const proxy = flags & CellFlag.carnivore ? GUILD_COLORS.engulfer : flags & CellFlag.parasite ? GUILD_COLORS.parasite : GUILD_COLORS.heterotroph;
-    out[o] = proxy[0];
-    out[o + 1] = proxy[1];
-    out[o + 2] = proxy[2];
+    guildColorAt(flags & CellFlag.carnivore ? 3 : flags & CellFlag.parasite ? 4 : 0, position, saturation, lightness, out, o);
     return;
   }
   const base = index * BIO_PATHWAYS;
@@ -453,17 +799,15 @@ function guildBaseColor(frame: FrameInputs, index: number, out: Float32Array, o:
     const e = enzymes[base + k] * GUILD_BLEND.emphasis[k];
     if (e <= 0) continue;
     const w = Math.pow(e, GUILD_BLEND.sharpness);
-    const c = GUILD_PALETTE[k];
-    r += c[0] * w;
-    g += c[1] * w;
-    b += c[2] * w;
+    if (w <= 1e-5) continue;
+    guildColorAt(k, position, saturation, lightness, guildScratch, 0);
+    r += guildScratch[0] * w;
+    g += guildScratch[1] * w;
+    b += guildScratch[2] * w;
     total += w;
   }
   if (total <= 1e-6) {
-    const c = GUILD_PALETTE[0];
-    out[o] = c[0];
-    out[o + 1] = c[1];
-    out[o + 2] = c[2];
+    guildColorAt(0, position, saturation, lightness, out, o);
     return;
   }
   out[o] = r / total;
@@ -472,33 +816,20 @@ function guildBaseColor(frame: FrameInputs, index: number, out: Float32Array, o:
 }
 
 /**
- * Display colour: guild hue (enzyme-weighted), lineage variation from the colour
- * genome within +-15 deg and +-lightness, then the section-5 saturation formula.
+ * Display colour: the guild's hue family, the lineage's place in it (colour genome
+ * drift plus a per-species offset), then the section-5 saturation formula.
  */
 export function cellDisplayColor(frame: FrameInputs, index: number, out: Float32Array, o: number, saturation: number = SATURATION.value): void {
-  guildBaseColor(frame, index, out, o);
   const gr = frame.cellColor[index * 3];
   const gg = frame.cellColor[index * 3 + 1];
   const gb = frame.cellColor[index * 3 + 2];
-  // Colour-genome hue drives the lineage shift; near-white genomes fall back to a lineage hash.
-  const max = Math.max(gr, gg, gb);
-  const min = Math.min(gr, gg, gb);
-  const chroma = max - min;
-  let hue = 0;
-  if (chroma > 1e-4) {
-    if (max === gr) hue = ((gg - gb) / chroma + 6) % 6;
-    else if (max === gg) hue = (gb - gr) / chroma + 2;
-    else hue = (gr - gg) / chroma + 4;
-    hue /= 6;
-  }
-  const lineageJitter = hashUnit(frame.cellLineage[index]) * 2 - 1;
-  const genomeWeight = Math.min(1, chroma * 3);
-  const shift = ((hue * 2 - 1) * genomeWeight + lineageJitter * 0.6 * (1 - genomeWeight)) * HUE_LIMIT;
-  rotateHue(out, o, shift < -HUE_LIMIT ? -HUE_LIMIT : shift > HUE_LIMIT ? HUE_LIMIT : shift);
-  const lightness = 1 + (((gr + gg + gb) / 3 - 0.75) * 2 + lineageJitter * 0.3) * LINEAGE.lightnessRange;
-  out[o] *= lightness;
-  out[o + 1] *= lightness;
-  out[o + 2] *= lightness;
+  const seed = speciesSeed(frame, index);
+  const drift = Math.tanh((gr - gg) * LINEAGE.genomeGain);
+  const tone = Math.tanh(((gr + gg) * 0.5 - gb) * LINEAGE.genomeGain);
+  const position = 0.5 + 0.5 * LINEAGE.genomeShare * drift + (hashUnit(seed) - 0.5) * LINEAGE.speciesShare;
+  const lightness = LINEAGE.lightness + LINEAGE.lightnessRange * (0.55 * tone + 0.9 * (hashUnit(seed ^ 0x9e3779b9) - 0.5) - (1 - (gr + gg + gb) / 3) * 0.6);
+  const chroma = LINEAGE.saturation + LINEAGE.saturationRange * (hashUnit(seed ^ 0x7f4a7c15) - 0.5) * 2;
+  guildBaseColor(frame, index, out, o, position < 0 ? 0 : position > 1 ? 1 : position, chroma, lightness < 0.3 ? 0.3 : lightness > 0.8 ? 0.8 : lightness);
   applySaturation(out, o, saturation);
 }
 
@@ -614,10 +945,44 @@ export class CellsLayer implements RenderLayer {
   private bodyCount = 0;
   private flagCount = 0;
   private bridgeCount = 0;
+  // Simple and dense tiers.
+  private simple: Program | null = null;
+  private dense: Program | null = null;
+  private denseBlit: Program | null = null;
+  private liteBuffer: DynamicBuffer | null = null;
+  private liteQuadVao: WebGLVertexArrayObject | null = null;
+  private litePointVao: WebGLVertexArrayObject | null = null;
+  private liteData = new Float32Array(0);
+  private liteCount = 0;
+  /** Low-resolution dense-field buffer: created on first use, dropped on resize. */
+  private denseTarget: RenderTarget | null = null;
+  private denseUnavailable = false;
+  /** Current tier, the tier being faded out (-1 = none) and the fade progress 0..1. */
+  private tier = -1;
+  private prevTier = -1;
+  private fade = 1;
+  private seenDetailedLimit = -1;
+  /** Cells drawn in the magnifier when the screen is in a cheaper tier (indices into the frame). */
+  private lensIndices = new Int32Array(0);
+  /** Cells under the magnifier this frame and how many of them are drawn in it. */
+  lensLocal = 0;
+  lensDrawn = 0;
+  private seenSimpleLimit = -1;
+
+  /** Tier drawn this frame ("detailed" | "simple" | "dense"), for readouts. */
+  get tierName(): (typeof CELL_TIER_NAMES)[number] {
+    return CELL_TIER_NAMES[this.tier < 0 ? TIER_DETAILED : this.tier];
+  }
 
   init(ctx: RenderContext): void {
     this.ctx = ctx;
     const gl = ctx.gl;
+    // Handles from a lost context are dead: start the dense buffer over.
+    this.denseTarget = null;
+    this.denseUnavailable = false;
+    this.simple = createProgram(gl, "cells.simple", SIMPLE_VS, SIMPLE_FS);
+    this.dense = createProgram(gl, "cells.dense", DENSE_VS, DENSE_FS);
+    this.denseBlit = createProgram(gl, "cells.denseBlit", FULLSCREEN_VS, DENSE_BLIT_FS);
     this.body = createProgram(gl, "cells.body", BODY_VS, BODY_FS);
     this.flagellum = createProgram(gl, "cells.flagellum", FLAGELLUM_VS, FLAGELLUM_FS);
     this.bridge = createProgram(gl, "cells.bridge", BRIDGE_VS, BRIDGE_FS);
@@ -652,25 +1017,184 @@ export class CellsLayer implements RenderLayer {
         attributes: [1, 2, 3].map((location, k) => ({ location, size: 4, stride: brs, offset: k * 16, divisor: 1 }))
       }
     ]);
+    // One compact buffer feeds both cheap tiers: instanced quads (simple) and points (dense).
+    this.liteBuffer = new DynamicBuffer(gl, 256 * LITE_FLOATS * 4);
+    const ls = LITE_FLOATS * 4;
+    this.liteQuadVao = createVertexArray(gl, [
+      { buffer: this.corner, attributes: [{ location: 0, size: 2 }] },
+      {
+        buffer: this.liteBuffer.buffer,
+        attributes: [1, 2, 3].map((location, k) => ({ location, size: 4, stride: ls, offset: k * 16, divisor: 1 }))
+      }
+    ]);
+    this.litePointVao = createVertexArray(gl, [
+      {
+        buffer: this.liteBuffer.buffer,
+        attributes: [1, 2, 3].map((location, k) => ({ location, size: 4, stride: ls, offset: k * 16 }))
+      }
+    ]);
   }
 
-  resize(): void {}
+  resize(): void {
+    // The dense buffer follows the drawing-buffer size; it is recreated on next use.
+    this.dropDenseTarget();
+  }
+
+  /**
+   * Pick this frame's tier from the population (CELL_LOD): up at the limit, back down
+   * only below limit x hysteresis, and start a cross-fade whenever the tier changes.
+   */
+  private selectTier(count: number, dtSeconds: number): void {
+    const detailedLimit = Math.max(0, CELL_LOD.detailedLimit);
+    const simpleLimit = Math.max(detailedLimit, CELL_LOD.simpleLimit);
+    const tierFor = (scale: number): number =>
+      count <= detailedLimit * scale ? TIER_DETAILED : count <= simpleLimit * scale ? TIER_SIMPLE : TIER_DENSE;
+    const up = tierFor(1);
+    const down = tierFor(Math.min(1, Math.max(0, CELL_LOD.hysteresis)));
+    const limitsChanged = detailedLimit !== this.seenDetailedLimit || simpleLimit !== this.seenSimpleLimit;
+    this.seenDetailedLimit = detailedLimit;
+    this.seenSimpleLimit = simpleLimit;
+    let next = this.tier;
+    // First frame, or the limits were edited (lab pane): no hysteresis, take the plain answer.
+    if (next < 0 || limitsChanged) next = up;
+    else if (next < up) next = up;
+    else if (next > down) next = down;
+    if (next !== this.tier) {
+      const first = this.tier < 0;
+      // A switch in the middle of a fade restarts from the tier that is mostly visible.
+      this.prevTier = first ? -1 : this.fade >= 0.5 ? this.tier : this.prevTier;
+      if (this.prevTier === next) this.prevTier = -1;
+      this.tier = next;
+      this.fade = this.prevTier < 0 ? 1 : 0;
+    } else if (this.fade < 1) {
+      const dt = Number.isFinite(dtSeconds) ? Math.min(0.25, Math.max(0, dtSeconds)) : 1 / 60;
+      this.fade = CELL_LOD.fadeSeconds > 0 ? Math.min(1, this.fade + dt / CELL_LOD.fadeSeconds) : 1;
+    }
+    if (this.fade >= 1) this.prevTier = -1;
+  }
 
   update(frame: FrameInputs): void {
     const t0 = RENDER_DEBUG.probe ? performance.now() : 0;
     const count = frame.cellCount;
-    if (this.bodyData.length < count * BODY_FLOATS) this.bodyData = new Float32Array(growCapacity(this.bodyData.length / BODY_FLOATS, count) * BODY_FLOATS);
+    this.selectTier(count, frame.dtSeconds);
+    const needDetail = this.tier === TIER_DETAILED || this.prevTier === TIER_DETAILED;
+    const needLite = this.tier !== TIER_DETAILED || this.prevTier > TIER_DETAILED;
     if (this.colors.length < count * 3) this.colors = new Float32Array(growCapacity(this.colors.length / 3, count) * 3);
+    if (this.lookVersion !== LOOK_STATE.version) {
+      // Saturation changed at runtime (Lively): recompute every cell colour.
+      this.colorCache = new ColorCache();
+      this.lookVersion = LOOK_STATE.version;
+    }
+    const colors = this.colors;
+    for (let i = 0; i < count; i += 1) this.colorCache.get(frame, i, colors, i * 3);
+    this.applyPoseLook(frame, colors);
+    if (needLite) this.fillLite(frame);
+    else this.liteCount = 0;
+    if (needDetail) {
+      this.fillDetailed(frame, t0, null, count);
+      this.countLensCells(frame, false);
+    } else if (this.countLensCells(frame, true) > 0) {
+      // The screen is in a cheaper tier, but the magnifier shows its cells in full detail.
+      this.fillDetailed(frame, t0, this.lensIndices, this.lensDrawn);
+    } else {
+      this.bodyCount = this.flagCount = this.bridgeCount = 0;
+      if (RENDER_DEBUG.probe) {
+        recordDebugProbe("cellsUpdateMs", performance.now() - t0);
+        recordDebugProbe("cells", count);
+      }
+    }
+    if (RENDER_DEBUG.probe) debugProbeStats.cellTier = this.tier;
+  }
+
+  /**
+   * Cells near enough to the magnifier to show in it (lensLocal). With `select`, also list
+   * them in lensIndices, at most LENS.maxCells (lensDrawn); returns lensDrawn. 0 when the lens is off.
+   */
+  private countLensCells(frame: FrameInputs, select: boolean): number {
+    this.lensLocal = this.lensDrawn = 0;
+    const ctx = this.ctx;
+    const lens = lensGeometry(ctx.cssWidth, ctx.cssHeight, ctx.dpr, frame.worldWidth, frame.worldHeight);
+    if (!lens) return 0;
+    const count = frame.cellCount;
+    const cap = Math.max(0, Math.floor(LENS.maxCells));
+    if (select && this.lensIndices.length < Math.min(count, cap)) this.lensIndices = new Int32Array(growCapacity(this.lensIndices.length, Math.min(count, cap)));
+    // Halos, flagella and stalks reach a little past the body.
+    const limit = lens.worldRadius * 1.02 + LENS_CELL_MARGIN;
+    const limitSq = limit * limit;
+    const xs = frame.cellX;
+    const ys = frame.cellY;
+    let local = 0;
+    let drawn = 0;
+    for (let i = 0; i < count; i += 1) {
+      const dx = xs[i] - lens.worldX;
+      const dy = ys[i] - lens.worldY;
+      if (dx * dx + dy * dy > limitSq) continue;
+      local += 1;
+      if (select && drawn < cap) this.lensIndices[drawn++] = i;
+    }
+    this.lensLocal = local;
+    this.lensDrawn = select ? drawn : local;
+    return this.lensDrawn;
+  }
+
+  /** Buried cells are seen through the silt: darker, mud-tinted, glow mostly smothered (all tiers). */
+  private applyPoseLook(frame: FrameInputs, colors: Float32Array): void {
+    const count = frame.cellCount;
+    const flags = frame.cellFlags;
+    const keep = CELL_POSE.buriedKeep;
+    const silt = CELL_POSE.buriedSilt;
+    const mix = CELL_POSE.buriedSiltMix;
+    for (let i = 0; i < count; i += 1) {
+      if ((flags[i] & CellFlag.buried) === 0) continue;
+      const c = i * 3;
+      colors[c] = colors[c] * keep + silt[0] * mix;
+      colors[c + 1] = colors[c + 1] * keep + silt[1] * mix;
+      colors[c + 2] = colors[c + 2] * keep + silt[2] * mix;
+      // Frame inputs are rebuilt every frame, so scaling in place does not accumulate.
+      frame.cellEnergy[i] *= CELL_POSE.buriedEnergy;
+    }
+  }
+
+  /** Compact records for the simple and dense tiers (no membranes, symbionts or flagella). */
+  private fillLite(frame: FrameInputs): void {
+    const count = frame.cellCount;
+    if (this.liteData.length < count * LITE_FLOATS) this.liteData = new Float32Array(growCapacity(this.liteData.length / LITE_FLOATS, count) * LITE_FLOATS);
+    const lite = this.liteData;
+    const colors = this.colors;
+    for (let i = 0; i < count; i += 1) {
+      const o = i * LITE_FLOATS;
+      const c = i * 3;
+      lite[o] = frame.cellX[i];
+      lite[o + 1] = frame.cellY[i];
+      lite[o + 2] = frame.cellRadius[i] * CELLS.sizeScale;
+      lite[o + 3] = frame.cellOrientation[i];
+      lite[o + 4] = colors[c];
+      lite[o + 5] = colors[c + 1];
+      lite[o + 6] = colors[c + 2];
+      lite[o + 7] = frame.cellFlags[i];
+      lite[o + 8] = hashUnit(frame.cellId[i]);
+      lite[o + 9] = frame.cellEnergy[i];
+      lite[o + 10] = frame.cellImpulseFlash[i];
+      lite[o + 11] = frame.cellParasite[i];
+    }
+    this.liteCount = count;
+    this.liteBuffer?.upload(lite, count * LITE_FLOATS);
+  }
+
+  /** Detailed instance records for every cell (`indices` null) or for the listed cells only (the magnifier). */
+  private fillDetailed(frame: FrameInputs, t0: number, indices: Int32Array | null, count: number): void {
+    if (this.bodyData.length < count * BODY_FLOATS) this.bodyData = new Float32Array(growCapacity(this.bodyData.length / BODY_FLOATS, count) * BODY_FLOATS);
     let flagTotal = 0;
-    for (let i = 0; i < count; i += 1) flagTotal += frame.cellFlagellaCount[i];
+    for (let j = 0; j < count; j += 1) flagTotal += frame.cellFlagellaCount[indices ? indices[j] : j];
     if (this.flagData.length < flagTotal * FLAGELLUM_FLOATS) this.flagData = new Float32Array(growCapacity(this.flagData.length / FLAGELLUM_FLOATS, flagTotal) * FLAGELLUM_FLOATS);
     const body = this.bodyData;
     const flag = this.flagData;
     const colors = this.colors;
     const sym = this.symScratch;
     let f = 0;
-    for (let i = 0; i < count; i += 1) {
-      const o = i * BODY_FLOATS;
+    for (let j = 0; j < count; j += 1) {
+      const i = indices ? indices[j] : j;
+      const o = j * BODY_FLOATS;
       const radius = frame.cellRadius[i] * CELLS.sizeScale;
       const orientation = frame.cellOrientation[i];
       body[o] = frame.cellX[i];
@@ -680,12 +1204,6 @@ export class CellsLayer implements RenderLayer {
       const m = i * MEMBRANE_POINTS;
       for (let k = 0; k < MEMBRANE_POINTS; k += 1) body[o + 4 + k] = frame.cellMembrane[m + k];
       const c = i * 3;
-      if (this.lookVersion !== LOOK_STATE.version) {
-        // Saturation changed at runtime (Lively): recompute every cell colour.
-        this.colorCache = new ColorCache();
-        this.lookVersion = LOOK_STATE.version;
-      }
-      this.colorCache.get(frame, i, colors, c);
       body[o + 20] = colors[c];
       body[o + 21] = colors[c + 1];
       body[o + 22] = colors[c + 2];
@@ -712,6 +1230,7 @@ export class CellsLayer implements RenderLayer {
         const flash = frame.cellImpulseFlash[i];
         const thrust = frame.cellHasController[i] ? Math.abs(frame.cellThrust[i]) : 0;
         const drive = thrust > flash ? thrust : flash;
+        const movementInterval = frame.cellBeatInterval[i];
         for (let k = 0; k < flagella; k += 1) {
           const angle = frame.cellFlagellaAngles[i * MAX_FLAGELLA + k];
           const p = f * FLAGELLUM_FLOATS;
@@ -722,11 +1241,13 @@ export class CellsLayer implements RenderLayer {
           flag[p + 4] = colors[c];
           flag[p + 5] = colors[c + 1];
           flag[p + 6] = colors[c + 2];
-          flag[p + 7] = (seed + k * 0.37) % 1;
+          // Interval (integer ticks) and phase seed share one float; the shader splits them.
+          flag[p + 7] = Math.floor(clampInterval(movementInterval)) + ((seed + k * 0.37) % 1) * 0.999;
           flag[p + 8] = drive;
           flag[p + 9] = frame.cellEnergy[i];
           flag[p + 10] = membraneMultiplierAt(frame.cellMembrane, m, angle);
-          flag[p + 11] = frame.cellFlags[i] & CellFlag.rhythmic ? 1 : 0;
+          // Rhythmic (1 or 0) plus the flagellum's evolved force (0.01..0.4).
+          flag[p + 11] = (frame.cellFlags[i] & CellFlag.rhythmic ? 1 : 0) + Math.min(0.4, frame.cellFlagellaForces[i * MAX_FLAGELLA + k]);
           f += 1;
         }
       }
@@ -757,6 +1278,57 @@ export class CellsLayer implements RenderLayer {
    * members are close enough to be attached.
    */
   private buildBridges(frame: FrameInputs): number {
+    const bridges = this.buildColonyBridges(frame);
+    return this.buildStalks(frame, bridges);
+  }
+
+  /**
+   * Holdfast stalks (CELL_POSE): for each cell attached to rock, a tapered segment
+   * from the body down the rock normal to a flared foot just inside the surface.
+   * Drawn by the bridge program in its stalk mode (aRad.w = 1).
+   */
+  private buildStalks(frame: FrameInputs, bridges: number): number {
+    const count = frame.cellCount;
+    const flags = frame.cellFlags;
+    let attached = 0;
+    for (let i = 0; i < count; i += 1) if (flags[i] & CellFlag.attached) attached += 1;
+    if (attached === 0) return bridges;
+    const needed = bridges + attached;
+    if (this.bridgeData.length < needed * BRIDGE_FLOATS) {
+      const grown = new Float32Array(growCapacity(this.bridgeData.length / BRIDGE_FLOATS, needed) * BRIDGE_FLOATS);
+      grown.set(this.bridgeData.subarray(0, bridges * BRIDGE_FLOATS));
+      this.bridgeData = grown;
+    }
+    const data = this.bridgeData;
+    const colors = this.colors;
+    const anchor = frame.cellAnchor;
+    for (let i = 0; i < count; i += 1) {
+      if ((flags[i] & CellFlag.attached) === 0) continue;
+      const nx = anchor[i * 2];
+      const ny = anchor[i * 2 + 1];
+      if (nx * nx + ny * ny < 0.25) continue;
+      const radius = frame.cellRadius[i] * CELLS.sizeScale;
+      // The sim keeps the centre about 1.25 sim radii off the rock.
+      const reach = frame.cellRadius[i] * 1.25 + CELL_POSE.stalkEmbed;
+      const o = bridges * BRIDGE_FLOATS;
+      data[o] = frame.cellX[i];
+      data[o + 1] = frame.cellY[i];
+      data[o + 2] = frame.cellX[i] - nx * reach;
+      data[o + 3] = frame.cellY[i] - ny * reach;
+      data[o + 4] = radius;
+      data[o + 5] = radius * CELL_POSE.stalkFoot;
+      data[o + 6] = frame.cellEnergy[i];
+      data[o + 7] = 1;
+      data[o + 8] = colors[i * 3] * CELL_POSE.stalkLum;
+      data[o + 9] = colors[i * 3 + 1] * CELL_POSE.stalkLum;
+      data[o + 10] = colors[i * 3 + 2] * CELL_POSE.stalkLum;
+      data[o + 11] = 0;
+      bridges += 1;
+    }
+    return bridges;
+  }
+
+  private buildColonyBridges(frame: FrameInputs): number {
     const count = frame.cellCount;
     if (frame.bioSource === "none" || count < 2 || count >= INDEX_RADIX) return 0;
     if (this.colonyKeys.length < count) {
@@ -880,17 +1452,164 @@ export class CellsLayer implements RenderLayer {
   }
 
   private drawCells(pass: Pass): void {
+    if (this.tier < 0) return;
+    if (this.prevTier >= 0 && this.fade < 1) {
+      // Cross-fade: the outgoing tier under the incoming one.
+      const t = this.fade * this.fade * (3 - 2 * this.fade);
+      this.drawTier(pass, this.prevTier, 1 - t);
+      this.drawTier(pass, this.tier, t);
+    } else {
+      this.drawTier(pass, this.tier, 1);
+    }
+    this.ctx.gl.bindVertexArray(null);
+  }
+
+  private drawTier(pass: Pass, tier: number, fade: number): void {
+    if (tier === TIER_DENSE && this.drawDense(pass, fade)) return;
+    if (tier === TIER_DETAILED) this.drawDetailed(pass.frame, fade, IDENTITY_VIEW, false);
+    else this.drawSimple(pass, fade);
+  }
+
+  /** Simple tier: one instanced quad per cell, flat lit disc + rim + markers. */
+  private drawSimple(pass: Pass, fade: number): void {
     const gl = this.ctx.gl;
     const frame = pass.frame;
-    const pxPerWorld = this.ctx.deviceWidth / Math.max(1, frame.worldWidth);
-    const alphaExp = frameAlphaExponent(frame.dtSeconds);
+    const simple = this.simple;
+    if (!simple || !this.liteQuadVao || this.liteCount <= 0) return;
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(simple.handle);
+    gl.uniform2f(simple.u("uWorld"), frame.worldWidth, frame.worldHeight);
+    gl.uniform3f(simple.u("uView"), 0, 0, 1);
+    gl.uniform1f(simple.u("uPxPerWorld"), this.ctx.deviceWidth / Math.max(1, frame.worldWidth));
+    gl.uniform1f(simple.u("uTime"), frame.timeSeconds);
+    gl.uniform1f(simple.u("uHaloScale"), GLOW.haloRadiusScale);
+    gl.uniform1f(simple.u("uHaloAlpha"), GLOW.haloPeakAlpha);
+    gl.uniform2f(simple.u("uLightDir"), CELL_LOOK.lightDir[0], CELL_LOOK.lightDir[1]);
+    gl.uniform1f(simple.u("uRimAlpha"), GLOW.membraneStrokeAlpha);
+    gl.uniform1f(simple.u("uRimShadow"), CELL_LOOK.rimShadowFactor);
+    gl.uniform1f(simple.u("uFillAlpha"), CELL_LOOK.fillAlpha);
+    gl.uniform1f(simple.u("uFillCenter"), CELL_LOOK.fillCenterLum);
+    gl.uniform1f(simple.u("uFillEdge"), CELL_LOOK.fillEdgeLum);
+    gl.uniform1f(simple.u("uLitSide"), CELL_LOOK.litSideLum);
+    gl.uniform1f(simple.u("uBreathe"), CELL_LOOK.breathe);
+    gl.uniform1f(simple.u("uRimWidth"), CELLS.rimWidth);
+    gl.uniform1f(simple.u("uWallOffset"), CELLS.wallRimOffset);
+    gl.uniform1f(simple.u("uWallAlpha"), CELLS.wallRimAlpha);
+    gl.uniform1f(simple.u("uMinEnergy"), CELLS.minEnergyBrightness);
+    gl.uniform1f(simple.u("uAddGain"), trailAdditiveGain(frame.dtSeconds));
+    gl.uniform1f(simple.u("uAlphaExp"), frameAlphaExponent(frame.dtSeconds));
+    gl.uniform1f(simple.u("uFade"), fade);
+    gl.bindVertexArray(this.liteQuadVao);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.liteCount);
+  }
+
+  /**
+   * Dense tier: every cell as a few additive texels in the low-resolution buffer, then
+   * one nearest-neighbour upscale over the pass target. Returns false when the buffer
+   * is unavailable (the caller falls back to the simple tier).
+   */
+  private drawDense(pass: Pass, fade: number): boolean {
+    const gl = this.ctx.gl;
+    const frame = pass.frame;
+    const dense = this.dense;
+    const blit = this.denseBlit;
+    if (!dense || !blit || !this.litePointVao) return false;
+    const target = this.ensureDenseTarget();
+    if (!target) return false;
+    if (this.liteCount <= 0) return true;
+
+    bindTarget(gl, target);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE);
+    gl.useProgram(dense.handle);
+    gl.uniform2f(dense.u("uWorld"), frame.worldWidth, frame.worldHeight);
+    gl.uniform2f(dense.u("uBuffer"), target.width, target.height);
+    gl.uniform1f(dense.u("uMinEnergy"), CELLS.minEnergyBrightness);
+    gl.uniform1f(dense.u("uBodyAlpha"), CELL_LOD.denseBodyAlpha);
+    gl.uniform1f(dense.u("uFeatureAlpha"), CELL_LOD.denseFeatureAlpha);
+    gl.bindVertexArray(this.litePointVao);
+    gl.drawArrays(gl.POINTS, 0, this.liteCount);
+    gl.bindVertexArray(null);
+
+    // Back to the pass target (the frame graph bound it before this layer drew).
+    bindTarget(gl, pass.target, this.ctx.deviceWidth, this.ctx.deviceHeight);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(blit.handle);
+    bindTexture(gl, 0, target.texture, blit.u("uDense"));
+    gl.uniform1f(blit.u("uAlpha"), CELL_LOD.denseAlpha);
+    gl.uniform1f(blit.u("uAlphaExp"), frameAlphaExponent(frame.dtSeconds));
+    gl.uniform1f(blit.u("uFade"), fade);
+    this.ctx.fullscreen.draw();
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    if (RENDER_DEBUG.probe) {
+      debugProbeStats.denseWidth = target.width;
+      debugProbeStats.denseHeight = target.height;
+    }
+    return true;
+  }
+
+  /** The dense buffer at the size CELL_LOD asks for (created lazily, resized on demand). */
+  private ensureDenseTarget(): RenderTarget | null {
+    if (this.denseUnavailable) return null;
+    const deviceWidth = this.ctx.deviceWidth;
+    const deviceHeight = this.ctx.deviceHeight;
+    const longest = Math.max(1, deviceWidth, deviceHeight);
+    const minScale = Math.min(1, Math.max(0.05, CELL_LOD.denseMinScale));
+    // Original: scale = clamp(980 / longest side, 0.44, 1); never larger than the screen.
+    const scale = Math.min(1, Math.max(minScale, CELL_LOD.denseBufferLongestSide / longest));
+    const width = Math.max(1, Math.min(deviceWidth, Math.ceil(deviceWidth * scale)));
+    const height = Math.max(1, Math.min(deviceHeight, Math.ceil(deviceHeight * scale)));
+    const current = this.denseTarget;
+    if (current && current.width === width && current.height === height) return current;
+    const gl = this.ctx.gl;
+    this.dropDenseTarget();
+    try {
+      // RGBA8 on purpose: additive writes clamp at 1 like the original byte buffer.
+      this.denseTarget = createRenderTarget(gl, "cells.dense", width, height, rgba8(gl), gl.NEAREST);
+    } catch (error) {
+      this.denseUnavailable = true;
+      console.warn("[render-gl] Dense cell buffer unavailable; using the simple tier instead.", error);
+      return null;
+    }
+    return this.denseTarget;
+  }
+
+  private dropDenseTarget(): void {
+    const gl = this.ctx?.gl;
+    if (gl && this.denseTarget && !gl.isContextLost()) deleteRenderTarget(gl, this.denseTarget);
+    this.denseTarget = null;
+  }
+
+  /**
+   * The magnifier: this frame's cells in full detail through `view`, into whatever target
+   * and viewport the caller bound. Nothing in the lens has trails, so everything is drawn
+   * once at its steady-state strength. Returns the number of bodies drawn.
+   */
+  drawLens(frame: FrameInputs, view: LensView): number {
+    if (this.bodyCount <= 0) return 0;
+    this.drawDetailed(frame, 1, view, true);
+    this.ctx.gl.bindVertexArray(null);
+    return this.bodyCount;
+  }
+
+  /** Detailed tier: flagella, colony bridges and SDF bodies (on screen, or through the magnifier's view). */
+  private drawDetailed(frame: FrameInputs, fade: number, view: LensView, lens: boolean): void {
+    const gl = this.ctx.gl;
+    const pxPerWorld = (this.ctx.deviceWidth / Math.max(1, frame.worldWidth)) * view.zoom;
+    const alphaExp = lens ? LENS.alphaExponent : frameAlphaExponent(frame.dtSeconds);
+    const addGain = lens ? 1 / (1 - TRAILS.retainPer60) : trailAdditiveGain(frame.dtSeconds);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
     const flagellum = this.flagellum;
     if (flagellum && this.flagVao && this.flagCount > 0) {
       gl.useProgram(flagellum.handle);
+      gl.uniform1f(flagellum.u("uFade"), fade);
       gl.uniform2f(flagellum.u("uWorld"), frame.worldWidth, frame.worldHeight);
+      gl.uniform3f(flagellum.u("uView"), view.x, view.y, view.zoom);
       gl.uniform1f(flagellum.u("uPxPerWorld"), pxPerWorld);
       gl.uniform1f(flagellum.u("uTime"), frame.timeSeconds);
       gl.uniform1f(flagellum.u("uLength"), CELLS.flagellumLength);
@@ -910,6 +1629,7 @@ export class CellsLayer implements RenderLayer {
     if (bridge && this.bridgeVao && this.bridgeCount > 0) {
       gl.useProgram(bridge.handle);
       gl.uniform2f(bridge.u("uWorld"), frame.worldWidth, frame.worldHeight);
+      gl.uniform3f(bridge.u("uView"), view.x, view.y, view.zoom);
       gl.uniform1f(bridge.u("uPxPerWorld"), pxPerWorld);
       gl.uniform1f(bridge.u("uWaist"), COLONY_BRIDGES.waist);
       gl.uniform1f(bridge.u("uFillAlpha"), COLONY_BRIDGES.fillAlpha);
@@ -917,6 +1637,7 @@ export class CellsLayer implements RenderLayer {
       gl.uniform1f(bridge.u("uRimAlpha"), COLONY_BRIDGES.rimAlpha);
       gl.uniform1f(bridge.u("uMinEnergy"), CELLS.minEnergyBrightness);
       gl.uniform1f(bridge.u("uAlphaExp"), alphaExp);
+      gl.uniform1f(bridge.u("uFade"), fade);
       gl.bindVertexArray(this.bridgeVao);
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.bridgeCount);
     }
@@ -925,6 +1646,7 @@ export class CellsLayer implements RenderLayer {
     if (body && this.bodyVao && this.bodyCount > 0) {
       gl.useProgram(body.handle);
       gl.uniform2f(body.u("uWorld"), frame.worldWidth, frame.worldHeight);
+      gl.uniform3f(body.u("uView"), view.x, view.y, view.zoom);
       gl.uniform1f(body.u("uPxPerWorld"), pxPerWorld);
       gl.uniform1f(body.u("uTime"), frame.timeSeconds);
       gl.uniform1f(body.u("uHaloScale"), GLOW.haloRadiusScale);
@@ -955,12 +1677,12 @@ export class CellsLayer implements RenderLayer {
       gl.uniform1f(body.u("uSpikeCount"), CELLS.spikeCount);
       gl.uniform1f(body.u("uSpikeAmp"), CELLS.spikeAmplitude);
       gl.uniform1f(body.u("uMinEnergy"), CELLS.minEnergyBrightness);
-      gl.uniform1f(body.u("uAddGain"), trailAdditiveGain(frame.dtSeconds));
+      gl.uniform1f(body.u("uAddGain"), addGain);
       gl.uniform1f(body.u("uAlphaExp"), alphaExp);
+      gl.uniform1f(body.u("uFade"), fade);
       gl.bindVertexArray(this.bodyVao);
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.bodyCount);
     }
-    gl.bindVertexArray(null);
   }
 
   dispose(): void {
@@ -969,16 +1691,24 @@ export class CellsLayer implements RenderLayer {
     deleteProgram(gl, this.body);
     deleteProgram(gl, this.flagellum);
     deleteProgram(gl, this.bridge);
+    deleteProgram(gl, this.simple);
+    deleteProgram(gl, this.dense);
+    deleteProgram(gl, this.denseBlit);
     if (this.corner) gl.deleteBuffer(this.corner);
     if (this.strip) gl.deleteBuffer(this.strip);
     this.bodyBuffer?.dispose();
     this.flagBuffer?.dispose();
     this.bridgeBuffer?.dispose();
+    this.liteBuffer?.dispose();
     if (this.bodyVao) gl.deleteVertexArray(this.bodyVao);
     if (this.flagVao) gl.deleteVertexArray(this.flagVao);
     if (this.bridgeVao) gl.deleteVertexArray(this.bridgeVao);
-    this.body = this.flagellum = this.bridge = null;
-    this.bodyVao = this.flagVao = this.bridgeVao = null;
+    if (this.liteQuadVao) gl.deleteVertexArray(this.liteQuadVao);
+    if (this.litePointVao) gl.deleteVertexArray(this.litePointVao);
+    this.dropDenseTarget();
+    this.body = this.flagellum = this.bridge = this.simple = this.dense = this.denseBlit = null;
+    this.bodyVao = this.flagVao = this.bridgeVao = this.liteQuadVao = this.litePointVao = null;
+    this.bodyBuffer = this.flagBuffer = this.bridgeBuffer = this.liteBuffer = null;
   }
 }
 

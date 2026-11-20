@@ -8,6 +8,8 @@ import type {
   TankHistoryEvent,
   TraitVector
 } from "./state";
+import { recordLineage } from "./lineage";
+import { FAMILIES, addTraits, familyShift, followPrototypes, promoteGenera, rankNewSpecies, ranksOn, speciesLabel, type FamilyKey } from "./taxonomyV4";
 
 const FOUNDER_SPECIES_ID = "species_0";
 const DOMINANT_FRACTION_THRESHOLD = 0.25;
@@ -57,6 +59,9 @@ export function ensureTaxonomyState(state: AbiogenesisState, settings: Abiogenes
   for (const cell of state.protocells) {
     if (!cell.speciesId || !state.species[cell.speciesId]) cell.speciesId = FOUNDER_SPECIES_ID;
   }
+  // Evolution v4: the founders' genus and two-part name.
+  const founder = state.species[FOUNDER_SPECIES_ID];
+  if (!founder.genusId && ranksOn(settings)) rankNewSpecies(state, founder, undefined, undefined, null);
 
   taxonomyRuntimeIndex(state);
 }
@@ -90,7 +95,13 @@ export function extractTraitVector(cell: Protocell): TraitVector {
     parasiteResistance: clamp((cell.parasiteResistance ?? 0) / 3, 0, 2),
     hasRhythmicBeating: movement?.rhythmicBeating?.enabled ? 1 : 0,
     movementForce: clamp(averageMovementForce / 0.4, 0, 2),
-    movementInterval: movement ? clamp(1 - movement.interval / 600, 0, 1) : 0
+    movementInterval: movement ? clamp(1 - movement.interval / 600, 0, 1) : 0,
+    chemolith: clamp(cell.pathways?.[1] ?? 0, 0, 1),
+    photo: clamp(cell.pathways?.[2] ?? 0, 0, 1),
+    osmotroph: clamp(cell.pathways?.[4] ?? 0, 0, 1),
+    holdfast: (cell.adhesionSurface ?? 0) >= 0.3 ? 1 : 0,
+    burrower: (cell.burrow ?? 0) >= 0.2 ? 1 : 0,
+    hasController: cell.controller ? 1 : 0
   };
 }
 
@@ -114,7 +125,14 @@ export function traitDistance(a: TraitVector, b: TraitVector): number {
     Math.abs((a.parasiteResistance ?? 0) - (b.parasiteResistance ?? 0)) * 0.9 +
     Math.abs((a.hasRhythmicBeating ?? 0) - (b.hasRhythmicBeating ?? 0)) * 1.4 +
     Math.abs((a.movementForce ?? 0) - (b.movementForce ?? 0)) * 0.7 +
-    Math.abs((a.movementInterval ?? 0) - (b.movementInterval ?? 0)) * 0.45
+    Math.abs((a.movementInterval ?? 0) - (b.movementInterval ?? 0)) * 0.45 +
+    // Evolution v3: how a lineage feeds and where it lives count too.
+    Math.abs((a.chemolith ?? 0) - (b.chemolith ?? 0)) * 1.4 +
+    Math.abs((a.photo ?? 0) - (b.photo ?? 0)) * 1.4 +
+    Math.abs((a.osmotroph ?? 0) - (b.osmotroph ?? 0)) * 1.4 +
+    Math.abs((a.holdfast ?? 0) - (b.holdfast ?? 0)) * 1.2 +
+    Math.abs((a.burrower ?? 0) - (b.burrower ?? 0)) * 1.2 +
+    Math.abs((a.hasController ?? 0) - (b.hasController ?? 0)) * 0.6
   );
 }
 
@@ -142,19 +160,30 @@ export function maybeAssignDaughterSpecies(
   daughter.speciesId = parentSpecies.id;
 
   const traits = extractTraitVector(daughter);
-  const gainedMovement = jump?.gained && jump.feature === "movement" && parentSpecies.prototypeTraits.hasMovement === 0;
-  const gainedCarnivory = jump?.gained && jump.feature === "carnivorous" && parentSpecies.prototypeTraits.hasCarnivory === 0;
-  const gainedRhythm = jump?.gained && jump.feature === "rhythmicBeating" && (parentSpecies.prototypeTraits.hasRhythmicBeating ?? 0) === 0;
-  const gainedParasitism = jump?.gained && jump.feature === "parasitism" && (parentSpecies.prototypeTraits.parasiteLevel ?? 0) === 0;
+  const prototype = parentSpecies.prototypeTraits;
+  const gainedMovement = jump?.gained && jump.feature === "movement" && prototype.hasMovement === 0;
+  const gainedCarnivory = jump?.gained && jump.feature === "carnivorous" && prototype.hasCarnivory === 0;
+  const gainedRhythm = jump?.gained && jump.feature === "rhythmicBeating" && (prototype.hasRhythmicBeating ?? 0) === 0;
+  const gainedParasitism = jump?.gained && jump.feature === "parasitism" && (prototype.parasiteLevel ?? 0) === 0;
+  // Evolution v3: a new way of feeding (once established) or of living on the terrain founds a species too.
+  const gainedWay =
+    !!jump?.gained &&
+    ((jump.feature === "chemolith" && (prototype.chemolith ?? 0) < 0.25) ||
+      (jump.feature === "photo" && (prototype.photo ?? 0) < 0.25) ||
+      (jump.feature === "osmotroph" && (prototype.osmotroph ?? 0) < 0.25) ||
+      (jump.feature === "holdfast" && (prototype.holdfast ?? 0) === 0) ||
+      (jump.feature === "burrower" && (prototype.burrower ?? 0) === 0));
+  // Evolution v4: a lasting change in how the lineage feeds founds a genus too.
+  const shift = ranksOn(settings) && !gainedMovement && !gainedCarnivory && !gainedRhythm && !gainedParasitism && !gainedWay ? familyShift(state, parent, daughter, parentSpecies) : null;
   const distance = traitDistance(traits, parentSpecies.prototypeTraits);
   const traitDiverged =
     distance > settings.speciesDivergenceThreshold &&
     daughter.generation >= parentSpecies.createdAtGeneration + 3 &&
     parentSpecies.peakPopulation >= 6;
 
-  if (!gainedMovement && !gainedCarnivory && !gainedRhythm && !gainedParasitism && !traitDiverged) return;
+  if (!gainedMovement && !gainedCarnivory && !gainedRhythm && !gainedParasitism && !gainedWay && !shift && !traitDiverged) return;
 
-  const reason: SpeciesOriginReason = gainedMovement || gainedCarnivory || gainedRhythm || gainedParasitism ? "innovation" : "traitDivergence";
+  const reason: SpeciesOriginReason = gainedMovement || gainedCarnivory || gainedRhythm || gainedParasitism || gainedWay || shift ? "innovation" : "traitDivergence";
   const species = createSpeciesRecord({
     id: nextSpeciesId(state),
     parentSpeciesId: parentSpecies.id,
@@ -168,16 +197,31 @@ export function maybeAssignDaughterSpecies(
   registerSpecies(state, species);
   parentSpecies.relationships.descendants.push(species.id);
   daughter.speciesId = species.id;
+  const innovationKind = gainedMovement
+    ? "movement"
+    : gainedCarnivory
+      ? "carnivorous"
+      : gainedRhythm
+        ? "rhythmicBeating"
+        : gainedParasitism
+          ? "parasitism"
+          : gainedWay
+            ? String(jump?.feature)
+            : shift
+              ? "way"
+              : null;
+  if (ranksOn(settings)) rankNewSpecies(state, species, parentSpecies, daughter, innovationKind);
 
   addHistoryEvent(state, settings, {
     timeYears: state.elapsedTicks,
     type: "species_origin",
     speciesId: species.id,
     relatedSpeciesId: parentSpecies.id,
-    title: `New species emerged: ${species.name}`,
-    description: `${species.name} split from ${parentSpecies.name}.`,
+    title: `New species emerged: ${speciesLabel(species)}`,
+    description: `${speciesLabel(species)} split from ${speciesLabel(parentSpecies)}.`,
     data: { reason, generation: daughter.generation, traitDistance: Number(distance.toFixed(3)) }
   });
+
 
   if (gainedMovement || gainedCarnivory || gainedParasitism) {
     const innovation = gainedMovement ? "Movement" : gainedCarnivory ? "Carnivory" : "Parasitism";
@@ -185,8 +229,8 @@ export function maybeAssignDaughterSpecies(
       timeYears: state.elapsedTicks,
       type: "innovation_acquired",
       speciesId: species.id,
-      title: `${innovation} appeared in ${species.name}`,
-      description: `${species.name} acquired ${innovation.toLowerCase()} as a heritable feature.`,
+      title: `${innovation} appeared in ${speciesLabel(species)}`,
+      description: `${speciesLabel(species)} acquired ${innovation.toLowerCase()} as a heritable feature.`,
       data: { generation: daughter.generation }
     });
   }
@@ -197,6 +241,8 @@ export function updateSpeciesStats(state: AbiogenesisState, settings: Abiogenesi
   if (state.elapsedTicks % settings.speciesStatsUpdateInterval > 0) return;
 
   const aggregates = new Map<SpeciesId, SpeciesAggregation>();
+  // Evolution v4: each species' prototype follows its living members (so slow drift does not spawn species).
+  const follow = ranksOn(settings) ? new Map<SpeciesId, { count: number; sum: Record<string, number> }>() : null;
   for (const cell of state.protocells) {
     if (!cell.speciesId || !state.species[cell.speciesId]) cell.speciesId = FOUNDER_SPECIES_ID;
     const bucket = aggregates.get(cell.speciesId) ?? { count: 0, energy: 0, size: 0, generation: 0, complexity: 0 };
@@ -206,7 +252,14 @@ export function updateSpeciesStats(state: AbiogenesisState, settings: Abiogenesi
     bucket.generation += cell.generation;
     bucket.complexity += cellComplexity(cell);
     aggregates.set(cell.speciesId, bucket);
+    if (follow) {
+      let entry = follow.get(cell.speciesId);
+      if (!entry) follow.set(cell.speciesId, (entry = { count: 0, sum: {} }));
+      entry.count += 1;
+      addTraits(entry.sum, extractTraitVector(cell));
+    }
   }
+  if (follow) followPrototypes(state, follow);
 
   const population = Math.max(1, state.protocells.length);
   const runtimeIndex = taxonomyRuntimeIndex(state);
@@ -258,10 +311,38 @@ export function updateSpeciesStats(state: AbiogenesisState, settings: Abiogenesi
         timeYears: state.elapsedTicks,
         type: "species_extinct",
         speciesId: species.id,
-        title: `Species went extinct: ${species.name}`,
-        description: `${species.name} disappeared from the tank.`,
+        title: `Species went extinct: ${speciesLabel(species)}`,
+        description: `${speciesLabel(species)} disappeared from the tank.`,
         data: { peakPopulation: species.peakPopulation }
       });
+    }
+  }
+
+  // Evolution v4: innovations whose lineages took hold become genera; the lineage chart gets a sample.
+  if (follow) {
+    const populations = new Map<SpeciesId, number>();
+    for (const [speciesId, aggregate] of aggregates) populations.set(speciesId, aggregate.count);
+    recordLineage(state, populations);
+    for (const { genus, species, convergentWith } of promoteGenera(state)) {
+      const way = FAMILIES[genus.family as FamilyKey]?.way ?? "A way of life";
+      addHistoryEvent(state, settings, {
+        timeYears: state.elapsedTicks,
+        type: "species_origin",
+        speciesId: species.id,
+        title: `New genus: ${genus.name} (${FAMILIES[genus.family as FamilyKey]?.label ?? genus.family})`,
+        description: `${speciesLabel(species)} took hold and founded the genus ${genus.name}.`,
+        data: { population: species.population }
+      });
+      if (convergentWith.length > 0) {
+        addHistoryEvent(state, settings, {
+          timeYears: state.elapsedTicks,
+          type: "innovation_acquired",
+          speciesId: species.id,
+          title: `${way} evolved again, in ${genus.name}`,
+          description: `${genus.name} took up ${way.toLowerCase()} on its own, separately from ${convergentWith.map((other) => other.name).join(", ")}.`,
+          data: { convergentWith: convergentWith.length }
+        });
+      }
     }
   }
 
@@ -273,8 +354,8 @@ export function updateSpeciesStats(state: AbiogenesisState, settings: Abiogenesi
       timeYears: state.elapsedTicks,
       type: "species_dominant",
       speciesId: dominantSpeciesId,
-      title: `${dominant.name} became dominant`,
-      description: `${dominant.name} now represents ${Math.round(dominantFraction * 100)}% of live protocells.`,
+      title: `${speciesLabel(dominant)} became dominant`,
+      description: `${speciesLabel(dominant)} now represents ${Math.round(dominantFraction * 100)}% of live protocells.`,
       data: { population: dominantCount, fraction: Number(dominantFraction.toFixed(3)) }
     });
   } else if (dominantSpeciesId) {
@@ -312,8 +393,8 @@ export function recordSpeciesPredation(
       type: "first_predation",
       speciesId: predatorSpecies.id,
       relatedSpeciesId: preySpecies.id,
-      title: `${predatorSpecies.name} first consumed ${preySpecies.name}`,
-      description: `${predatorSpecies.name} established a predator-prey relationship with ${preySpecies.name}.`,
+      title: `${speciesLabel(predatorSpecies)} first consumed ${speciesLabel(preySpecies)}`,
+      description: `${speciesLabel(predatorSpecies)} established a predator-prey relationship with ${speciesLabel(preySpecies)}.`,
       data: { count: next }
     });
     return;
@@ -325,8 +406,8 @@ export function recordSpeciesPredation(
       type: "predation_milestone",
       speciesId: predatorSpecies.id,
       relatedSpeciesId: preySpecies.id,
-      title: `${predatorSpecies.name} has consumed ${next} ${preySpecies.name}`,
-      description: `Predation pressure from ${predatorSpecies.name} on ${preySpecies.name} reached ${next} kills.`,
+      title: `${speciesLabel(predatorSpecies)} has consumed ${next} ${speciesLabel(preySpecies)}`,
+      description: `Predation pressure from ${speciesLabel(predatorSpecies)} on ${speciesLabel(preySpecies)} reached ${next} kills.`,
       data: { count: next }
     });
   }
@@ -519,6 +600,8 @@ function defaultFounderTraits(): TraitVector {
 
 function featureList(cell: Protocell): string[] {
   const features: string[] = [];
+  if ((cell.adhesionSurface ?? 0) >= 0.3) features.push("holdfast");
+  if ((cell.burrow ?? 0) >= 0.2) features.push("burrower");
   if (cell.features.movement) features.push("movement");
   if (cell.features.movement?.rhythmicBeating) features.push("rhythmic beating");
   if (cell.features.carnivorous) features.push(`carnivorous ${cell.features.carnivorous.level ?? 1}`);
@@ -526,6 +609,10 @@ function featureList(cell: Protocell): string[] {
   if (cell.parasiteResistance > 0) features.push(`parasite resistance ${cell.parasiteResistance}`);
   if (cell.features.cellWall) features.push(`cell wall ${cell.features.cellWall.level}`);
   if (cell.features.lyticBreach) features.push(`lytic breach ${cell.features.lyticBreach.level}`);
+  if ((cell.pathways?.[1] ?? 0) >= 0.25) features.push("chemosynthesis");
+  if ((cell.pathways?.[2] ?? 0) >= 0.25) features.push("light harvesting");
+  if ((cell.pathways?.[4] ?? 0) >= 0.25) features.push("dissolved carbon uptake");
+  if (cell.controller) features.push("behaviour network");
   return features;
 }
 
@@ -543,6 +630,12 @@ function createSpeciesName(traits: TraitVector, features: string[], id: SpeciesI
   const colorName = COLOR_NAMES[index % COLOR_NAMES.length];
   if (features.some((feature) => feature.startsWith("carnivorous"))) return `${colorName} Hunters`;
   if (features.some(isParasiteFeature)) return `${colorName} Siphoners`;
+  // Evolution v3: lineages named for how they feed and where they live.
+  if ((traits.photo ?? 0) >= 0.25) return `${colorName} Sun-eaters`;
+  if ((traits.chemolith ?? 0) >= 0.25) return `${colorName} Chemotrophs`;
+  if ((traits.osmotroph ?? 0) >= 0.25) return `${colorName} Absorbers`;
+  if ((traits.burrower ?? 0) > 0.5) return `${colorName} Burrowers`;
+  if ((traits.holdfast ?? 0) > 0.5 && traits.hasMovement === 0) return `${colorName} Holdfasts`;
   if (features.includes("rhythmic beating")) return `${colorName} Rhythm Swimmers`;
   if (features.includes("movement")) return traits.movementInterval && traits.movementInterval > 0.55 ? `${colorName} Twitchers` : `${colorName} Swimmers`;
   if (traits.sinkRate > 0.75) return `${colorName} Bottom Grazers`;

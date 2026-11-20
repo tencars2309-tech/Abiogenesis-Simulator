@@ -9,6 +9,9 @@ import type {
 import { random } from "../runtime/rng";
 
 const TAU = Math.PI * 2;
+const FLAGELLUM_FORCE_STEP = 0.02;
+const MIN_FLAGELLUM_FORCE = 0.01;
+const MAX_FLAGELLUM_FORCE = 0.4;
 const MAX_FLAGELLA = 6;
 const MAX_PULSE_PATTERN_LENGTH = 20;
 const MIN_HEADING_DRIFT = 0;
@@ -234,7 +237,7 @@ export function applyMovementPulse(
   return { applied: true, fx, fy, energyCost };
 }
 
-function effectivePreySize(prey: Protocell): number {
+export function effectivePreySize(prey: Protocell): number {
   return prey.size * Math.sqrt(Math.max(1, prey.colonySize ?? 1));
 }
 
@@ -245,7 +248,10 @@ export function canPredatorEat(predator: Protocell, prey: Protocell): boolean {
   if (effectivePreySize(prey) >= predator.size) return false;
 
   if (isCarnivorous(prey)) {
-    return carnivoryLevel(predator) > carnivoryLevel(prey);
+    // Ecology update: equal levels too (the size rule above still applies). With only lower levels
+    // edible, becoming a level-1 predator was a shield: in long runs nearly every cell crossed the
+    // threshold for protection, not food (prey 1% of income), and the grazers vanished.
+    return carnivoryLevel(predator) >= carnivoryLevel(prey);
   }
 
   // A wall more than two levels beyond the predator's breach makes the prey
@@ -265,6 +271,76 @@ function getActiveFlagella(movement: MovementTrait): Flagellum[] {
   const index = movement.pulsePattern[movement.patternIndex] ?? 0;
   movement.patternIndex = (movement.patternIndex + 1) % Math.max(1, movement.pulsePattern.length);
   return [movement.flagella[clamp(Math.floor(index), 0, movement.flagella.length - 1)]];
+}
+
+/**
+ * The original movement mutation (commit b31e2b8), restored for evolution v3.
+ * Each step is small: flagellum angle +-0.25 rad and force +-0.02 (0.01..0.4),
+ * now and then one flagellum more or less, and the beat itself (interval,
+ * heading drift, jitter, tumbling, rhythm pattern) drifts. The trait carries its
+ * own mutation rate, which also evolves. Repeated over many divisions, selection
+ * turns a weak stub that barely twitches into a strong, steady swimmer.
+ */
+export function mutateMovementTrait(movement: MovementTrait, rng: () => number = random): void {
+  const rate = movement.mutationRate;
+  for (const flagellum of movement.flagella) {
+    if (rng() < 0.58 + rate) flagellum.angle = wrapAngle(flagellum.angle + randomBetween(-0.25, 0.25, rng));
+    if (rng() < 0.45 + rate) {
+      flagellum.force = clamp(
+        flagellum.force + (rng() < 0.5 ? -FLAGELLUM_FORCE_STEP : FLAGELLUM_FORCE_STEP),
+        MIN_FLAGELLUM_FORCE,
+        MAX_FLAGELLUM_FORCE
+      );
+    }
+  }
+
+  if (rng() < 0.018 + rate * 0.18) addMovementFlagellum(movement, rng);
+
+  if (movement.flagella.length > 1 && rng() < 0.012 + rate * 0.14) {
+    movement.flagella.splice(Math.floor(rng() * movement.flagella.length), 1);
+  }
+
+  mutateRhythmicPattern(movement, rng);
+  if (rng() < 0.42 + rate) movement.headingDrift = clamp(movement.headingDrift + randomBetween(-0.008, 0.008, rng), MIN_HEADING_DRIFT, MAX_HEADING_DRIFT);
+  if (rng() < 0.42 + rate) movement.pulseJitter = clamp(movement.pulseJitter + randomBetween(-0.035, 0.035, rng), MIN_PULSE_JITTER, MAX_PULSE_JITTER);
+  if (rng() < 0.36 + rate) movement.tumbleChance = clamp(movement.tumbleChance + randomBetween(-0.012, 0.012, rng), MIN_TUMBLE_CHANCE, MAX_TUMBLE_CHANCE);
+  if (rng() < 0.36 + rate) movement.tumbleStrength = clamp(movement.tumbleStrength + randomBetween(-0.12, 0.12, rng), MIN_TUMBLE_STRENGTH, MAX_TUMBLE_STRENGTH);
+  if (rng() < 0.5 + rate) movement.headingOffset = wrapAngle(movement.headingOffset + randomBetween(-0.16, 0.16, rng));
+  movement.interval = clamp(movement.interval * (1 + randomBetween(-0.5, 0.5, rng) * (0.3 + rate)), 30, 600);
+  movement.cooldown = rng() * movement.interval;
+  movement.impulseFlash = 0;
+  movement.mutationRate = clamp(movement.mutationRate * (1 + randomBetween(-0.5, 0.5, rng) * 0.16), 0.01, 0.16);
+  normalizeRhythmicBeating(movement);
+}
+
+function normalizeRhythmicBeating(movement: MovementTrait): void {
+  if (!movement.rhythmicBeating?.enabled || movement.flagella.length <= 1) {
+    delete movement.rhythmicBeating;
+    movement.pulseMode = "synchronous";
+    movement.pulsePattern = [0];
+    movement.patternIndex = 0;
+    return;
+  }
+  movement.pulseMode = "pattern";
+  movement.pulsePattern = sanitizePulsePattern(movement.pulsePattern, movement.flagella.length);
+  if (movement.pulsePattern.length === 0) movement.pulsePattern = movement.flagella.map((_, index) => index);
+  movement.patternIndex = Math.floor(clamp(movement.patternIndex, 0, Math.max(0, movement.pulsePattern.length - 1)));
+}
+
+function mutateRhythmicPattern(movement: MovementTrait, rng: () => number): void {
+  normalizeRhythmicBeating(movement);
+  if (!movement.rhythmicBeating?.enabled) return;
+  const pattern = sanitizePulsePattern(movement.pulsePattern, movement.flagella.length);
+  if (movement.pulsePattern.length < MAX_PULSE_PATTERN_LENGTH && rng() < 0.38) {
+    pattern.push(Math.floor(rng() * movement.flagella.length));
+    movement.pulsePattern = pattern;
+    movement.patternIndex = Math.floor(clamp(movement.patternIndex, 0, Math.max(0, pattern.length - 1)));
+    return;
+  }
+  const index = Math.floor(rng() * pattern.length);
+  pattern[index] = Math.floor(rng() * movement.flagella.length);
+  movement.pulsePattern = pattern;
+  movement.patternIndex = Math.floor(clamp(movement.patternIndex, 0, Math.max(0, pattern.length - 1)));
 }
 
 export function activateRhythmicBeating(movement: MovementTrait): boolean {

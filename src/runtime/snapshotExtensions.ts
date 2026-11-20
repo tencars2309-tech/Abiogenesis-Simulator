@@ -6,4 +6,6 @@
 // job's own folder.
 import "./extensions/bioEnvSnapshot";
 import "./extensions/milestonesSnapshot";
+import "./extensions/taxonomySnapshot";
+import "./extensions/lineageSnapshot";
 export {};

@@ -16,12 +16,19 @@ import { createWallpaperRenderer, parseRendererKind } from "../render-gl/wallpap
 // --- WP-20 renderer selection hook (end) ---
 import { installLivelyBridge } from "./lively";
 import { applyLook } from "../render-gl/tokens";
+import { createLensButton } from "./lensButton";
 // --- WP-48 captions hook (begin) ---
 import { createCaptionOverlay } from "./captions";
 // --- WP-48 captions hook (end) ---
+// --- Lab pane hook (begin) ---
+import { applyRenderPreferences, createLabPane, readLabPreferences, type LabPreferences } from "./labPane";
+import type { AbiogenesisSettings } from "../abiogenesis/state";
+// --- Lab pane hook (end) ---
 
 const DEFAULT_FPS = 30;
-const DEFAULT_SEED_CELLS = 8;
+// Abiogenesis: a new world starts from a single cell at an alkaline vent pore.
+// If that lineage dies out, life arises again in the pores (settings.abiogenesisRate).
+const DEFAULT_SEED_CELLS = 1;
 const AUTOSAVE_INTERVAL_MS = 120_000;
 // A save serialized this recently is reused for the pagehide sync copy instead
 // of serializing the world again during teardown.
@@ -34,6 +41,10 @@ type WallpaperConfig = {
   seedCells: number;
   worker: boolean;
   daylight: "clock" | "sim" | "off";
+  /** World layout: the terrarium vent field (default) or the classic open seabed (?environment=classic). */
+  environment: "terrarium" | "classic";
+  /** ?fresh=1 starts a new world from the founder cell instead of loading the saved one. */
+  fresh: boolean;
 };
 
 type FrameCost = {
@@ -55,10 +66,16 @@ type WallpaperDebugHandle = {
   readonly frameCost: FrameCost;
   readonly workerStats: WorkerHostStats | null;
   saveNow(): Promise<PersistResult>;
+  settings(): AbiogenesisSettings | null;
 };
 
-const config = readConfig(new URLSearchParams(window.location.search));
+const labPreferences = readLabPreferences();
+const config = readConfig(new URLSearchParams(window.location.search), labPreferences);
+// The lab pane's remembered look first, then any ?glow=... overrides on top (Lively's properties arrive later and win).
+if (labPreferences.look) applyLook(labPreferences.look);
 applyLookParams(new URLSearchParams(window.location.search));
+// The lab pane's remembered render scale, lens size and tier limits (?detailLimit= etc. still win).
+applyRenderPreferences(labPreferences, new URLSearchParams(window.location.search));
 const canvasElement = document.querySelector<HTMLCanvasElement>("#world");
 if (!canvasElement) throw new Error("Missing #world canvas.");
 // --- WP-20 renderer selection hook (begin) ---
@@ -70,6 +87,8 @@ const renderer = createWallpaperRenderer(canvasElement, {
 });
 const canvas = renderer.canvas;
 // --- WP-20 renderer selection hook (end) ---
+// Magnifier: lens icon in the top-right corner, M toggles (WebGL renderer only).
+if (renderer.kind === "gl") createLensButton(canvas);
 // --- WP-48 captions hook (begin) ---
 // Documentary captions (default on; ?captions=0 disables), deep-time corner readout
 // (default off; ?readout=1 enables), ?demoMoments=1 (dev) queues sample captions.
@@ -94,15 +113,15 @@ async function start(): Promise<void> {
   const initialSize = getWorldSize();
   const [sim, persistence] = await Promise.all([
     createSim({
-      settings: { environmentVariant: "classic", worldWidth: initialSize.width, worldHeight: initialSize.height },
+      settings: { environmentVariant: config.environment, worldWidth: initialSize.width, worldHeight: initialSize.height },
       speedOverride: config.speed,
       saveName: "Abiogenesis Wallpaper"
     }),
     WallpaperPersistence.open()
   ]);
-  const loaded = await restoreWorld(sim, await persistence.loadCandidates());
+  const loaded = config.fresh ? null : await restoreWorld(sim, await persistence.loadCandidates());
 
-  sim.applyCommand({ type: "setEnvironmentVariant", value: "classic" });
+  sim.applyCommand({ type: "setEnvironmentVariant", value: config.environment });
   applyWorldSize(sim);
   if (sim.protocellCount === 0 && config.seedCells > 0) {
     sim.applyCommand({ type: "seedProtocells", count: config.seedCells });
@@ -140,6 +159,22 @@ async function start(): Promise<void> {
     }
   });
   // --- WP-60 Lively bridge (end) ---
+  // --- Lab pane hook (begin) ---
+  // Live controls over the running world (src/wallpaper/labPane.ts). Hidden "Lab" button in
+  // the top-left corner, L toggles, Escape closes, ?lab=1 opens it at start (?lab=0 keeps it shut).
+  const labParams = new URLSearchParams(window.location.search);
+  createLabPane({
+    sim,
+    open: labParams.has("lab") ? parseBoolean(labParams.get("lab"), true) : null,
+    speedLocked: config.speed !== null,
+    canvasRenderer: renderer.kind === "canvas",
+    renderInfo: () => renderer.info(),
+    perf: () => {
+      const worker = "stats" in sim ? (sim as WallpaperSimHandle & { stats: WorkerHostStats }).stats.worker : null;
+      return { fps: loop.renderFps, renderMs: loop.frameCost.renderMs, tickMs: worker?.tickMs ?? null, ticksPerSecond: worker?.ticksPerSecond ?? null };
+    }
+  });
+  // --- Lab pane hook (end) ---
   window.addEventListener("resize", () => {
     renderer.resize();
     applyWorldSize(sim);
@@ -194,7 +229,10 @@ async function start(): Promise<void> {
     get workerStats() {
       return "stats" in sim ? (sim as WallpaperSimHandle & { stats: WorkerHostStats }).stats : null;
     },
-    saveNow: () => saver.save("manual", true)
+    saveNow: () => saver.save("manual", true),
+    // --- Lab pane hook (begin) --- read-only: the settings the sim last reported
+    settings: () => sim.getRenderSnapshot().settings ?? null
+    // --- Lab pane hook (end) ---
   };
   (window as unknown as { __abiogenesisWallpaper: WallpaperDebugHandle }).__abiogenesisWallpaper = debugHandle;
 
@@ -394,7 +432,8 @@ function getWorldSize(): { width: number; height: number } {
   };
 }
 
-function readConfig(params: URLSearchParams): WallpaperConfig {
+/** URL parameters first, then what the lab pane remembered, then the defaults. */
+function readConfig(params: URLSearchParams, prefs: LabPreferences): WallpaperConfig {
   const speed = parseNumber(params.get("speed"), Number.NaN, 0.25, 25);
   return {
     fps: parseNumber(params.get("fps"), DEFAULT_FPS, 1, 60),
@@ -402,7 +441,11 @@ function readConfig(params: URLSearchParams): WallpaperConfig {
     speed: Number.isFinite(speed) ? speed : null,
     seedCells: Math.floor(parseNumber(params.get("seedCells"), DEFAULT_SEED_CELLS, 0, 250)),
     worker: parseBoolean(params.get("worker"), true),
-    daylight: parseDaylight(params.get("daylight"))
+    daylight: params.has("daylight") ? parseDaylight(params.get("daylight")) : prefs.daylight ?? "clock",
+    environment: params.has("environment")
+      ? (params.get("environment") ?? "").trim().toLowerCase() === "classic" ? "classic" : "terrarium"
+      : prefs.environment ?? "terrarium",
+    fresh: parseBoolean(params.get("fresh"), false)
   };
 }
 

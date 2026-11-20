@@ -62,8 +62,11 @@ if (!flag("--no-thumbnail")) {
 
 const zipPath = join(outDir, "abyss-lively.zip");
 const files = ["index.html", "LivelyInfo.json", "LivelyProperties.json", ...(existsSync(join(outDir, "thumbnail.png")) ? ["thumbnail.png"] : [])];
-// bsdtar (bundled with Windows 10+) writes zip archives with -a.
-const zip = spawnSync("tar", ["-a", "-c", "-f", zipPath, ...files], { cwd: outDir, stdio: "inherit" });
+// bsdtar (bundled with Windows 10+) writes zip archives with -a. Call it by its full
+// path on Windows: from Git Bash, the GNU tar on PATH reads "C:" as a remote host.
+const windowsTar = process.platform === "win32" ? join(process.env.SystemRoot ?? "C:\Windows", "System32", "tar.exe") : "";
+const tarExe = windowsTar && existsSync(windowsTar) ? windowsTar : "tar";
+const zip = spawnSync(tarExe, ["-a", "-c", "-f", zipPath, ...files], { cwd: outDir, stdio: "inherit" });
 if (zip.status !== 0) console.warn("pack-lively: could not create the zip; use the dist-lively folder directly.");
 
 console.log(`\nLively package ready:`);

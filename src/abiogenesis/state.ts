@@ -4,7 +4,19 @@ export type FoodEmitterKind = "mainVent" | "sidePore" | "baseCrack" | "diffuseSe
 export type BottomSeepKind = "crackSeep" | "diffuseSeepBand" | "microSeep";
 export type UpgradeType = "movement" | "rhythmicBeating" | "carnivorous" | "cellWall" | "lyticBreach" | "parasitism";
 export type MovementPulseMode = "synchronous" | "pattern";
-export type CellFeatureKind = "movement" | "carnivorous" | "rhythmicBeating" | "parasitism";
+export type CellFeatureKind =
+  | "movement"
+  | "carnivorous"
+  | "rhythmicBeating"
+  | "parasitism"
+  | "holdfast"
+  | "burrower"
+  | "pathway"
+  | "detox"
+  | "controller"
+  | "chemolith"
+  | "photo"
+  | "osmotroph";
 export type SpeciesId = string;
 export type HabitatZoneKind = "ventCore" | "plumeEdge" | "basin" | "shelter" | "channel" | "eddy" | "openWater";
 export type EnvironmentVariantId =
@@ -14,7 +26,8 @@ export type EnvironmentVariantId =
   | "basinVentMap"
   | "ecologyVentMap"
   | "cavernVentMap"
-  | "strataVentMap";
+  | "strataVentMap"
+  | "terrarium";
 
 export type HabitatZone = {
   id: string;
@@ -53,6 +66,13 @@ export type TraitVector = {
   hasRhythmicBeating?: number;
   movementForce?: number;
   movementInterval?: number;
+  /** Evolution v3: feeding pathways (0..1), terrain abilities and behaviour (0/1). */
+  chemolith?: number;
+  photo?: number;
+  osmotroph?: number;
+  holdfast?: number;
+  burrower?: number;
+  hasController?: number;
 };
 
 export type SpeciesRelationships = {
@@ -91,6 +111,40 @@ export type SpeciesRecord = {
     avgComplexity: number;
   };
   relationships: SpeciesRelationships;
+  /** Evolution v4 taxonomy (terrain worlds): genus, way of life and two-part name. */
+  genusId?: string;
+  family?: string;
+  latinName?: string;
+  /** Founded by this innovation; becomes its own genus if its lineage takes hold. */
+  pendingInnovation?: string;
+};
+
+/** Evolution v4: population per species over time, for the lab's lineage chart (src/abiogenesis/lineage.ts). */
+export type LineageHistory = {
+  /** Ticks between samples (doubles each time the history is thinned). */
+  every: number;
+  /** Sample ticks, oldest first. */
+  ticks: number[];
+  /** Species ids the samples point into. */
+  ids: string[];
+  /** Per sample: flat [index into ids, cells, ...] pairs. */
+  samples: number[][];
+};
+
+/** Evolution v4: a clade founded by an innovation. */
+export type GenusRecord = {
+  id: string;
+  /** Latin genus name, e.g. "Heliomonas". */
+  name: string;
+  /** Way of life (taxonomyV4 FamilyKey). */
+  family: string;
+  founderSpeciesId: SpeciesId;
+  parentGenusId?: string;
+  /** What founded it: "founder", an innovation kind, or "way" (a change in how it feeds). */
+  innovation: string;
+  createdAtTimeYears: number;
+  /** Genera that reached the same way of life independently (at founding). */
+  convergentWith?: string[];
 };
 
 export type TankHistoryEvent = {
@@ -243,6 +297,57 @@ export type AbiogenesisSettings = {
   speciesExtinctionGraceTicks: number;
   speciesStatsUpdateInterval: number;
   maxHistoryEvents: number;
+  /** Terrain worlds: strength of the push between overlapping cells (0 = cells may stack). Missing = 0.22. */
+  cellSpacingStrength?: number;
+  /**
+   * Ecology update: fraction of a drifting food particle's (or cloud's) energy that dissolves
+   * into the water as organic carbon (C) per tick. Food is then rich near its sources and thin
+   * far from them, and the dissolved part feeds osmotrophs. Missing = FOOD_DISSOLVE_RATE in terrain worlds, 0 in classic.
+   */
+  foodDissolveRate?: number;
+  /** Ecology update: attempts per tick by a weakly engulfing grazer to swallow a much smaller cell (SCAVENGE). 0 = off. Missing = SCAVENGE.attemptRate. */
+  scavengeRate?: number;
+  /** Ecology update: a new feeding pathway starts tuned to the local water temperature. Missing = true. */
+  localPathwayTuning?: boolean;
+  /** Ecology update: specialist advantage, efficiency a feeding pathway loses per unit of the cell's other pathways (DEFAULT_SPECIALIZATION). 0 = no trade-off. */
+  specialization?: number;
+  /**
+   * Ecology update: food supply from vents, emitters and seeps (particles, clouds and haze),
+   * separate from their chemistry (heat, reductant) and flow, which `ventOutput` drives.
+   * Below 1, chemistry has to carry more of the food web. Missing = 1.
+   */
+  foodSupply?: number;
+  /** Mat and stromatolite growth, times the normal rate (1 = as before). */
+  matGrowth?: number;
+  /**
+   * Evolution v4 (docs/EVOLUTION_V4_PLAN.md). Each is on by default in terrain worlds and off
+   * in classic; 0 turns it off. All v4 random draws come from state.evolution's own stream.
+   * Gene duplication: share of new chemistry pathways (chemosynthesis, light, dissolved carbon)
+   * that arise as a silent copy of the cell's strongest pathway instead of a weak working one.
+   */
+  geneDuplication?: number;
+  /** Evolution v4: chance per division that a dormant pathway switches on. */
+  dormantWakeRate?: number;
+  /** Evolution v4: chance per division that a working pathway goes silent (cells with two or more). */
+  geneSilenceRate?: number;
+  /** Evolution v4: sd of the per-division change in a lineage's own mutation size (log scale). */
+  stepSizeEvolution?: number;
+  /** Evolution v4: chance per division that a cell with two or more working pathways gains a weak regulator. */
+  switchingJumpRate?: number;
+  /** Evolution v4 taxonomy: ranks (family, genus), a following species prototype and two-part names. 0 = off. */
+  taxonomyRanks?: number;
+  /** Evolution v4: stromatolites record which species laid down each layer (drawn as colour bands). 0 = off. */
+  matBands?: number;
+  /** Evolution v4 viruses: infection chance per tick per unit of matched virus density. 0 = off. */
+  virusInfectivity?: number;
+  /** Evolution v4 viruses: chance per tick that a new strain arises on the commonest receptor. */
+  virusOriginRate?: number;
+  /** Evolution v4 viruses: ticks from infection to burst. */
+  virusLatentTicks?: number;
+  /** Evolution v4 plasmids: chance per division that a working chemistry pathway is copied onto a plasmid. 0 = off. */
+  plasmidJumpRate?: number;
+  /** Evolution v4 plasmids: transfers per tick per unit of a plasmid's transfer trait (to a touching cell). */
+  plasmidSpread?: number;
   /** WP-30 environment fields (T, R, O, C). Missing = enabled. */
   environmentFieldsEnabled?: boolean;
 };
@@ -486,6 +591,7 @@ export type GeneKind =
   | "resistance"
   | "adhesion"
   | "detox"
+  | "burrow"
   | "controller";
 
 export type Gene = {
@@ -535,7 +641,18 @@ export type ForcingState = {
 export type HabitatState = {
   /** Mat / stromatolite height (px) per 8-px floor bin. */
   matHeight: number[];
+  /**
+   * Evolution v4 banded stromatolites (terrain worlds, setting `matBands`): per bin, the layers
+   * from the bottom up, each laid down by one species. Their thicknesses plus `pending` add up
+   * to `matHeight`.
+   */
+  bands?: MatBand[][];
+  /** Per bin: growth by a new builder that is not yet thick enough to be its own band. */
+  pending?: (MatBand | null)[];
 };
+
+/** One stromatolite layer: who built it, their colour then (0xRRGGBB, -1 = unrecorded) and how thick (px). */
+export type MatBand = { species: string; rgb: number; thickness: number };
 
 /** WP-46: an engulfed cell kept alive as an organelle. */
 export type Symbiont = {
@@ -574,36 +691,142 @@ export type Protocell = {
   membrane: number[];
   morphology: ProtocellMorphology;
   features: CellFeatures;
-  /** Heritable genome (WP-40). Older saves lack it; it is rebuilt from the phenotype on load. */
-  genome?: Genome;
-  /** Per-tick upkeep added by the genome beyond the founder baseline (computed at expression). */
+  // Evolution v3 (bio/heredity.ts): the traits on this record are the heredity.
+  // Daughters copy them with small mutations; derived fields are recomputed by deriveTraits.
+  /** Per-tick upkeep of the cell's abilities beyond the founder baseline (derived). */
   geneUpkeep?: number;
-  /** Size scaling of base metabolism, (baseSize / founder size) ^ exponent (computed at expression). */
+  /** Size scaling of base metabolism, (baseSize / founder size) ^ exponent (derived). */
   sizeCostFactor?: number;
-  /** WP-43: 16-bit surface identity, from the receptor gene. */
+  /** WP-43: 16-bit surface identity (heritable; drifts a bit at a time). */
   receptor?: number;
-  /** WP-43: 16-bit parasite attachment key, from the strongest parasite gene. */
+  /** WP-43: 16-bit parasite attachment key (heritable). */
   parasiteKey?: number;
-  /** WP-41: controller weights (shared with the controller gene), when the genome has one. */
+  /** WP-41: behaviour network weights (heritable; a rare jump, then nudged). */
   controller?: number[];
   /** WP-41: controller hidden state then outputs (persists so saves resume exactly). */
   ctl?: number[];
-  /** WP-45: stickiness to kin and to surfaces (from adhesion genes). */
+  /** WP-45: stickiness to kin and to surfaces (heritable). */
   adhesionKin?: number;
   adhesionSurface?: number;
+  /** Digging ability 0..1 (heritable): how deep into soft sediment the cell can go. */
+  burrow?: number;
   /** WP-45: members of one colony share this id; absent for free-living cells. */
   colonyId?: number;
   /** WP-45: number of members in this cell's colony (refreshed each tick). */
   colonySize?: number;
-  /** WP-42: best enzyme efficiency per pathway (graze, chemolith, photo, engulf, osmotroph). */
+  /** Heritable efficiency of each feeding pathway (graze, chemolith, photo, engulf, osmotroph). */
+  pathways?: number[];
+  /** Effective efficiency per pathway: own pathways plus endosymbionts (derived; what metabolism reads). */
   enzymes?: number[];
-  /** WP-42: thermal optimum per pathway. */
+  /** WP-42: thermal optimum per pathway (heritable). */
   enzymeTemp?: number[];
+  /** Heritable oxygen detoxification; tolerance = 0.15 + detox. */
+  detox?: number;
+  /** Heritable mutation-rate multiplier (0.2..4): evolvability evolves. */
+  mutator?: number;
+  /** Evolution v4: silent (dormant) strength per pathway; 0 = none. Costs nothing, does nothing. */
+  dormant?: number[];
+  /** Evolution v4: thermal optimum of each dormant pathway. */
+  dormantTemp?: number[];
+  /** Evolution v4: heritable multiplier on small-step sizes (0.25..3). */
+  stepScale?: number;
+  /**
+   * Evolution v4, switching on demand: heritable regulator strength (0..1). A cell with two or
+   * more working pathways turns up whichever pays best where it is and turns the others down.
+   */
+  switching?: number;
+  /**
+   * Evolution v4 plasmid (heritable, and copied to touching cells): the pathway it carries (index),
+   * its strength (the cell works that pathway at least this well) and how readily it spreads.
+   */
+  plasmidPathway?: number;
+  plasmidStrength?: number;
+  plasmidTransfer?: number;
+  /** Runtime (inherited as the parent's state, not mutated): expression of each pathway (0.1..1). */
+  expression?: number[];
+  /** Runtime: grazing income since the last regulation step, and its running rate per unit grazing. */
+  grazeAccum?: number;
+  grazeRate?: number;
+  /** Evolution v4 viruses (runtime): the infecting strain's id and ticks left until the cell bursts. */
+  virusStrain?: number;
+  virusTimer?: number;
+  /** Heritable cost efficiency of the predator habit (0.3..1), used when engulfing makes the cell a predator. */
+  predatorCost?: number;
   /** WP-42: O concentration tolerated without harm. */
   oxygenTolerance?: number;
   /** WP-46: endosymbionts kept alive inside the cell; inherited by both daughters. */
   symbionts?: Symbiont[];
 };
+
+/**
+ * The same cell as one object with every field present, in one fixed order.
+ *
+ * V8 gives objects that gained their keys in a different order (or have
+ * different optional keys) different hidden classes. Cells used to come in 7+
+ * shapes, which made every property read in the per-cell loop megamorphic.
+ * Missing optional fields become `undefined`, which reads the same as a missing
+ * key and is dropped by JSON.stringify, so saves are unchanged. Never `delete` a
+ * cell field: assign `undefined` instead.
+ */
+export function shapeProtocell(c: Protocell): Protocell {
+  return {
+    id: c.id,
+    x: c.x,
+    y: c.y,
+    vx: c.vx,
+    vy: c.vy,
+    orientation: c.orientation,
+    angularVelocity: c.angularVelocity,
+    size: c.size,
+    baseSize: c.baseSize,
+    buoyancy: c.buoyancy,
+    energy: c.energy,
+    maxEnergy: c.maxEnergy,
+    energyUnitsConsumed: c.energyUnitsConsumed,
+    foodCount: c.foodCount,
+    foodEatenSinceDivision: c.foodEatenSinceDivision,
+    generation: c.generation,
+    lineageId: c.lineageId,
+    speciesId: c.speciesId,
+    colorGenome: c.colorGenome,
+    parasiteLevel: c.parasiteLevel,
+    parasiteResistance: c.parasiteResistance,
+    membrane: c.membrane,
+    morphology: c.morphology,
+    features: c.features,
+    geneUpkeep: c.geneUpkeep,
+    sizeCostFactor: c.sizeCostFactor,
+    receptor: c.receptor,
+    parasiteKey: c.parasiteKey,
+    controller: c.controller,
+    ctl: c.ctl,
+    adhesionKin: c.adhesionKin,
+    adhesionSurface: c.adhesionSurface,
+    burrow: c.burrow,
+    colonyId: c.colonyId,
+    colonySize: c.colonySize,
+    pathways: c.pathways,
+    enzymes: c.enzymes,
+    enzymeTemp: c.enzymeTemp,
+    detox: c.detox,
+    mutator: c.mutator,
+    dormant: c.dormant,
+    dormantTemp: c.dormantTemp,
+    stepScale: c.stepScale,
+    predatorCost: c.predatorCost,
+    oxygenTolerance: c.oxygenTolerance,
+    symbionts: c.symbionts,
+    switching: c.switching,
+    expression: c.expression,
+    grazeAccum: c.grazeAccum,
+    grazeRate: c.grazeRate,
+    virusStrain: c.virusStrain,
+    virusTimer: c.virusTimer,
+    plasmidPathway: c.plasmidPathway,
+    plasmidStrength: c.plasmidStrength,
+    plasmidTransfer: c.plasmidTransfer
+  };
+}
 
 export type UpgradeParticle = {
   id: number;
@@ -626,7 +849,7 @@ export type UpgradeParticle = {
  * - predation: eaten by a carnivore
  * - driftedOff: carried past the left, right or top edge of the world
  */
-export type ProtocellDeathCause = "starvation" | "movementCost" | "predatorExhaustion" | "predation" | "driftedOff" | "oxygen" | "symbiosis";
+export type ProtocellDeathCause = "starvation" | "movementCost" | "predatorExhaustion" | "predation" | "driftedOff" | "oxygen" | "symbiosis" | "virus";
 
 export type AbiogenesisCounters = {
   nextProtocellId: number;
@@ -635,6 +858,7 @@ export type AbiogenesisCounters = {
   nextFoodCloudId: number;
   nextUpgradeParticleId: number;
   nextSpeciesIndex: number;
+  nextGenusIndex?: number;
   nextHistoryEventId: number;
   births: number;
   deaths: number;
@@ -679,6 +903,8 @@ export type AbiogenesisState = {
   habitat?: HabitatState;
   /** WP-32: environmental forcing state. */
   forcing?: ForcingState;
+  /** Evolution v4: own random stream for every v4 draw (docs/EVOLUTION_V4_PLAN.md). */
+  evolution?: { rng: number };
   /** WP-45: next colony id. */
   nextColonyId?: number;
   /** WP-48: detected milestones and eras. */
@@ -696,6 +922,14 @@ export type AbiogenesisState = {
   upgradeParticles: UpgradeParticle[];
   habitatZones: HabitatZone[];
   species: Record<SpeciesId, SpeciesRecord>;
+  /** Evolution v4: genera by id (terrain worlds). */
+  genera?: Record<string, GenusRecord>;
+  /** Evolution v4: lineage history for the lab's chart (terrain worlds). */
+  lineage?: LineageHistory;
+  /** Evolution v4: virus strains and their density fields (terrain worlds). */
+  viruses?: import("./bio/virus").VirusState;
+  /** Evolution v4: plasmid transfers so far. */
+  plasmidTransfers?: number;
   historyEvents: TankHistoryEvent[];
   dominantSpeciesId?: SpeciesId;
   /** WP-30 environment fields, written by getStateSnapshot(). Old saves omit it and load fresh fields. */
@@ -725,6 +959,8 @@ export type AbiogenesisRenderSnapshot = {
   events?: Float32Array;
   /** WP-48: latest milestones for captions (newest last). */
   milestones?: MilestoneRecord[];
+  /** Evolution v4: lineage history (in-process lab pane). */
+  lineage?: LineageHistory;
   dominantSpeciesId?: SpeciesId;
   /** WP-30 live environment fields (shared typed arrays; read-only for renderers). */
   envFields?: import("./env/types").EnvironmentFieldsView;
@@ -765,4 +1001,7 @@ export type AbiogenesisCommand =
   | { type: "setPaused"; value: boolean }
   | { type: "setSimulationSpeed"; value: number }
   | { type: "setDayNightMode"; value: "sim" | "clock" | "off" }
-  | { type: "setWorldSize"; width: number; height: number };
+  | { type: "setWorldSize"; width: number; height: number }
+  | { type: "setPopulationSoftCap"; value: number }
+  /** Change one whitelisted setting while the world runs (see abiogenesis/liveSettings.ts). */
+  | { type: "setSetting"; key: string; value: number };

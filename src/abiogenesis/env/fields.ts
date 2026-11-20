@@ -15,7 +15,8 @@
 //   about 2 at the feet of floor seeps in a 1,000-tick classic run).
 //   "Mass" means concentration x grid cells (one cell ~ 10.8 x 10.4 px in the
 //   classic 1280 x 720 world); deposit/uptake amounts use that unit.
-//   Light L is analytic: surfaceLight * dayFactor * exp(-k * y / H).
+//   Light L is analytic: surfaceLight * dayFactor * exp(-k * y / H). Worlds with
+//   solid terrain shade it under rock and add a faint thermal glow at smoker mouths.
 //
 // Cadence: sim.ts calls step() every tick right after the flow field step; the
 // fields update every `updateInterval` ticks (default 2) with the accumulated
@@ -57,7 +58,15 @@
 //   and the main random stream are untouched. Pure float math: the same seed and
 //   ticks give bit-identical fields.
 
-import { CLASSIC_VENTS, classicFloorY } from "../../world/classicGeometry";
+import { classicFloorY } from "../../world/classicGeometry";
+import {
+  geometryTerrain,
+  geometryVentChemistry,
+  geometryVentMouthY,
+  geometryVentSpecs,
+  isTerrarium,
+  type Terrain
+} from "../../world/worldGeometry";
 import type { AbiogenesisSettings, AbiogenesisState, BottomSeepEmitter, FlowField, Vent } from "../state";
 import type {
   EnvFieldBudget,
@@ -74,6 +83,8 @@ export const ENV_R: EnvFieldId = 1;
 export const ENV_O: EnvFieldId = 2;
 export const ENV_C: EnvFieldId = 3;
 export const ENV_FIELD_KEYS = ["T", "R", "O", "C"] as const;
+/** Light at a fully active smoker mouth, in surface-light units (enough to live on, slowly). */
+const VENT_GLOW_LIGHT = 0.08;
 const FIELD_COUNT = 4;
 
 export const DEFAULT_ENVIRONMENT_FIELD_PARAMS: Readonly<EnvironmentFieldParams> = Object.freeze({
@@ -152,6 +163,11 @@ export class EnvironmentFields implements EnvironmentFieldsView {
   budgets: EnvFieldBudget[] = [emptyBudget(), emptyBudget(), emptyBudget(), emptyBudget()];
 
   private variant = "";
+  /** Solid terrain (terrarium), or null: the rock mask, shade and vent glow come from it. */
+  private terrain: Terrain | null = null;
+  /** Thermal glow sources: x, y, power per glowing vent (static geometry, so resumes stay exact). */
+  private glow = new Float64Array(0);
+  private glowRadiusSq = 1;
   /** Post-diffusion copy of each field, the advection source. */
   private scratches: Float32Array[] = [];
   /** Advection targets per field (float64, one extra slot = outflow sink). */
@@ -218,11 +234,20 @@ export class EnvironmentFields implements EnvironmentFieldsView {
   private buildRockMask(): void {
     const { width, height, solid, lift } = this;
     const classic = this.variant === "classic";
+    const terrain = geometryTerrain(this.variant, this.worldWidth, this.worldHeight);
+    this.terrain = terrain;
+    this.buildGlow();
     for (let i = 0; i < width; i += 1) {
       const floorY = classic ? classicFloorY(i * this.cellWidth, this.worldWidth, this.worldHeight) : Number.POSITIVE_INFINITY;
       for (let j = 0; j < height; j += 1) {
         // The top row is always water so the column can exchange with the ocean.
-        solid[j * width + i] = j > 0 && j * this.cellHeight - floorY > this.cellHeight * 0.5 ? 1 : 0;
+        // Sediment is porous: its nodes hold porewater (no current reaches them, so solute only diffuses).
+        if (terrain) {
+          const x = i * this.cellWidth;
+          const y = j * this.cellHeight;
+          solid[j * width + i] = j > 0 && terrain.distance(x, y) < 0 && !terrain.inSediment(x, y) ? 1 : 0;
+        }
+        else solid[j * width + i] = j > 0 && j * this.cellHeight - floorY > this.cellHeight * 0.5 ? 1 : 0;
       }
       let lastWater = -1;
       for (let j = 0; j < height; j += 1) {
@@ -243,6 +268,21 @@ export class EnvironmentFields implements EnvironmentFieldsView {
         links[index] = link;
       }
     }
+  }
+
+  /** Smoker mouths glow faintly (thermal radiation): a second, tiny light source in the dark. */
+  private buildGlow(): void {
+    const sources: number[] = [];
+    if (this.terrain) {
+      geometryVentSpecs(this.variant).forEach((spec, index) => {
+        const power = geometryVentChemistry(this.variant, index).glow * spec.activity * VENT_GLOW_LIGHT;
+        if (!(power > 0)) return;
+        sources.push((spec.x + spec.lean) * this.worldWidth, geometryVentMouthY(this.variant, spec, this.worldWidth, this.worldHeight), power);
+      });
+    }
+    this.glow = Float64Array.from(sources);
+    const radius = 0.035 * this.worldWidth;
+    this.glowRadiusSq = Math.max(1, 2 * radius * radius);
   }
 
   /** Moves anything left in newly solid nodes out through the boundary budget. */
@@ -441,17 +481,21 @@ export class EnvironmentFields implements EnvironmentFieldsView {
   }
   private applySources(state: AbiogenesisState, settings: AbiogenesisSettings, dt: number): void {
     const p = this.params;
-    const classic = settings.environmentVariant === "classic";
+    const variant = settings.environmentVariant;
+    const fromGeometry = variant === "classic" || isTerrarium(variant);
+    const specs = geometryVentSpecs(variant);
     const ventOutput = Math.max(0, settings.ventOutput);
     for (const vent of state.vents) {
       const activity = effectiveVentActivity(vent) * ventOutput;
       if (!(activity > 0)) continue;
-      const lean = classic ? (CLASSIC_VENTS[vent.id - 1]?.lean ?? 0) : 0;
+      const lean = fromGeometry ? (specs[vent.id - 1]?.lean ?? 0) : 0;
       const x = vent.x + lean * this.worldWidth;
       // Emit just above the mouth so the jet carries it away instead of the chimney top.
       const y = vent.y - this.cellHeight * 0.5;
-      this.emit(ENV_T, x, y, p.ventHeatRate * activity * dt);
-      this.emit(ENV_R, x, y, p.ventReductantRate * activity * dt);
+      // Black smokers are hot; alkaline towers are warm and hydrogen-rich.
+      const chemistry = geometryVentChemistry(variant, vent.id - 1);
+      this.emit(ENV_T, x, y, p.ventHeatRate * chemistry.heat * activity * dt);
+      this.emit(ENV_R, x, y, p.ventReductantRate * chemistry.reductant * activity * dt);
     }
     if (settings.bottomSeepsEnabled && settings.bottomSeepOutput > 0) {
       const ticks = state.elapsedTicks;
@@ -459,17 +503,21 @@ export class EnvironmentFields implements EnvironmentFieldsView {
       for (const seep of state.bottomSeeps) {
         const strength = seep.output * seepActivity(seep, ticks) * outputScale * dt;
         if (!(strength > 0)) continue;
-        const heat = p.seepHeatRate * strength;
+        // Cold seeps (methane) leak reductant without heat.
+        const heat = seep.id.startsWith("cold") ? 0 : p.seepHeatRate * strength;
         const reductant = p.seepReductantRate * strength;
+        // Seeps rise through the sediment: they feed its porewater first, and the water above by diffusion.
+        const terrain = this.terrain;
         if (seep.x2 === undefined || seep.y2 === undefined) {
-          this.emit(ENV_T, seep.x, seep.y, heat);
-          this.emit(ENV_R, seep.x, seep.y, reductant);
+          const y = seep.y + (terrain ? terrain.sedimentDepth(seep.x) * 0.6 : 0);
+          this.emit(ENV_T, seep.x, y, heat);
+          this.emit(ENV_R, seep.x, y, reductant);
         } else {
           // Crack and band seeps leak along their whole segment.
           for (let s = 0; s < 3; s += 1) {
             const t = (s + 0.5) / 3;
             const x = seep.x + (seep.x2 - seep.x) * t;
-            const y = seep.y + (seep.y2 - seep.y) * t;
+            const y = seep.y + (seep.y2 - seep.y) * t + (terrain ? terrain.sedimentDepth(x) * 0.6 : 0);
             this.emit(ENV_T, x, y, heat / 3);
             this.emit(ENV_R, x, y, reductant / 3);
           }
@@ -671,10 +719,21 @@ export class EnvironmentFields implements EnvironmentFieldsView {
   }
 
   /** Light at world (x, y), 0..1. */
-  light(_x: number, y: number): number {
+  light(x: number, y: number): number {
     const p = this.params;
     const depth = clamp(y / this.worldHeight, 0, 1);
-    return p.surfaceLight * p.dayFactor * Math.exp(-p.lightAttenuation * depth);
+    const sun = p.surfaceLight * p.dayFactor * Math.exp(-p.lightAttenuation * depth);
+    const terrain = this.terrain;
+    if (!terrain) return sun;
+    // Rock shades the water under it; smoker mouths add a dim glow that never sets.
+    let light = sun * terrain.sky(x, y);
+    const glow = this.glow;
+    for (let o = 0; o < glow.length; o += 3) {
+      const dx = x - glow[o];
+      const dy = y - glow[o + 1];
+      light += glow[o + 2] * Math.exp(-(dx * dx + dy * dy) / this.glowRadiusSq);
+    }
+    return light;
   }
 
   /** Total stock (mass units) of a field over all water nodes. */

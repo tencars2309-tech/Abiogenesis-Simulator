@@ -5,10 +5,12 @@ import { FrameGraph, type FrameGraphOptions } from "./frameGraph";
 import { createFrameInputs, fromLegacySnapshot, type FrameInputs } from "./frameInputs";
 import { BackgroundLayer } from "./layers/background";
 import { CellsLayer } from "./layers/cells";
+import { LensLayer } from "./layers/lens";
 import { ChemistryLayer } from "./layers/chemistry";
 import { MomentsLayer } from "./layers/moments";
 import { ParticlesLayer } from "./layers/particles";
 import { PostLayer } from "./layers/post";
+import { SeepsLayer } from "./layers/seeps";
 import { StructuresLayer } from "./layers/structures";
 
 const SAMPLE_WINDOW = 600;
@@ -34,6 +36,8 @@ class RollingSamples {
 
 export type GlRendererStats = ReturnType<GlRenderer["stats"]>;
 
+export type RenderInfo = { tier: string; width: number; height: number; lensLocal: number; lensDrawn: number };
+
 export class GlRenderer {
   readonly graph: FrameGraph;
   private readonly frame: FrameInputs = createFrameInputs();
@@ -43,16 +47,21 @@ export class GlRenderer {
   private readonly submitMs = new RollingSamples(SAMPLE_WINDOW);
   private readonly intervalMs = new RollingSamples(SAMPLE_WINDOW);
   private lostSince = 0;
+  private readonly cells: CellsLayer;
 
   constructor(canvas: HTMLCanvasElement, options: FrameGraphOptions) {
     this.graph = new FrameGraph(canvas, options);
     this.graph.addLayer(new BackgroundLayer());
     this.graph.addLayer(new ChemistryLayer());
     this.graph.addLayer(new StructuresLayer());
-    this.graph.addLayer(new ParticlesLayer());
+    this.graph.addLayer(new SeepsLayer()); // draws in the "structures" pass, over the terrain
+    const particles = new ParticlesLayer();
+    this.graph.addLayer(particles);
     this.graph.addLayer(new MomentsLayer()); // WP-56: draws in the "particles" pass, after food and before cells
-    this.graph.addLayer(new CellsLayer());
+    this.cells = new CellsLayer();
+    this.graph.addLayer(this.cells);
     this.graph.addLayer(new PostLayer());
+    this.graph.addLayer(new LensLayer(particles, this.cells)); // magnifier, last
   }
 
   /** Render a snapshot. Returns false while the context is lost. */
@@ -81,6 +90,17 @@ export class GlRenderer {
     return this.lostSince === 0 ? 0 : now - this.lostSince;
   }
 
+  /** Cheap readout for the lab pane: tier, drawing-buffer size, cells under the magnifier. */
+  info(): RenderInfo {
+    return {
+      tier: this.cells.tierName,
+      width: this.graph.deviceWidth,
+      height: this.graph.deviceHeight,
+      lensLocal: this.cells.lensLocal,
+      lensDrawn: this.cells.lensDrawn
+    };
+  }
+
   resize(): void {
     this.graph.markSizeDirty();
   }
@@ -98,6 +118,10 @@ export class GlRenderer {
       frames: this.graph.stats.frames,
       contextLosses: this.graph.stats.contextLosses,
       cells: this.frame.cellCount,
+      /** Population tier the cells are drawn in ("detailed" | "simple" | "dense"). */
+      cellTier: this.cells.tierName,
+      /** Cells under the magnifier and how many of them it draws (0 while it is off). */
+      lens: { local: this.cells.lensLocal, drawn: this.cells.lensDrawn },
       food: this.frame.foodCount,
       /** Main thread: legacy snapshot -> FrameInputs. */
       frameInputBuildMs: this.buildMs.summary(),

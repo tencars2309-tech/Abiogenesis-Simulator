@@ -1,7 +1,7 @@
 // Structures (WP-51) and far parallax silhouettes (WP-50).
 //
-// Everything here is triangulated from src/world/classicGeometry.ts (never from
-// images) and rebuilt once per world size (invariant 2):
+// Everything here comes from the world geometry (src/world, never from images) and is
+// rebuilt once per world size (invariant 2):
 //   "farSilhouettes"  two depths of distant ridges with chimney silhouettes on
 //                     them, fogged toward the water colour (darker than the water
 //                     so they read, with a faint fog-lit top edge), drifting
@@ -16,6 +16,16 @@
 //                     pulsing with vent activity, and finally a heat-shimmer
 //                     refraction of the scene just above the active mouths.
 //
+// Worlds with solid terrain (terrarium) draw the terrain instead of the seabed mesh:
+// one quad shaded from the terrain's signed distance field plus the baked maps of
+// terrainMaps.ts. It reads as four materials (pillow basalt, a sulfide mound stained
+// rust and ochre, pale carbonate, and a laminated silt layer exactly sedimentDepth(x)
+// thick), lit from above where the sky map allows and by the smokers' baked light,
+// with caustics on lit tops, contact shadow in corners and glowing seams near vents
+// and seeps. Smoker chimneys are dark banded sulfide with an ember mouth; alkaline
+// towers are pale carbonate with a cool haze. Seeps and emitters are in seeps.ts,
+// smoke in chemistry.ts.
+//
 // WP-31 hooks (mats, stromatolites, pore occupancy) are live but fed zeros:
 //   - Mat heightmap: `updateMats()` reads `codec.find("habitat.mat")` (u8, any
 //     length, 255 = MATS.maxHeightPx) or `source.habitat.matHeight` (0-1 floats)
@@ -27,7 +37,16 @@
 //     (u8 per generatePoreSites index, 255 = full) or `source.habitat.poreOccupancy`;
 //     occupied pores glow teal instead of mineral amber.
 import type { EnvironmentVentSpec } from "../../variants/deepSeaVentVisuals/environment";
-import { CLASSIC_TERRAIN_FEATURES, CLASSIC_VENTS, chimneySurfacePoint, classicFloorY, floorPolyline, generatePoreSites } from "../../world/classicGeometry";
+import { MAT_MAX_BANDS } from "../../abiogenesis/env/habitat";
+import { CLASSIC_TERRAIN_FEATURES, classicFloorY, floorPolyline } from "../../world/classicGeometry";
+import {
+  geometryChimneyPoint,
+  geometryPoreSites,
+  geometryVentChemistry,
+  geometryVentSpecs,
+  isTerrarium,
+  type Terrain
+} from "../../world/worldGeometry";
 import type { FrameInputs } from "../frameInputs";
 import type { Pass, RenderContext, RenderLayer } from "../frameGraph";
 import {
@@ -45,7 +64,9 @@ import {
   type Program,
   type RenderTarget
 } from "../gl";
-import { FAR_FIELD, MATS, PORES, SEDIMENT, SHIMMER, STRUCTURES, VENTS, WATER } from "../tokens";
+import { terrainMapsFor } from "../terrainMaps";
+import { ALKALINE, CHIMNEYS, FAR_FIELD, MATS, PORES, SEDIMENT, SHIMMER, STRUCTURES, TERRAIN, VENTS, WATER } from "../tokens";
+import { readEnvLight, type EnvLight } from "./envSource";
 
 const CHIMNEY_SAMPLES = 18;
 const VERTEX_FLOATS = 10;
@@ -80,6 +101,37 @@ void main() {
   vExtra = aExtra;
   gl_Position = worldToClip(p);
 }`;
+
+// Glints and ember spill, shared by the seabed mesh and the terrain pass (both define vRest).
+const GLSL_GLINT = `
+// Tiny twinkling mineral glints on a jittered grid (p in reference px).
+float glint(vec2 p) {
+  vec2 cell = floor(p / uGlint.x);
+  float h = hash12(cell + 0.37);
+  if (h > uGlint.y) return 0.0;
+  vec2 c = (cell + 0.2 + 0.6 * vec2(hash12(cell + 11.1), hash12(cell + 23.7))) * uGlint.x;
+  vec2 d = (p - c) / max(0.3, 0.8 * uPx / uScale);
+  float tw = 0.5 + 0.5 * sin(uTime * (0.2 + h * 7.0) + h * 61.0);
+  tw *= tw;
+  return exp(-dot(d, d)) * tw * tw;
+}
+
+`;
+
+const GLSL_GLINT_SPILL = `${GLSL_GLINT}
+// Soft ember light from the vents spilling onto the floor and chimney feet.
+float emberSpill() {
+  float spill = 0.0;
+  for (int i = 0; i < ${MAX_SPILL}; i++) {
+    if (i >= uSpillCount) break;
+    vec4 sp = uSpill[i];
+    vec2 d = (vRest - sp.xy) / sp.z;
+    d.y *= 1.5;
+    spill += sp.w * exp(-dot(d, d));
+  }
+  return spill;
+}
+`;
 
 const SOLID_FS = `#version 300 es
 precision highp float;
@@ -119,6 +171,13 @@ uniform int uSpillCount;
 uniform float uSpillAlpha;
 uniform vec3 uGlint;
 uniform float uFarEdge;
+uniform float uFarDark;
+uniform vec3 uSmokerBody;
+uniform vec3 uSmokerBand;
+uniform vec3 uSmokerCrust;
+uniform vec3 uTowerBody;
+uniform vec3 uTowerShade;
+uniform vec2 uChimney;     // stain reach (reference px), throat reach (mouth half-widths)
 uniform sampler2D uMat;
 uniform float uMatMax;
 uniform float uMatSpan;
@@ -158,30 +217,7 @@ vec2 chimneyMask(float side, float u, float halfWidth, float heightPx, float ope
   return vec2(smoothstep(0.0, uPx, d), d);
 }
 
-// Tiny twinkling mineral glints on a jittered grid (p in reference px).
-float glint(vec2 p) {
-  vec2 cell = floor(p / uGlint.x);
-  float h = hash12(cell + 0.37);
-  if (h > uGlint.y) return 0.0;
-  vec2 c = (cell + 0.2 + 0.6 * vec2(hash12(cell + 11.1), hash12(cell + 23.7))) * uGlint.x;
-  vec2 d = (p - c) / max(0.3, 0.8 * uPx / uScale);
-  float tw = 0.5 + 0.5 * sin(uTime * (0.2 + h * 7.0) + h * 61.0);
-  tw *= tw;
-  return exp(-dot(d, d)) * tw * tw;
-}
-
-// Soft ember light from the vents spilling onto the floor and chimney feet.
-float emberSpill() {
-  float spill = 0.0;
-  for (int i = 0; i < ${MAX_SPILL}; i++) {
-    if (i >= uSpillCount) break;
-    vec4 sp = uSpill[i];
-    vec2 d = (vRest - sp.xy) / sp.z;
-    d.y *= 1.5;
-    spill += sp.w * exp(-dot(d, d));
-  }
-  return spill;
-}
+${GLSL_GLINT_SPILL}
 
 // Boulder relief (lit from above-left) and alcove hollows; returns a shade offset.
 float terrainRelief() {
@@ -231,6 +267,11 @@ void main() {
     if (cov <= 0.0) discard;
     vec3 w = water(vWorld.y / uWorld.y);
     float tone = 1.0 + 0.35 * (valueNoise(p / 40.0 + vExtra.w) - 0.5);
+    if (uFarDark < 0.999) {
+      // Worlds with solid terrain: only darken what is behind, so cave and trench shade survive.
+      outColor = vec4(vec3(0.0), cov * vExtra.z * tone * uFarDark);
+      return;
+    }
     vec3 c = w * (1.0 - vExtra.z * tone);
     c += w * uFarEdge * exp(-edge / (2.5 * s));
     outColor = vec4(c, cov);
@@ -286,19 +327,318 @@ void main() {
   float streak = valueNoise(vec2(p.x / 4.0, p.y / 30.0)) - 0.5;
   // Mineral banding: growth rings of the chimney, slightly warmer (iron sulfides).
   float rings = valueNoise(vec2(p.x / 25.0, p.y / 3.2)) - 0.5;
-  vec3 base = uMineral * (1.0 + uNoise * (n * 1.3 + streak * 0.5 + grain * 0.35 + rings * 0.6));
-  base *= 0.7 + 0.3 * sqrt(max(0.0, 1.0 - side * side));
-  float throat = exp(-u * vExtra.x / max(4.0 * s, halfWidth * 0.8));
-  base += uEmber * throat * uThroat;
+  // vExtra.z: 0 = dark sulfide smoker, 1 = pale carbonate tower (alkaline vent, no ember throat).
+  float pale = vExtra.z;
+  float round = sqrt(max(0.0, 1.0 - side * side));
+  // Smoker: dark sulfide wall with rust and ochre growth bands, heaviest on the young top.
+  float young = exp(-u * vExtra.x / (uChimney.x * s));
+  float bandN = valueNoise(vec2(p.x / 26.0 + 3.0, p.y / 7.0 + valueNoise(p / 13.0) * 2.2)) * 0.6 + valueNoise(p / 9.0 + 5.0) * 0.4;
+  vec3 smoker = mix(uSmokerBody, uSmokerBand, smoothstep(0.42, 0.68, bandN) * (0.12 + 0.88 * young));
+  smoker = mix(smoker, uSmokerCrust, smoothstep(0.58, 0.82, valueNoise(p / 4.6 + 8.0) * 0.7 + valueNoise(p / 2.2 + 2.0) * 0.3) * smoothstep(0.5, 0.72, bandN) * (0.08 + 0.92 * young));
+  // Tower: pale carbonate flowstone ribs, blue-grey in the flutes, pitted.
+  float rib = valueNoise(vec2(p.x / 3.4 + valueNoise(p / 24.0) * 1.5, p.y / 70.0));
+  vec3 tower = mix(uTowerShade, uTowerBody, smoothstep(0.2, 0.8, rib * 0.7 + 0.3 * valueNoise(vec2(p.x / 40.0, p.y / 6.0))));
+  tower *= 1.0 - 0.3 * smoothstep(0.58, 0.82, valueNoise(p / 4.4 + 17.0) * 0.7 + valueNoise(p / 2.1 + 3.0) * 0.3);
+  // Growth rings cut dark grooves into a smoker; flutes run down a tower.
+  float groove = smoothstep(0.3, 0.5, abs(rings)) * (1.0 - pale);
+  vec3 base = mix(smoker, tower, pale) * (1.0 + uNoise * (n * 1.1 + streak * 0.6 + grain * 0.4 + rings * 0.9)) * (1.0 - 0.45 * groove);
+  // A round column, lit softly from above-left.
+  base *= (0.28 + 0.72 * round) * (1.0 - 0.3 * side);
+  float throat = exp(-u * vExtra.x / max(4.0 * s, halfWidth * uChimney.y));
+  base += uEmber * throat * uThroat * (1.0 - pale) * (0.3 + 0.7 * round);
   base += uEmber * uSpillAlpha * 0.6 * emberSpill() * smoothstep(0.4, 1.0, u);
   base += vec3(0.6, 0.7, 0.75) * uGlint.z * 0.6 * glint(p + 17.0);
   float edgeDist = max(mask.y, 0.0);
   float rimMask = exp(-edgeDist / max(1.0, 1.5 * uPx)) + exp(-edgeDist / (6.0 * s)) * 0.25;
-  vec3 rimColor = mix(uRimWarm, uRimCool, smoothstep(0.0, 0.5, u));
+  vec3 rimColor = mix(mix(uRimWarm, uRimCool, pale), uRimCool, smoothstep(0.0, 0.5, u));
   float rimFade = mix(1.0, 0.4, smoothstep(0.0, 1.0, u));
   float lit = side < 0.0 ? 1.0 : uDarkSide;
   vec3 rim = rimColor * uChimneyRimAlpha * rimMask * rimFade * lit;
   outColor = vec4(base + rim, mask.x);
+}`;
+
+// Solid terrain (terrarium): the whole world rectangle, shaded from the terrain's
+// signed distance field (px, > 0 in water) so cliffs, ledges and undersides get
+// the same sediment look as the classic seabed, lit from above.
+const TERRAIN_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 aCorner;
+uniform vec2 uWorld;
+out vec2 vRest;
+${GLSL_WORLD_TO_CLIP}
+void main() {
+  vec2 p = (aCorner * 0.5 + 0.5) * uWorld;
+  vRest = p;
+  gl_Position = worldToClip(p);
+}`;
+
+const TERRAIN_FS = `#version 300 es
+precision highp float;
+in vec2 vRest;
+uniform vec2 uWorld;
+uniform float uPx;
+uniform float uScale;
+uniform float uTime;
+uniform vec3 uEmber;
+uniform vec3 uGlint;
+uniform sampler2D uMat;
+uniform float uMatMax;
+uniform float uMatSpan;
+uniform vec3 uMatColor;
+uniform vec3 uMatSheen;
+uniform float uMatAlpha;
+uniform sampler2D uMatBands;   // evolution v4: MAT_MAX_BANDS x bins, rgb = builder, a = layer top (share of height)
+uniform int uMatBandBins;      // 0 = no band record
+uniform float uMatBinWidth;
+uniform vec4 uMatBand;         // tint, shade, line darkness, line width (screen px)
+uniform sampler2D uSdf;
+uniform vec2 uSdfSize;
+uniform float uSdfCell;
+uniform sampler2D uLine;
+uniform float uFloorSpan;
+uniform sampler2D uMaterial;
+uniform sampler2D uLightMap;
+uniform vec3 uBasalt;
+uniform vec3 uBasaltDeep;
+uniform vec3 uSulfideDark;
+uniform vec3 uSulfideRust;
+uniform vec3 uSulfideOchre;
+uniform vec3 uSulfideYellow;
+uniform vec3 uCarbonate;
+uniform vec3 uCarbonateShade;
+uniform vec3 uSilt;
+uniform vec3 uSiltDeep;
+uniform vec2 uSiltLamina;  // contrast, thickness (reference px)
+uniform vec3 uPillow;      // size (reference px), relief, seam darkness
+uniform float uBand;
+uniform vec3 uAmbient;
+uniform vec3 uShade;       // ambient kept without sky, underside light, contact shadow
+uniform vec3 uSun;         // colour x strength x surface light
+uniform float uLightK;
+uniform float uWarm;
+uniform vec2 uCaustic;     // strength, scale
+uniform vec3 uFissureWarm;
+uniform vec3 uFissureCool;
+uniform vec2 uFissure;     // seam width, strength
+uniform float uRim;
+out vec4 outColor;
+${GLSL_NOISE}
+${GLSL_GLINT}
+float sd(vec2 w) {
+  return texture(uSdf, (w / uSdfCell + 0.5) / uSdfSize).r;
+}
+vec2 hash22(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.xx + p3.yz) * p3.zy);
+}
+// Pillow lobes (cellular): x = distance to the nearest seam (0 on it), y = lobe hash,
+// zw = position inside the lobe relative to its centre.
+vec4 pillows(vec2 q) {
+  vec2 i = floor(q);
+  vec2 f = q - i;
+  float f1 = 8.0;
+  float f2 = 8.0;
+  vec2 best = vec2(0.0);
+  vec2 bestCell = vec2(0.0);
+  for (int y = -1; y <= 1; y++) {
+    for (int x = -1; x <= 1; x++) {
+      vec2 g = vec2(float(x), float(y));
+      vec2 r = g + 0.12 + 0.76 * hash22(i + g) - f;
+      float d = dot(r, r);
+      if (d < f1) { f2 = f1; f1 = d; best = r; bestCell = i + g; }
+      else if (d < f2) { f2 = d; }
+    }
+  }
+  return vec4(sqrt(f2) - sqrt(f1), hash12(bestCell + 3.1), -best);
+}
+// Evolution v4 banded stromatolites: the layer at height share frac of bin bin (column height
+// colH px): its builder colour, and the distance in px up to that layer's top (1e3 for the surface).
+vec4 matBandAt(int bin, float frac, float colH) {
+  for (int k = 0; k < ${MAT_MAX_BANDS}; k++) {
+    vec4 tx = texelFetch(uMatBands, ivec2(k, bin), 0);
+    if (tx.a <= 0.0) break;
+    if (frac <= tx.a + 0.002) return vec4(tx.rgb, tx.a >= 0.999 ? 1e3 : (tx.a - frac) * colH);
+  }
+  return vec4(0.0, 0.0, 0.0, 1e3);
+}
+
+void main() {
+  float s = uScale;
+  vec2 p = vRest / s;
+  float d = sd(vRest);
+  // Mats rise at most uMatMax above the seabed; anything further into the water is empty.
+  if (d > uMatMax + 6.0 * s) discard;
+  vec2 e = vec2(uSdfCell, 0.0);
+  vec2 g = vec2(sd(vRest + e.xy) - sd(vRest - e.xy), sd(vRest + e.yx) - sd(vRest - e.yx));
+  vec2 nrm = normalize(g + vec2(0.0, -1e-4));
+  float up = clamp(-nrm.y, 0.0, 1.0);
+  float under = clamp(nrm.y, 0.0, 1.0);
+  float crust = d > -12.0 * s ? valueNoise(p / 7.0 + 3.7) * 0.65 + valueNoise(p / 2.6 + 1.3) * 0.35 : 0.4;
+  float rock = -d - (crust - 0.4) * 3.2 * s;
+  // Mats / stromatolites grow on the seabed proper (the height line), not on ledges.
+  float mat = texture(uMat, vec2(vRest.x / uMatSpan, 0.5)).r * uMatMax;
+  vec2 line = texture(uLine, vec2((vRest.x + 0.5) / uFloorSpan, 0.5)).rg * uWorld.y;
+  float floorY = line.r;
+  float matDepth = mat > 0.001 ? vRest.y - (floorY - mat) : -1000.0;
+  float below = max(rock, matDepth);
+  float coverage = smoothstep(0.0, uPx, below);
+  if (coverage <= 0.0) discard;
+
+  vec2 guv = (vRest / uSdfCell + 0.5) / uSdfSize;
+  vec4 mA = texture(uMaterial, guv);
+  vec4 mB = texture(uLightMap, guv);
+  float b = max(rock, 0.0) / s;
+  float band = exp(-b / uBand);
+  float grain = valueNoise(p / 3.2) - 0.5;
+  float blotch = valueNoise(p / 38.0 + 2.3) * 0.6 + valueNoise(p / 13.0 + 7.1) * 0.4;
+  float sulf = smoothstep(0.26, 0.6, mA.r + (blotch - 0.5) * 0.5);
+  float carb = smoothstep(0.34, 0.62, mA.g + (blotch - 0.5) * 0.36);
+  float zone = max(mA.a, mB.a);
+
+  // ---- pillow basalt: lobes lit from above-left, dark seams, fading to a quiet interior.
+  vec4 pv = vec4(1.0, 0.5, 0.0, 0.0);
+  if (b < uBand * 2.6 || zone > 0.03) pv = pillows(p * vec2(1.0, 1.3) / uPillow.x + (vec2(valueNoise(p / 47.0), valueNoise(p / 47.0 + 19.0)) - 0.5) * 0.9);
+  float seam = smoothstep(0.0, 0.16, pv.x);
+  float dome = clamp(0.5 - pv.w * 0.95 - pv.z * 0.4, 0.0, 1.0);
+  float strata = valueNoise(vec2(p.x / 150.0 + p.y / 420.0, b / 7.0 + blotch * 4.0)) - 0.5;
+  float lobes = mix(1.0 - uPillow.z, 1.0, seam) * (1.0 + uPillow.y * (dome - 0.45)) * (0.82 + 0.36 * pv.y);
+  float interior = smoothstep(uBand * 0.6, uBand * 2.2, b);
+  vec3 basalt = mix(uBasalt * lobes, uBasaltDeep * (1.0 + 0.9 * strata + 0.5 * (blotch - 0.5)), interior);
+  basalt *= 1.0 + 0.28 * grain;
+  vec3 base = basalt;
+
+  // ---- sulfide: rust and ochre staining over a dark matrix, sulphur-yellow crust near the surface.
+  if (sulf > 0.003) {
+    float stain = valueNoise(p / 17.0 + 21.0) * 0.6 + valueNoise(p / 6.0 + 4.4) * 0.4;
+    float drip = valueNoise(vec2(p.x / 4.5, p.y / 46.0 + 9.0));
+    vec3 c = mix(uSulfideDark, uSulfideRust, smoothstep(0.3, 0.62, stain + (drip - 0.5) * 0.3));
+    c = mix(c, uSulfideOchre, smoothstep(0.5, 0.78, blotch * 0.55 + stain * 0.55) * (0.35 + 0.65 * band));
+    c = mix(uSulfideDark * (1.0 + 0.8 * (stain - 0.5)), c, mix(0.3, 1.0, exp(-b / (uBand * 1.2))));
+    float speck = smoothstep(0.56, 0.8, valueNoise(p / 4.2 + 31.0) * 0.7 + valueNoise(p / 2.0 + 6.0) * 0.3) * smoothstep(0.42, 0.7, stain);
+    c = mix(c, uSulfideYellow, speck * band * 0.9);
+    c *= mix(1.0 - uPillow.z * 0.6, 1.0, seam) * (1.0 + 0.3 * (dome - 0.45)) * (1.0 + 0.3 * grain);
+    c = mix(c, uSulfideDark * (0.55 + 0.7 * strata), interior * 0.85);
+    base = mix(base, c, sulf);
+  }
+
+  // ---- carbonate: pale flowstone ribs and porous crust, blue-grey in the hollows.
+  if (carb > 0.003) {
+    float rib = valueNoise(vec2(p.x / 5.5 + valueNoise(p / 30.0) * 2.0, p.y / 60.0 + 3.0));
+    float pore = valueNoise(p / 4.6 + 17.0) * 0.7 + valueNoise(p / 2.2 + 3.0) * 0.3;
+    float terrace = valueNoise(vec2(p.x / 90.0, b / 4.5 + blotch * 3.0));
+    float tone = 0.3 + 0.45 * rib + 0.25 * terrace;
+    vec3 c = mix(uCarbonateShade, uCarbonate, smoothstep(0.25, 0.8, tone) * (0.3 + 0.7 * band));
+    c *= 1.0 - 0.32 * smoothstep(0.58, 0.82, pore);
+    c *= mix(1.0 - uPillow.z * 0.35, 1.0, seam) * (1.0 + 0.2 * grain);
+    c = mix(c, uCarbonateShade * (0.55 + 0.5 * strata), interior * 0.8);
+    base = mix(base, c, carb);
+  }
+
+  // ---- soft sediment: a finely laminated silt layer, exactly sedimentDepth(x) thick under the seabed line.
+  float sed = line.g;
+  float sedDepth = vRest.y - floorY;
+  float inSed = 0.0;
+  if (sed > 0.6 * s && sedDepth > -6.0 * s) {
+    float wav = (valueNoise(vec2(p.x / 11.0, 5.0)) - 0.5) * min(4.0 * s, sed * 0.25);
+    inSed = smoothstep(0.6 * s, 3.0 * s, sed) * (1.0 - smoothstep(sed - 1.2 * s, sed + 0.6 * s, sedDepth + wav));
+    float t = clamp(sedDepth / sed, 0.0, 1.0);
+    float lam = valueNoise(vec2(p.x / 75.0, sedDepth / (s * uSiltLamina.y) + valueNoise(p / 48.0 + 8.0) * 3.0)) - 0.5;
+    float fine = valueNoise(p / 1.5 + 40.0) - 0.5;
+    float mottle = smoothstep(0.55, 0.8, valueNoise(p / 9.0 + 14.0));
+    vec3 silt = mix(uSilt, uSiltDeep, smoothstep(0.0, 1.0, t) * 0.8);
+    silt *= 1.0 + uSiltLamina.x * lam * 2.0 + 0.3 * fine - 0.22 * mottle;
+    // A looser, paler fluff at the very top.
+    silt += uSilt * 0.3 * exp(-max(sedDepth, 0.0) / (2.5 * s));
+    // The bedrock under the mud sits in its shadow.
+    base *= 1.0 - 0.45 * exp(-max(sedDepth - sed, 0.0) / (5.0 * s)) * smoothstep(0.6 * s, 3.0 * s, sed);
+    base = mix(base, silt, inSed);
+  }
+
+  // ---- light.
+  // Light from above is baked per column (sky over the top surface, fading downward), so a
+  // ledge is lit from its top down with no seam along its middle.
+  float sky = mA.b;
+  float open = smoothstep(0.03, 0.4, mB.b);
+  float depthN = vRest.y / uWorld.y;
+  float sunHere = exp(-uLightK * depthN) * sky;
+  float skin = exp(-b / 12.0);
+  // The very surface catches more where it faces up; mud is diffuse and takes it evenly.
+  float lit = mix(0.45 + 0.55 * up * skin, 0.85, inSed);
+  // Ambient: open faces take the water's own dim light (less in the cave and under roofs);
+  // the cut interior is not "in shadow", it just sits at a quiet constant level.
+  vec3 light = uAmbient * mix(mix(uShade.x, 1.0, open), 0.62, interior);
+  light += uSun * sunHere * lit;
+  vec2 lv = mB.rg * 2.0 - 1.0;
+  float warmMag = length(lv);
+  float ndl = warmMag > 0.02 ? max(0.0, dot(nrm, lv / warmMag)) : 0.0;
+  float flick = 0.86 + 0.14 * sin(uTime * 1.7 + p.x * 0.031) * sin(uTime * 0.6 + p.y * 0.017);
+  float warmBand = exp(-b / (uBand * 0.55));
+  vec3 warm = uEmber * uWarm * warmMag * (0.22 + 0.78 * ndl) * mix(warmBand, 1.0, inSed * 0.5) * flick;
+  light += warm;
+  light *= mix(1.0, uShade.y, under * exp(-b / 18.0));
+  // Mud stays readable in the roofed trench and the cave: cells live in it.
+  light = mix(light, max(light, uAmbient * 0.78), inSed);
+  // Contact shadow where rock closes in (ledge roots, the back of the cave).
+  light *= 1.0 - uShade.z * (1.0 - smoothstep(0.02, 0.26, mB.b)) * band;
+  if (sunHere > 0.02 && b < 16.0) {
+    // Slow caustic shimmer where light from above lands.
+    float c1 = valueNoise(vec2(p.x / uCaustic.y + uTime * 0.11, b / (uCaustic.y * 0.5) + uTime * 0.06));
+    float c2 = valueNoise(vec2(p.x / (uCaustic.y * 0.62) - uTime * 0.08, 5.0 + b / (uCaustic.y * 0.4) + uTime * 0.045));
+    float ca = smoothstep(0.5, 0.96, 1.0 - abs(c1 - c2) * 3.2);
+    light += uSun * sunHere * ca * uCaustic.x * up * exp(-b / 6.0);
+  }
+  vec3 color = base * light;
+
+  if (b < 24.0) {
+    // Marine snow and mineral fines settle on anything that faces up.
+    float dust = exp(-b / 3.5) * (0.5 + 0.5 * valueNoise(p / 1.7)) * smoothstep(0.15, 0.6, up) * (1.0 - inSed);
+    color = mix(color, (uSilt * 0.8 + 0.02) * light, dust * 0.6);
+  }
+
+  float inMat = step(0.001, mat) * step(0.0, matDepth) * (1.0 - smoothstep(-uPx, uPx, rock));
+  if (inMat > 0.0) {
+    float lamina = valueNoise(vec2(p.x / 26.0, (floorY - vRest.y) / (1.6 * s))) - 0.5;
+    vec3 matBase = uMatColor;
+    float bandLine = 1.0;
+    if (uMatBandBins > 0) {
+      // Banded stromatolite: which layer this point is in, blended between the two nearest bins.
+      float frac = clamp((mat - matDepth) / mat, 0.0, 1.0);
+      float pos = clamp(vRest.x / uMatBinWidth, 0.0, float(uMatBandBins - 1));
+      int left = int(floor(pos));
+      int right = min(left + 1, uMatBandBins - 1);
+      vec4 a = matBandAt(left, frac, mat);
+      vec4 c = matBandAt(right, frac, mat);
+      float t = fract(pos);
+      vec3 rgb = mix(a.rgb, c.rgb, t);
+      float recorded = step(0.004, rgb.r + rgb.g + rgb.b);
+      matBase = mix(uMatColor, rgb * uMatBand.y, uMatBand.x * recorded);
+      float edge = t < 0.5 ? a.w : c.w;
+      bandLine = 1.0 - uMatBand.z * recorded * (1.0 - smoothstep(0.0, max(uPx * uMatBand.w, 0.25), edge));
+    }
+    vec3 crustColor = matBase * (1.0 + 0.5 * lamina + 0.3 * grain) * bandLine;
+    color = mix(color, crustColor, inMat * uMatAlpha);
+    color += uMatSheen * exp(-max(matDepth, 0.0) / max(1.0, 2.0 * uPx)) * inMat;
+  }
+
+  // ---- glowing seams in the crust near vents (hot) and seeps (cold green).
+  if (zone > 0.03) {
+    float seamLine = 1.0 - smoothstep(0.0, uFissure.x, pv.x);
+    float seamGlow = exp(-pv.x * 6.0) * 0.4;
+    // Only some seams are open, and each breathes on its own slow clock.
+    float pick = smoothstep(0.44, 0.6, valueNoise(p / 34.0 + 11.0)) * (0.3 + 0.7 * pv.y);
+    float pulse = 0.66 + 0.34 * sin(uTime * 0.8 + pv.y * 31.0 + p.x * 0.02);
+    vec3 glow = uFissureWarm * mA.a * mA.a + uFissureCool * mB.a * mB.a;
+    color += glow * (seamLine + seamGlow) * pick * pulse * uFissure.y * (1.0 - inSed);
+  }
+
+  color += mix(vec3(0.55, 0.7, 0.78), vec3(0.95, 0.8, 0.4), sulf) * uGlint.z * glint(p) * (0.25 + 0.75 * band) * (1.0 + 1.5 * sulf) * (1.0 - inSed);
+  // Rim light along the outline, coloured by whatever lights that place.
+  float edge = exp(-max(below, 0.0) / max(1.0, 1.8 * uPx));
+  float soft = exp(-max(below, 0.0) / (10.0 * s)) * 0.3;
+  vec3 rimLight = uAmbient * 0.5 * mix(uShade.x, 1.0, open) + uSun * sunHere * 0.6 + warm * 1.2;
+  vec3 rim = (base * 1.6 + 0.035) * rimLight * uRim * 10.0 * (edge + soft) * (0.7 + 0.6 * valueNoise(p / 40.0 + 1.0)) * mix(0.25, 1.15, up);
+  outColor = vec4(color + rim, coverage);
 }`;
 
 // Ember sprites: one instanced quad per vent mouth, additive.
@@ -306,12 +646,12 @@ const EMBER_VS = `#version 300 es
 precision highp float;
 layout(location = 0) in vec2 aCorner;
 layout(location = 1) in vec4 aEmber; // x, y, radius, alpha
-layout(location = 2) in vec2 aMouth; // mouth radius, core alpha
+layout(location = 2) in vec3 aMouth; // mouth radius, core alpha, 0 = ember / 1 = cool alkaline haze
 uniform vec2 uWorld;
 out vec2 vLocal;
 out float vRadius;
 out float vAlpha;
-out vec2 vMouth;
+out vec3 vMouth;
 ${GLSL_WORLD_TO_CLIP}
 void main() {
   // The glow is stretched upward (y < 0 is above the mouth), so the quad reaches
@@ -330,8 +670,11 @@ precision highp float;
 in vec2 vLocal;
 in float vRadius;
 in float vAlpha;
-in vec2 vMouth;
+in vec3 vMouth;
 uniform vec3 uEmber;
+uniform vec3 uCore;
+uniform vec3 uCool;
+uniform float uTime;
 out vec4 outColor;
 void main() {
   // Glow is squashed below the mouth and stretched above it: it vents into the water.
@@ -345,8 +688,11 @@ void main() {
   // Hard guarantee that nothing reaches the quad border (x: +-r, y: -1.4r .. +r).
   vec2 q = vec2(abs(vLocal.x), vLocal.y < 0.0 ? -vLocal.y / 1.4 : vLocal.y) / vRadius;
   float window = 1.0 - smoothstep(0.9, 0.98, max(q.x, q.y));
-  float a = (glow * vAlpha + core) * window;
-  outColor = vec4(uEmber * a, 0.0);
+  vec3 warm = uEmber * glow * vAlpha + (uEmber + uCore) * core;
+  // Alkaline mouths: no ember, a cool haze that shimmers as the warm fluid mixes.
+  float shimmer = 0.84 + 0.16 * sin(uTime * 1.9 + vLocal.y * 0.05 + sin(uTime * 0.9 + vLocal.x * 0.06) * 1.3);
+  vec3 cool = uCool * (glow * vAlpha + core) * shimmer;
+  outColor = vec4(mix(warm, cool, vMouth.z) * window, 0.0);
 }`;
 
 // Pores: instanced ellipses on the chimney walls, premultiplied over-blend.
@@ -450,6 +796,17 @@ export class StructuresLayer implements RenderLayer {
   private ember: Program | null = null;
   private pore: Program | null = null;
   private shimmer: Program | null = null;
+  private terrainProgram: Program | null = null;
+  /** Solid terrain of the current world (terrarium), or null for the classic seabed mesh. */
+  private terrain: Terrain | null = null;
+  private terrainTexture: WebGLTexture | null = null;
+  private lineTexture: WebGLTexture | null = null;
+  private lineSpan = 1;
+  private materialTexture: WebGLTexture | null = null;
+  private lightTexture: WebGLTexture | null = null;
+  private readonly light: EnvLight = { surfaceLight: 1, dayFactor: 1, lightAttenuation: 4.5 };
+  private terrainVao: WebGLVertexArrayObject | null = null;
+  private variant = "classic";
   private floor: Mesh | null = null;
   private chimneys: Mesh | null = null;
   private far: Mesh | null = null;
@@ -491,6 +848,8 @@ export class StructuresLayer implements RenderLayer {
   private matBins = 0;
   private matSpan = 1;
   private matEmpty = true;
+  private matBandTexture: WebGLTexture | null = null;
+  private matBandBins = 0;
   private worldKey = "";
   private pxPerWorld = 1;
   private worldWidth = 1;
@@ -508,13 +867,18 @@ export class StructuresLayer implements RenderLayer {
     this.ember = createProgram(gl, "structures.ember", EMBER_VS, EMBER_FS);
     this.pore = createProgram(gl, "structures.pore", PORE_VS, PORE_FS);
     this.shimmer = createProgram(gl, "structures.shimmer", SHIMMER_VS, SHIMMER_FS);
+    this.terrainProgram = createProgram(gl, "structures.terrain", TERRAIN_VS, TERRAIN_FS);
+    this.terrain = null;
+    this.terrainTexture = null;
+    this.lineTexture = this.materialTexture = this.lightTexture = null;
     this.corner = createBuffer(gl, gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]));
+    this.terrainVao = createVertexArray(gl, [{ buffer: this.corner, attributes: [{ location: 0, size: 2 }] }]);
     this.emberInstances = new DynamicBuffer(gl, 1024);
     this.emberMouth = new DynamicBuffer(gl, 512);
     this.emberVao = createVertexArray(gl, [
       { buffer: this.corner, attributes: [{ location: 0, size: 2 }] },
       { buffer: this.emberInstances.buffer, attributes: [{ location: 1, size: 4, divisor: 1 }] },
-      { buffer: this.emberMouth.buffer, attributes: [{ location: 2, size: 2, divisor: 1 }] }
+      { buffer: this.emberMouth.buffer, attributes: [{ location: 2, size: 3, divisor: 1 }] }
     ]);
     this.poreInfo = new DynamicBuffer(gl, 4096);
     this.poreStatic = null;
@@ -527,6 +891,14 @@ export class StructuresLayer implements RenderLayer {
       { buffer: this.shimmerRegions.buffer, attributes: [{ location: 1, size: 4, divisor: 1 }] },
       { buffer: this.shimmerStrength.buffer, attributes: [{ location: 2, size: 1, divisor: 1 }] }
     ]);
+    this.matBandTexture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.matBandTexture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    this.matBandBins = 0;
     this.matTexture = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, this.matTexture);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
@@ -552,9 +924,10 @@ export class StructuresLayer implements RenderLayer {
     this.pxPerWorld = this.ctx.deviceWidth / Math.max(1, frame.worldWidth);
     this.worldWidth = frame.worldWidth;
     this.worldHeight = frame.worldHeight;
-    const key = `${frame.worldWidth}x${frame.worldHeight}`;
+    const key = `${frame.worldWidth}x${frame.worldHeight}:${frame.variant}`;
     if (key !== this.worldKey) {
       this.worldKey = key;
+      this.variant = frame.variant;
       this.rebuild(frame.worldWidth, frame.worldHeight);
     }
     this.updateEmbers(frame);
@@ -582,6 +955,7 @@ export class StructuresLayer implements RenderLayer {
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.useProgram(solid.handle);
     this.drawMesh(this.floor);
+    this.drawTerrain(frame);
     bindTexture(gl, 0, null, null);
 
     const ember = this.ember;
@@ -590,6 +964,9 @@ export class StructuresLayer implements RenderLayer {
       gl.useProgram(ember.handle);
       gl.uniform2f(ember.u("uWorld"), frame.worldWidth, frame.worldHeight);
       gl.uniform3fv(ember.u("uEmber"), VENTS.emberRgb);
+      gl.uniform3fv(ember.u("uCore"), CHIMNEYS.mouthCoreRgb);
+      gl.uniform3fv(ember.u("uCool"), ALKALINE.hazeRgb);
+      gl.uniform1f(ember.u("uTime"), frame.timeSeconds);
       gl.bindVertexArray(this.emberVao);
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.emberCount);
       gl.bindVertexArray(null);
@@ -605,6 +982,14 @@ export class StructuresLayer implements RenderLayer {
     deleteProgram(gl, this.ember);
     deleteProgram(gl, this.pore);
     deleteProgram(gl, this.shimmer);
+    deleteProgram(gl, this.terrainProgram);
+    if (this.terrainTexture) gl.deleteTexture(this.terrainTexture);
+    for (const texture of [this.lineTexture, this.materialTexture, this.lightTexture]) if (texture) gl.deleteTexture(texture);
+    if (this.terrainVao) gl.deleteVertexArray(this.terrainVao);
+    this.terrainProgram = null;
+    this.terrainTexture = this.lineTexture = this.materialTexture = this.lightTexture = null;
+    this.terrainVao = null;
+    this.terrain = null;
     if (this.corner) gl.deleteBuffer(this.corner);
     this.emberInstances?.dispose();
     this.emberMouth?.dispose();
@@ -614,6 +999,7 @@ export class StructuresLayer implements RenderLayer {
     this.poreStatic?.dispose();
     for (const vao of [this.emberVao, this.poreVao, this.shimmerVao]) if (vao) gl.deleteVertexArray(vao);
     if (this.matTexture) gl.deleteTexture(this.matTexture);
+    if (this.matBandTexture) gl.deleteTexture(this.matBandTexture);
     deleteRenderTarget(gl, this.copy);
     this.floor = this.chimneys = this.far = null;
     this.solid = this.ember = this.pore = this.shimmer = null;
@@ -638,7 +1024,14 @@ export class StructuresLayer implements RenderLayer {
     gl.uniform1f(solid.u("uChimneyRimAlpha"), VENTS.chimneyRimAlpha);
     gl.uniform1f(solid.u("uDarkSide"), SEDIMENT.darkSideRim);
     gl.uniform3fv(solid.u("uEmber"), VENTS.emberRgb);
-    gl.uniform1f(solid.u("uThroat"), VENTS.throatTint);
+    gl.uniform1f(solid.u("uThroat"), CHIMNEYS.throatGlow);
+    gl.uniform3fv(solid.u("uSmokerBody"), CHIMNEYS.smokerBody);
+    gl.uniform3fv(solid.u("uSmokerBand"), CHIMNEYS.smokerBand);
+    gl.uniform3fv(solid.u("uSmokerCrust"), CHIMNEYS.smokerCrust);
+    gl.uniform3fv(solid.u("uTowerBody"), CHIMNEYS.towerBody);
+    gl.uniform3fv(solid.u("uTowerShade"), CHIMNEYS.towerShade);
+    gl.uniform2f(solid.u("uChimney"), CHIMNEYS.stainReach, CHIMNEYS.throatReach);
+    gl.uniform1f(solid.u("uFarDark"), this.terrain ? FAR_FIELD.terrainScale : 1);
     gl.uniform3fv(solid.u("uWaterTop"), WATER.top);
     gl.uniform3fv(solid.u("uWaterMid"), WATER.mid);
     gl.uniform3fv(solid.u("uWaterBottom"), WATER.bottom);
@@ -663,6 +1056,97 @@ export class StructuresLayer implements RenderLayer {
     gl.uniform3f(solid.u("uMatSheen"), MATS.sheenRgb[0] * MATS.sheenAlpha, MATS.sheenRgb[1] * MATS.sheenAlpha, MATS.sheenRgb[2] * MATS.sheenAlpha);
     gl.uniform1f(solid.u("uMatAlpha"), MATS.alpha);
     bindTexture(gl, 0, this.matTexture, solid.u("uMat"));
+  }
+
+  /** Terrarium: the solid terrain, drawn over the chimney feet like the classic seabed. */
+  private drawTerrain(frame: FrameInputs): void {
+    const program = this.terrainProgram;
+    const terrain = this.terrain;
+    if (!program || !terrain || !this.terrainTexture || !this.lineTexture || !this.materialTexture || !this.lightTexture || !this.terrainVao) return;
+    const gl = this.ctx.gl;
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(program.handle);
+    // Shared look uniforms (names match the seabed shader; ones this program lacks are skipped).
+    this.setSolidUniforms(program, frame);
+    bindTexture(gl, 1, this.terrainTexture, program.u("uSdf"));
+    bindTexture(gl, 2, this.lineTexture, program.u("uLine"));
+    bindTexture(gl, 3, this.materialTexture, program.u("uMaterial"));
+    bindTexture(gl, 4, this.lightTexture, program.u("uLightMap"));
+    gl.uniform2f(program.u("uSdfSize"), terrain.cols, terrain.rows);
+    gl.uniform1f(program.u("uSdfCell"), terrain.cell);
+    gl.uniform1f(program.u("uFloorSpan"), this.lineSpan);
+    gl.uniform3fv(program.u("uBasalt"), TERRAIN.basalt);
+    gl.uniform3fv(program.u("uBasaltDeep"), TERRAIN.basaltDeep);
+    gl.uniform3fv(program.u("uSulfideDark"), TERRAIN.sulfideDark);
+    gl.uniform3fv(program.u("uSulfideRust"), TERRAIN.sulfideRust);
+    gl.uniform3fv(program.u("uSulfideOchre"), TERRAIN.sulfideOchre);
+    gl.uniform3fv(program.u("uSulfideYellow"), TERRAIN.sulfideYellow);
+    gl.uniform3fv(program.u("uCarbonate"), TERRAIN.carbonate);
+    gl.uniform3fv(program.u("uCarbonateShade"), TERRAIN.carbonateShade);
+    gl.uniform3fv(program.u("uSilt"), TERRAIN.silt);
+    gl.uniform3fv(program.u("uSiltDeep"), TERRAIN.siltDeep);
+    gl.uniform2f(program.u("uSiltLamina"), TERRAIN.siltLamina, TERRAIN.siltLaminaPx);
+    gl.uniform3f(program.u("uPillow"), TERRAIN.pillowSize, TERRAIN.pillowRelief, TERRAIN.pillowSeam);
+    gl.uniform1f(program.u("uBand"), TERRAIN.bandDepth);
+    gl.uniform3fv(program.u("uAmbient"), TERRAIN.ambient);
+    gl.uniform3f(program.u("uShade"), TERRAIN.shadeFloor, TERRAIN.undersideLight, TERRAIN.contactShadow);
+    const light = readEnvLight(frame, this.light);
+    const sun = Math.max(0, light.surfaceLight * light.dayFactor) * TERRAIN.sunStrength;
+    gl.uniform3f(program.u("uSun"), TERRAIN.sunRgb[0] * sun, TERRAIN.sunRgb[1] * sun, TERRAIN.sunRgb[2] * sun);
+    gl.uniform1f(program.u("uLightK"), light.lightAttenuation * TERRAIN.sunDepthSoftening);
+    gl.uniform1f(program.u("uWarm"), TERRAIN.warmStrength);
+    gl.uniform2f(program.u("uCaustic"), TERRAIN.causticStrength, TERRAIN.causticScale);
+    gl.uniform3fv(program.u("uFissureWarm"), TERRAIN.fissureWarmRgb);
+    gl.uniform3fv(program.u("uFissureCool"), TERRAIN.fissureCoolRgb);
+    gl.uniform2f(program.u("uFissure"), TERRAIN.fissureWidth, TERRAIN.fissureStrength);
+    gl.uniform1f(program.u("uRim"), TERRAIN.rimAlpha);
+    bindTexture(gl, 5, this.matBandTexture, program.u("uMatBands"));
+    gl.uniform1i(program.u("uMatBandBins"), this.matBandBins);
+    gl.uniform1f(program.u("uMatBinWidth"), this.matBins > 0 ? this.matSpan / this.matBins : 8);
+    gl.uniform4f(program.u("uMatBand"), MATS.bandTint, MATS.bandShade, MATS.bandLine, MATS.bandLinePx);
+    gl.bindVertexArray(this.terrainVao);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.bindVertexArray(null);
+    for (let unit = 5; unit >= 1; unit -= 1) bindTexture(gl, unit, null, null);
+    gl.activeTexture(gl.TEXTURE0);
+  }
+
+  /** Uploads the terrain's distance field, baked material/light maps and seabed lines (once per world size). */
+  private buildTerrain(width: number, height: number): void {
+    const gl = this.ctx.gl;
+    const maps = terrainMapsFor(this.variant, width, height);
+    const terrain = maps ? maps.terrain : null;
+    this.terrain = terrain;
+    if (!terrain || !maps) return;
+    if (!this.terrainTexture) this.terrainTexture = gl.createTexture();
+    if (!this.lineTexture) this.lineTexture = gl.createTexture();
+    if (!this.materialTexture) this.materialTexture = gl.createTexture();
+    if (!this.lightTexture) this.lightTexture = gl.createTexture();
+    const setParameters = (): void => {
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    };
+    // Half floats filter linearly in WebGL2; clamp far distances so precision stays near the surface.
+    const distances = new Float32Array(terrain.rockSdf.length);
+    for (let i = 0; i < distances.length; i += 1) distances[i] = Math.max(-400, Math.min(400, terrain.rockSdf[i]));
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.bindTexture(gl.TEXTURE_2D, this.terrainTexture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16F, terrain.cols, terrain.rows, 0, gl.RED, gl.FLOAT, distances);
+    setParameters();
+    this.lineSpan = maps.lineSpan;
+    gl.bindTexture(gl.TEXTURE_2D, this.lineTexture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG16F, maps.lineSamples, 1, 0, gl.RG, gl.FLOAT, maps.line);
+    setParameters();
+    gl.bindTexture(gl.TEXTURE_2D, this.materialTexture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, maps.cols, maps.rows, 0, gl.RGBA, gl.UNSIGNED_BYTE, maps.material);
+    setParameters();
+    gl.bindTexture(gl.TEXTURE_2D, this.lightTexture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, maps.cols, maps.rows, 0, gl.RGBA, gl.UNSIGNED_BYTE, maps.light);
+    setParameters();
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    gl.bindTexture(gl.TEXTURE_2D, null);
   }
 
   private drawPores(frame: FrameInputs): void {
@@ -728,12 +1212,19 @@ export class StructuresLayer implements RenderLayer {
 
   private rebuild(width: number, height: number): void {
     for (const mesh of [this.floor, this.chimneys, this.far]) this.deleteMesh(mesh);
-    this.floor = this.buildFloor(width, height);
+    const variant = this.variant;
+    this.buildTerrain(width, height);
+    // Solid terrain replaces the seabed mesh and its boulder relief.
+    this.floor = this.terrain ? null : this.buildFloor(width, height);
     const chimneys: number[] = [];
-    for (const vent of CLASSIC_VENTS) this.pushChimney(chimneys, vent, width, height, 1, 0, 0);
+    geometryVentSpecs(variant).forEach((vent, index) => {
+      const pale = geometryVentChemistry(variant, index).kind === "alkaline" ? 1 : 0;
+      this.pushChimney(chimneys, vent, width, height, 1, pale, 0, variant);
+    });
     this.chimneys = this.createMesh(new Float32Array(chimneys));
     this.far = this.buildFar(width, height);
-    this.buildFeatures(width, height);
+    if (this.terrain) this.featureCount = 0;
+    else this.buildFeatures(width, height);
     this.buildPores(width, height);
   }
 
@@ -754,7 +1245,7 @@ export class StructuresLayer implements RenderLayer {
   }
 
   /** Appends one chimney as a strip of (left, right) wall pairs, joined to the previous by degenerate triangles. */
-  private pushChimney(vertices: number[], vent: EnvironmentVentSpec, width: number, height: number, kind: number, darkness: number, drift: number): void {
+  private pushChimney(vertices: number[], vent: EnvironmentVentSpec, width: number, height: number, kind: number, darkness: number, drift: number, variant = "classic"): void {
     const strip: number[] = [];
     const heightPx = vent.height * height;
     const openings = Math.max(1, vent.openings || 2);
@@ -764,15 +1255,15 @@ export class StructuresLayer implements RenderLayer {
     let half = 1;
     for (let i = 0; i <= CHIMNEY_SAMPLES; i += 1) {
       const u = i / CHIMNEY_SAMPLES;
-      const left = chimneySurfacePoint(vent, width, height, -1, u, 1);
-      const right = chimneySurfacePoint(vent, width, height, 1, u, 1);
+      const left = geometryChimneyPoint(variant, vent, width, height, -1, u, 1);
+      const right = geometryChimneyPoint(variant, vent, width, height, 1, u, 1);
       half = Math.max(0.5, (right.x - left.x) * 0.5);
       push(left.x, left.y, -1, u, half);
       push(right.x, right.y, 1, u, half);
     }
     // Bury the base into the floor so no seam shows where the floor dips.
-    const base = chimneySurfacePoint(vent, width, height, -1, 1, 1);
-    const baseRight = chimneySurfacePoint(vent, width, height, 1, 1, 1);
+    const base = geometryChimneyPoint(variant, vent, width, height, -1, 1, 1);
+    const baseRight = geometryChimneyPoint(variant, vent, width, height, 1, 1, 1);
     const sink = height * 0.04;
     push(base.x, base.y + sink, -1, 1 + sink / heightPx, half);
     push(baseRight.x, baseRight.y + sink, 1, 1 + sink / heightPx, half);
@@ -856,7 +1347,7 @@ export class StructuresLayer implements RenderLayer {
 
   /** Fallback pore sites (in-process mode, or before the habitat extension arrives). */
   private buildPores(width: number, height: number): void {
-    const sites = generatePoreSites(CLASSIC_VENTS, width, height, PORES.seed);
+    const sites = geometryPoreSites(this.variant, width, height, PORES.seed);
     this.setPores(
       sites.length,
       (i) => sites[i],
@@ -878,7 +1369,7 @@ export class StructuresLayer implements RenderLayer {
       let ny = s.ny;
       let depth = s.depth;
       if (nx === undefined || ny === undefined || depth === undefined) {
-        const frame = poreWallFrame(s.x, s.y, width, height);
+        const frame = poreWallFrame(s.x, s.y, width, height, this.variant);
         nx = frame.nx;
         ny = frame.ny;
         depth = frame.depth;
@@ -945,7 +1436,7 @@ export class StructuresLayer implements RenderLayer {
     const count = frame.ventCount;
     if (this.emberData.length < count * 4) {
       this.emberData = new Float32Array(count * 4);
-      this.mouthData = new Float32Array(count * 2);
+      this.mouthData = new Float32Array(count * 3);
       this.shimmerData = new Float32Array(count * 4);
       this.shimmerStrengthData = new Float32Array(count);
       const smoothed = new Float32Array(count);
@@ -977,25 +1468,29 @@ export class StructuresLayer implements RenderLayer {
       this.emberData[o + 2] = radius;
       this.emberData[o + 3] = VENTS.emberAlpha * pulse * (0.75 + 0.25 * scale);
       const specIndex = frame.ventSpecIndex[i];
-      const spec = specIndex >= 0 ? CLASSIC_VENTS[specIndex] : null;
-      const mouthHalf = spec ? mouthHalfWidth(spec, W, H) : frame.ventRadius[i] * 0.4;
-      this.mouthData[i * 2] = mouthHalf * VENTS.mouthCoreScale;
-      this.mouthData[i * 2 + 1] = VENTS.mouthCoreAlpha * pulse;
+      const spec = specIndex >= 0 ? (geometryVentSpecs(this.variant)[specIndex] ?? null) : null;
+      const mouthHalf = spec ? mouthHalfWidth(spec, W, H, this.variant) : frame.ventRadius[i] * 0.4;
+      // Alkaline towers are warm, not incandescent: a faint glow instead of an ember.
+      const cool = isTerrarium(this.variant) && geometryVentChemistry(this.variant, specIndex).kind === "alkaline";
+      if (cool) this.emberData[o + 3] *= ALKALINE.glowScale;
+      this.mouthData[i * 3] = mouthHalf * VENTS.mouthCoreScale;
+      this.mouthData[i * 3 + 1] = VENTS.mouthCoreAlpha * pulse * (cool ? ALKALINE.coreScale : 1);
+      this.mouthData[i * 3 + 2] = cool ? 1 : 0;
 
       // Ember spill around the chimney base (geometry), breathing with the vent.
       if (spec && spill < MAX_SPILL) {
-        const left = chimneySurfacePoint(spec, W, H, -1, 1, 1);
-        const right = chimneySurfacePoint(spec, W, H, 1, 1, 1);
+        const left = geometryChimneyPoint(this.variant, spec, W, H, -1, 1, 1);
+        const right = geometryChimneyPoint(this.variant, spec, W, H, 1, 1, 1);
         const s = spill * 4;
         this.spill[s] = (left.x + right.x) * 0.5;
         this.spill[s + 1] = left.y;
         this.spill[s + 2] = W * SEDIMENT.emberSpillRadiusFrac * (0.6 + 0.4 * scale);
-        this.spill[s + 3] = scale * pulse * Math.min(1.6, frame.ventActivity[i] / base);
+        this.spill[s + 3] = scale * pulse * Math.min(1.6, frame.ventActivity[i] / base) * (cool ? 0.15 : 1);
         spill += 1;
       }
 
       // Shimmer region over the mouth; strength from activity and pulses.
-      const strength = Math.max(0, Math.min(1.2, (frame.ventActivity[i] / Math.max(0.05, maxBase)) * (0.8 + 0.2 * pulse) + frame.ventPulse[i] * 0.5));
+      const strength = Math.max(0, Math.min(1.2, (frame.ventActivity[i] / Math.max(0.05, maxBase)) * (0.8 + 0.2 * pulse) + frame.ventPulse[i] * 0.5)) * (cool ? 0.4 : 1);
       if (strength > 0.05) {
         const k = shimmer * 4;
         this.shimmerData[k] = frame.ventX[i];
@@ -1012,7 +1507,7 @@ export class StructuresLayer implements RenderLayer {
     this.emberCount = count;
     this.shimmerCount = shimmer;
     this.emberInstances?.upload(this.emberData, count * 4);
-    this.emberMouth?.upload(this.mouthData, count * 2);
+    this.emberMouth?.upload(this.mouthData, count * 3);
     if (shimmer > 0) {
       this.shimmerRegions?.upload(this.shimmerData, shimmer * 4);
       this.shimmerStrength?.upload(this.shimmerStrengthData, shimmer);
@@ -1068,11 +1563,28 @@ export class StructuresLayer implements RenderLayer {
    * (bin i covers x in [binWidth*i, binWidth*(i+1)), binWidth in ext.habitat).
    * Uploaded as an R8 texture normalised by MATS.maxHeightPx (worker mode only).
    */
+  /** Evolution v4 banded stromatolites: upload the layer record (MAT_MAX_BANDS x bins, RGBA). */
+  private updateMatBands(bands: Uint8Array | null | undefined, bins: number): void {
+    const gl = this.ctx.gl;
+    if (!bands || bins === 0 || bands.length !== bins * MAT_MAX_BANDS * 4) {
+      this.matBandBins = 0;
+      return;
+    }
+    gl.bindTexture(gl.TEXTURE_2D, this.matBandTexture);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    if (this.matBandBins !== bins) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, MAT_MAX_BANDS, bins, 0, gl.RGBA, gl.UNSIGNED_BYTE, bands);
+    else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, MAT_MAX_BANDS, bins, gl.RGBA, gl.UNSIGNED_BYTE, bands);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    this.matBandBins = bins;
+  }
+
   private updateMats(frame: FrameInputs): void {
     const codec = frame.source?.codec;
     if (!codec || codec === this.matKey) return;
     this.matKey = codec;
     const mats = codec.find("habitat.mats");
+    this.updateMatBands(codec.find("habitat.matBands") as Uint8Array | null | undefined, mats ? mats.length : 0);
     const ext = codec.snapshot.ext?.habitat as { binWidth?: number } | undefined;
     const binWidth = typeof ext?.binWidth === "number" && ext.binWidth > 0 ? ext.binWidth : 8;
     const gl = this.ctx.gl;
@@ -1118,9 +1630,9 @@ function appendStrip(vertices: number[], strip: number[]): void {
   for (const value of strip) vertices.push(value);
 }
 
-function mouthHalfWidth(vent: EnvironmentVentSpec, width: number, height: number): number {
-  const left = chimneySurfacePoint(vent, width, height, -1, 0, 1);
-  const right = chimneySurfacePoint(vent, width, height, 1, 0, 1);
+function mouthHalfWidth(vent: EnvironmentVentSpec, width: number, height: number, variant: string): number {
+  const left = geometryChimneyPoint(variant, vent, width, height, -1, 0, 1);
+  const right = geometryChimneyPoint(variant, vent, width, height, 1, 0, 1);
   return Math.max(1, (right.x - left.x) * 0.5);
 }
 
@@ -1128,10 +1640,12 @@ function mouthHalfWidth(vent: EnvironmentVentSpec, width: number, height: number
  * Outward wall normal and depth (0 mouth - 1 base) for a pore at world (x, y): the
  * nearest classic chimney wall at that height, tangent from two surface samples.
  */
-function poreWallFrame(x: number, y: number, width: number, height: number): { nx: number; ny: number; depth: number } {
+function poreWallFrame(x: number, y: number, width: number, height: number, variant: string): { nx: number; ny: number; depth: number } {
   let best = Number.POSITIVE_INFINITY;
   let result = { nx: 1, ny: 0, depth: 0.5 };
-  for (const vent of CLASSIC_VENTS) {
+  const chimneySurfacePoint = (vent: EnvironmentVentSpec, w: number, h: number, side: number, u: number, inset: number): { x: number; y: number } =>
+    geometryChimneyPoint(variant, vent, w, h, side, u, inset);
+  for (const vent of geometryVentSpecs(variant)) {
     const top = chimneySurfacePoint(vent, width, height, -1, 0, 1).y;
     const base = chimneySurfacePoint(vent, width, height, -1, 1, 1).y;
     if (y < top - 4 || y > base + 4) continue;

@@ -183,10 +183,11 @@ export type RenderTarget = {
   format: TextureFormat;
 };
 
-export function createRenderTarget(gl: GL, label: string, width: number, height: number, format: TextureFormat): RenderTarget {
+/** `filter` is the texture's min/mag filter when sampled (LINEAR by default; NEAREST for chunky upscales). */
+export function createRenderTarget(gl: GL, label: string, width: number, height: number, format: TextureFormat, filter: number = gl.LINEAR): RenderTarget {
   const w = Math.max(1, Math.round(width));
   const h = Math.max(1, Math.round(height));
-  const texture = createTexture(gl, w, h, format);
+  const texture = createTexture(gl, w, h, format, filter);
   const framebuffer = gl.createFramebuffer();
   if (!framebuffer) throw new GlError(`[${label}] createFramebuffer failed (context lost?)`);
   gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
@@ -266,6 +267,22 @@ vec4 worldToClip(vec2 p) {
   return vec4(n.x * 2.0 - 1.0, 1.0 - n.y * 2.0, 0.0, 1.0);
 }`;
 
+/**
+ * World px -> clip space through a view (the magnifier): points move away from the view
+ * centre by its zoom. Needs `uniform vec2 uWorld;`; declares `uniform vec3 uView;`
+ * (centre x, centre y, zoom), which must be set on every draw (IDENTITY_VIEW normally).
+ */
+export const GLSL_VIEW_WORLD_TO_CLIP = `
+uniform vec3 uView;
+vec4 worldToClip(vec2 p) {
+  vec2 n = ((p - uView.xy) * uView.z + uView.xy) / uWorld;
+  return vec4(n.x * 2.0 - 1.0, 1.0 - n.y * 2.0, 0.0, 1.0);
+}`;
+
+/** A magnifier view: centre in world px and zoom. */
+export type LensView = { readonly x: number; readonly y: number; readonly zoom: number };
+export const IDENTITY_VIEW: LensView = { x: 0, y: 0, zoom: 1 };
+
 export const GLSL_NOISE = `
 float hash12(vec2 p) {
   vec3 p3 = fract(vec3(p.xyx) * 0.1031);
@@ -274,7 +291,9 @@ float hash12(vec2 p) {
 }
 float valueNoise(vec2 p) {
   vec2 i = floor(p);
-  vec2 f = fract(p);
+  // p - i, not fract(p): if the compiler evaluates the argument twice with different rounding,
+  // floor and fract can disagree at exact lattice lines and draw one-pixel seams.
+  vec2 f = p - i;
   vec2 u = f * f * (3.0 - 2.0 * f);
   float a = hash12(i);
   float b = hash12(i + vec2(1.0, 0.0));

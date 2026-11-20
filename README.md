@@ -19,11 +19,27 @@ node scripts/pack-lively.mjs --seed-save "$env:LOCALAPPDATA\AbiogenesisWallpaper
 
 The wallpaper is one self-contained file (`dist-wallpaper/index.html`, built by `npm.cmd run build:wallpaper`) that opens straight from disk: no server. The simulation runs in a Web Worker; the world saves to IndexedDB every 2 minutes and whenever the wallpaper is paused or hidden.
 
-Useful URL parameters when opening the file in a browser: `fps` (render cap, default 30), `speed` (sim speed), `daylight=clock|sim|off`, `captions=0`, `readout=1`, `lowPower=1`, `renderer=canvas` (old 2D renderer), `worker=false`, `seedCells=N` (fresh worlds), and look overrides `glow`, `saturation`, `trails` (0-100).
+Press `L` on the wallpaper page (or use the corner "Lab" button, or `?lab=1`) to open the lab pane and change the running world: vents and flow, food, mutation and jump rates, population cap, render limits, look, seeding and resets.
+
+Useful URL parameters when opening the file in a browser: `fps` (render cap, default 30), `speed` (sim speed), `daylight=clock|sim|off`, `captions=0`, `readout=1`, `lowPower=1`, `renderer=canvas` (old 2D renderer), `worker=false`, `seedCells=N` (fresh worlds; default 1), `fresh=1` (start a new world instead of loading the saved one), `environment=classic` (the old open seabed), look overrides `glow`, `saturation`, `trails` (0-100), and the cell level-of-detail limits `detailLimit` and `simpleLimit` (full membranes up to the first, simple discs up to the second, a low-resolution pixel field beyond).
+
+### The terrarium
+
+The wallpaper's world is a cross-section through a vent field with solid rock, so there are different places to live and different ways to earn a living in each:
+
+| Place | What it offers |
+|---|---|
+| Sunlit shelf (left) | A high plateau that reaches into lit water. Little food, so light is the income. |
+| Cliff cave (under the shelf's awning) | Shade and slack water. A small vent's plume pools under the roof: warm and reducing. |
+| Smoker mound (centre) | Tall black smokers: hot, reductant-rich, strong jets, and a faint thermal glow that never sets. |
+| Trench (half roofed) | The deepest pocket. Marine snow collects, and a cold seep leaks reductant without heat. |
+| Alkaline terrace (right) | Pale carbonate towers under a rock flange: warm, gentle, hydrogen-rich, full of pores. Life begins here. |
+
+A new world starts from one cell at an alkaline pore; if the lineage dies, life arises again in the pores. Rock blocks cells, food, currents, chemistry and light. A cell can only cling to walls and ceilings once its lineage has gained an adhesion gene (a holdfast: one mutation, a jump), and small mutations then tune how strong a current it can hold in. Two slow currents spread life from the terrace: smoker plumes draw deep water in toward the mound, and the upper water drifts toward the shelf, so a drifting cell is pulled to the mound, lifted, and dropped further left. The wallpaper holds the terrarium near 1,300 to 1,500 cells so the simulation keeps up with real time. Soft sediment lies on the seabed in the trench, the cave and between the alkaline towers; seeps and two small warm vents rise through it. A lineage that gains a burrow gene (another jump) can sink into it, out of the current and out of reach of predators that cannot dig as deep. The geometry is `src/world/terrariumGeometry.ts`; `node scripts/terrain-probe.mjs` prints where cells end up and the light and chemistry of each place.
 
 ### What is simulated
 
-- **Classic flow physics**, frozen exactly as the original (pinned by a golden test).
+- **Classic flow physics**, frozen exactly as the original (pinned by a golden test). The terrarium runs the same flow model and then bends it around its rock.
 - **Chemistry fields** at the flow-grid resolution: temperature, reductant from the vents, oxygen from the surface, dissolved organic carbon from life, plus a light gradient and day/night.
 - **Genomes**: body, membrane, mutation-rate, receptor, flagella, motor, enzymes, walls, breach, parasite keys, adhesion, detox and a small sense-to-act controller network. Novelty comes from duplication and divergence, deletion, silencing, enzyme pathway switches and rare de-novo genes. Nothing is unlocked by script.
 - **Metabolism**: grazing, chemosynthesis (reductant + oxidant), photosynthesis (releases oxygen), dissolved-carbon uptake, oxygen toxicity and detox, thermal optima.

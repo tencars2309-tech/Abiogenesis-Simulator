@@ -16,7 +16,11 @@
 //      turbulence and buoyancy, decaying slowly, and pulled gently toward the
 //      coarse sim field. The dye is what makes plumes curl at a finer scale than
 //      the 120 x 70 sim grid; the pull keeps it honest to the chemistry.
-// Everything is additive and toned down: the water must stay dark navy.
+// The same dye carries two more channels for the vents themselves (B, A): black smoke
+// from the smokers, drawn as dark billows that hide what is behind them and are lit
+// orange only near a mouth (the baked smoker light of terrainMaps.ts), and a pale
+// shimmering haze over the alkaline towers.
+// Tints are additive and toned down: the water must stay dark navy.
 import type { FrameInputs } from "../frameInputs";
 import type { Pass, RenderContext, RenderLayer } from "../frameGraph";
 import {
@@ -32,7 +36,9 @@ import {
   rgba8,
   type Program
 } from "../gl";
-import { CALM_ZONE, CHEMISTRY, PLUME_DYE } from "../tokens";
+import { geometryVentChemistry } from "../../world/worldGeometry";
+import { terrainMapsFor } from "../terrainMaps";
+import { ALKALINE, CALM_ZONE, CHEMISTRY, PLUME_DYE, SMOKE } from "../tokens";
 import { EnvFieldSource } from "./envSource";
 
 const MAX_VENTS = 16;
@@ -49,7 +55,7 @@ uniform vec2 uEnvSize;
 uniform float uHasEnv;
 uniform float uDt;
 uniform float uFlowScale;
-uniform vec2 uDecay;
+uniform vec4 uDecay;
 uniform float uPull;
 uniform float uAmbientT;
 uniform float uTurb;
@@ -58,6 +64,7 @@ uniform float uBuoy;
 uniform float uTime;
 uniform float uInjectRadius;
 uniform vec4 uVents[${MAX_VENTS}];
+uniform vec2 uVentExtra[${MAX_VENTS}]; // smoke, cool haze (per second)
 uniform int uVentCount;
 uniform float uBias;
 out vec4 outColor;
@@ -78,12 +85,12 @@ void main() {
   vec2 flowUv = (vUv * (uFlowSize - 1.0) + 0.5) / uFlowSize;
   vec2 flow = texture(uFlow, flowUv).xy * uFlowScale;
   vec4 here = texture(uPrev, vUv);
-  vec2 vel = flow + curl(world / uTurbScale) * uTurb + vec2(0.0, -uBuoy * here.g);
+  vec2 vel = flow + curl(world / uTurbScale) * uTurb + vec2(0.0, -uBuoy * (here.g + here.b * 0.4));
   vec2 back = (world - vel * uDt) / uWorld;
   vec4 d = texture(uPrev, back);
   // Past the sides or the top is open ocean: nothing flows back in.
   if (back.x < 0.0 || back.x > 1.0 || back.y < 0.0) d = vec4(0.0);
-  d.rg *= exp(-uDecay * uDt);
+  d *= exp(-uDecay * uDt);
   if (uHasEnv > 0.5) {
     vec4 env = texture(uEnv, (vUv * (uEnvSize - 1.0) + 0.5) / uEnvSize);
     float envR = env.g * ${CHEMISTRY.byteScales.R.toFixed(3)};
@@ -99,8 +106,10 @@ void main() {
     float g = exp(-dot(o, o));
     d.r += g * v.z * uDt;
     d.g += g * v.w * uDt;
+    // Smoke and haze leave the mouth as a wider puff than the solute.
+    d.ba += exp(-dot(o, o) * 0.5) * uVentExtra[i] * uDt;
   }
-  outColor = vec4(max(min(d.rg, vec2(1.6)) - uBias, vec2(0.0)), 0.0, 1.0);
+  outColor = max(min(d, vec4(1.6)) - uBias, vec4(0.0));
 }`;
 
 const HAZE_FS = `#version 300 es
@@ -121,6 +130,13 @@ uniform vec4 uAlpha; // R, O, C, T
 uniform float uCalmWidth;
 uniform float uCalmFeather;
 uniform float uCalmScale;
+uniform vec3 uSmokeCool;
+uniform vec3 uSmokeLit;
+uniform vec4 uSmoke;  // density, absorb, billows per world width, roll speed
+uniform vec3 uCoolHaze; // colour x alpha
+uniform sampler2D uLightMap;
+uniform vec3 uLightGrid; // cols, rows, cell (world px); cols = 0 without solid terrain
+uniform vec2 uSmokeLight; // gain of the baked smoker light, share lit by the smoke's own heat
 out vec4 outColor;
 ${GLSL_NOISE}
 float soft(float x, float k) { return 1.0 - exp(-max(x, 0.0) * k); }
@@ -128,7 +144,8 @@ void main() {
   // Scene rows: row 0 = bottom of the screen.
   vec2 n = vec2(vUv.x, 1.0 - vUv.y);
   vec2 world = n * uWorld;
-  vec2 dye = texture(uDye, n).rg;
+  vec4 dye4 = texture(uDye, n);
+  vec2 dye = dye4.rg;
   vec4 env = vec4(0.0);
   if (uHasEnv > 0.5) env = texture(uEnv, (n * (uEnvSize - 1.0) + 0.5) / uEnvSize);
   float R = env.g * ${CHEMISTRY.byteScales.R.toFixed(3)};
@@ -147,9 +164,30 @@ void main() {
          + uOColor * ox * uAlpha.y
          + uCColor * murk * uAlpha.z
          + uTColor * heat * uAlpha.w;
+  // Alkaline vents and cold seeps: a pale haze that shimmers as the fluids mix.
+  float shimmer = valueNoise(world / (uWorld.x / 60.0) + vec2(uTime * 0.21, -uTime * 0.9));
+  c += uCoolHaze * soft(dye4.a, 2.2) * (0.55 + 0.9 * shimmer);
+  // Black smoke: dense billows that hide what is behind them, orange where the mouth still lights them.
+  float absorb = 0.0;
+  if (dye4.b > 0.003) {
+    vec2 sq = world / (uWorld.x / uSmoke.z);
+    float billow = fbm(sq + vec2(dye.r * 0.7, uTime * uSmoke.w + dye.g * 0.9));
+    float dens = soft(dye4.b * (0.2 + 1.7 * billow), uSmoke.x);
+    // Lit by the smoker mouths (baked light map): orange near a mouth, sooty and dark above it.
+    float lit = soft(dye.g, 2.4) * uSmokeLight.y;
+    if (uLightGrid.x > 0.5) {
+      vec2 lv = texture(uLightMap, (world / uLightGrid.z + 0.5) / uLightGrid.xy).rg * 2.0 - 1.0;
+      lit = clamp(lit + smoothstep(0.45, 0.95, length(lv)) * uSmokeLight.x, 0.0, 1.0);
+    } else {
+      lit = soft(dye.g, 2.4) * 0.6;
+    }
+    vec3 smoke = mix(uSmokeCool, uSmokeLit, lit) * (0.3 + 1.6 * billow * billow + 0.4 * billow);
+    absorb = dens * uSmoke.y;
+    c = c * (1.0 - absorb) + smoke * dens;
+  }
   float calm = 1.0 - smoothstep(uCalmWidth - uCalmFeather, uCalmWidth + uCalmFeather, n.x);
   c *= mix(1.0, uCalmScale, calm);
-  outColor = vec4(c, 0.0);
+  outColor = vec4(c, absorb);
 }`;
 
 export class ChemistryLayer implements RenderLayer {
@@ -171,6 +209,11 @@ export class ChemistryLayer implements RenderLayer {
   private framesSinceFlow = 0;
   private dyeKey = "";
   private readonly vents = new Float32Array(MAX_VENTS * 4);
+  private readonly ventExtra = new Float32Array(MAX_VENTS * 2);
+  /** Baked smoker light (terrainMaps light map): lights the smoke. Null without solid terrain. */
+  private lightTexture: WebGLTexture | null = null;
+  private readonly lightFor = { variant: "", width: 0, height: 0 };
+  private readonly lightGrid = { cols: 0, rows: 0, cell: 1 };
   private ventCount = 0;
   private lastTicks = Number.NaN;
   private ticksPerSecond: number = PLUME_DYE.defaultTicksPerSecond;
@@ -181,6 +224,8 @@ export class ChemistryLayer implements RenderLayer {
     const gl = ctx.gl;
     this.dye = null;
     this.dyeKey = "";
+    this.lightTexture = null;
+    this.lightFor.width = 0;
     this.envUploaded = -1;
     this.envSize = { width: 0, height: 0 };
     this.flowSize = { width: 0, height: 0 };
@@ -219,7 +264,8 @@ export class ChemistryLayer implements RenderLayer {
     const gl = this.ctx.gl;
     const frame = pass.frame;
     gl.enable(gl.BLEND);
-    gl.blendFunc(gl.ONE, gl.ONE);
+    // Premultiplied: tints add, smoke also hides what is behind it.
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     gl.useProgram(program.handle);
     bindTexture(gl, 0, this.envTexture, program.u("uEnv"));
     bindTexture(gl, 1, this.dye.read.texture, program.u("uDye"));
@@ -236,7 +282,16 @@ export class ChemistryLayer implements RenderLayer {
     gl.uniform1f(program.u("uCalmWidth"), CALM_ZONE.widthFrac);
     gl.uniform1f(program.u("uCalmFeather"), CALM_ZONE.featherFrac);
     gl.uniform1f(program.u("uCalmScale"), CHEMISTRY.calmScale);
+    gl.uniform3fv(program.u("uSmokeCool"), SMOKE.coolRgb);
+    gl.uniform3fv(program.u("uSmokeLit"), SMOKE.litRgb);
+    gl.uniform4f(program.u("uSmoke"), SMOKE.density, SMOKE.absorb, SMOKE.billowScale, SMOKE.billowRise);
+    gl.uniform3f(program.u("uCoolHaze"), ALKALINE.hazeRgb[0] * ALKALINE.hazeAlpha, ALKALINE.hazeRgb[1] * ALKALINE.hazeAlpha, ALKALINE.hazeRgb[2] * ALKALINE.hazeAlpha);
+    this.uploadLightMap(frame);
+    bindTexture(gl, 2, this.lightTexture, program.u("uLightMap"));
+    gl.uniform3f(program.u("uLightGrid"), this.lightTexture ? this.lightGrid.cols : 0, this.lightGrid.rows, this.lightGrid.cell);
+    gl.uniform2f(program.u("uSmokeLight"), SMOKE.litGain, SMOKE.heatLit);
     this.ctx.fullscreen.draw();
+    bindTexture(gl, 2, null, null);
     bindTexture(gl, 1, null, null);
     bindTexture(gl, 0, null, null);
   }
@@ -248,6 +303,8 @@ export class ChemistryLayer implements RenderLayer {
     deleteProgram(gl, this.hazeProgram);
     if (this.envTexture) gl.deleteTexture(this.envTexture);
     if (this.flowTexture) gl.deleteTexture(this.flowTexture);
+    if (this.lightTexture) gl.deleteTexture(this.lightTexture);
+    this.lightTexture = null;
     if (this.dye) {
       deleteRenderTarget(gl, this.dye.read);
       deleteRenderTarget(gl, this.dye.write);
@@ -271,6 +328,32 @@ export class ChemistryLayer implements RenderLayer {
       }
     }
     this.lastTicks = ticks;
+  }
+
+  private uploadLightMap(frame: FrameInputs): void {
+    const built = this.lightFor;
+    if (built.variant === frame.variant && built.width === frame.worldWidth && built.height === frame.worldHeight) return;
+    built.variant = frame.variant;
+    built.width = frame.worldWidth;
+    built.height = frame.worldHeight;
+    const gl = this.ctx.gl;
+    const maps = terrainMapsFor(frame.variant, frame.worldWidth, frame.worldHeight);
+    if (!maps) {
+      if (this.lightTexture) gl.deleteTexture(this.lightTexture);
+      this.lightTexture = null;
+      this.lightGrid.cols = 0;
+      return;
+    }
+    if (!this.lightTexture) this.lightTexture = makeDataTexture(gl);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, this.lightTexture);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, maps.cols, maps.rows, 0, gl.RGBA, gl.UNSIGNED_BYTE, maps.light);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    this.lightGrid.cols = maps.cols;
+    this.lightGrid.rows = maps.rows;
+    this.lightGrid.cell = maps.cell;
   }
 
   private uploadEnv(): void {
@@ -363,6 +446,10 @@ export class ChemistryLayer implements RenderLayer {
       this.vents[o + 1] = y;
       this.vents[o + 2] = PLUME_DYE.injectRate * activity * puff * r;
       this.vents[o + 3] = PLUME_DYE.injectRate * activity * (0.6 + 0.4 * puff) * t;
+      // Smokers billow black smoke; alkaline vents release a clear fluid that only shimmers.
+      const alkaline = geometryVentChemistry(frame.variant, frame.ventSpecIndex[i]).kind === "alkaline";
+      this.ventExtra[i * 2] = alkaline ? 0 : SMOKE.inject * activity * (0.45 + 0.55 * puff);
+      this.ventExtra[i * 2 + 1] = alkaline ? ALKALINE.hazeInject * activity : 0;
     }
     this.ventCount = count;
   }
@@ -386,7 +473,7 @@ export class ChemistryLayer implements RenderLayer {
     gl.uniform1f(program.u("uDt"), this.dt);
     // Flow is world px per tick per unit at the fields' advection scale.
     gl.uniform1f(program.u("uFlowScale"), this.flowSize.width > 0 ? PLUME_DYE.advectionScale * Math.max(0, this.ticksPerSecond) : 0);
-    gl.uniform2f(program.u("uDecay"), Math.LN2 / PLUME_DYE.reductantHalfLife, Math.LN2 / PLUME_DYE.heatHalfLife);
+    gl.uniform4f(program.u("uDecay"), Math.LN2 / PLUME_DYE.reductantHalfLife, Math.LN2 / PLUME_DYE.heatHalfLife, Math.LN2 / SMOKE.halfLife, Math.LN2 / ALKALINE.hazeHalfLife);
     gl.uniform1f(program.u("uPull"), PLUME_DYE.envPull);
     gl.uniform1f(program.u("uAmbientT"), CHEMISTRY.ambientT);
     // Turbulence scales with how fast the sim runs (a paused tank holds still).
@@ -397,6 +484,7 @@ export class ChemistryLayer implements RenderLayer {
     gl.uniform1f(program.u("uTime"), frame.timeSeconds);
     gl.uniform1f(program.u("uInjectRadius"), PLUME_DYE.injectRadiusFrac * frame.worldWidth);
     gl.uniform4fv(program.u("uVents"), this.vents);
+    gl.uniform2fv(program.u("uVentExtra"), this.ventExtra);
     gl.uniform1i(program.u("uVentCount"), this.ventCount);
     gl.uniform1f(program.u("uBias"), this.dyeFloat ? 0 : 0.6 / 255);
     this.ctx.fullscreen.draw();

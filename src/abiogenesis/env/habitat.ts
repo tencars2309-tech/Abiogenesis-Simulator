@@ -11,7 +11,7 @@
 //              of wall time. Mats raise the floor for cells only (flow is frozen).
 // No randomness; habitat never draws from the sim's random stream.
 
-import type { HabitatState } from "../state";
+import type { HabitatState, MatBand } from "../state";
 import { buildCircleBuckets, circleBucketIndex, type CircleBuckets } from "../flowCache";
 import type { PoreSite } from "../../world/classicGeometry";
 
@@ -43,14 +43,128 @@ export function matHeightAt(habitat: HabitatState | undefined, x: number): numbe
   return bins[left] * (1 - t) + bins[right] * t;
 }
 
-/** Accrete or erode mats from this tick's anchored-cell counts per bin. */
-export function updateMats(habitat: HabitatState, anchoredPerBin: Uint16Array, dt: number): void {
+/**
+ * Accrete or erode mats from this tick's anchored-cell counts per bin. With `builders` (banded
+ * stromatolites), each bin's growth is also written into its layer record: `builders[bin]` is the
+ * species of an anchored cell there this tick, and `colourOf` gives a species' colour when it
+ * starts a new layer. `growth` multiplies the accretion rate (the lab's "Mat growth").
+ */
+export function updateMats(
+  habitat: HabitatState,
+  anchoredPerBin: Uint16Array,
+  dt: number,
+  builders?: (string | undefined)[],
+  colourOf?: (species: string) => number,
+  growth = 1
+): void {
   const bins = habitat.matHeight;
+  const banded = builders !== undefined && colourOf !== undefined;
+  if (banded) ensureBands(habitat);
   for (let bin = 0; bin < bins.length; bin += 1) {
     const anchored = Math.min(MAT_MAX_CELLS_PER_BIN, anchoredPerBin[bin] ?? 0);
-    if (anchored > 0) bins[bin] = Math.min(MAT_MAX_HEIGHT, bins[bin] + anchored * MAT_ACCRETION_PER_CELL * dt);
-    else if (bins[bin] > 0) bins[bin] = Math.max(0, bins[bin] - MAT_EROSION * dt);
+    const before = bins[bin];
+    if (anchored > 0) bins[bin] = Math.min(MAT_MAX_HEIGHT, before + anchored * MAT_ACCRETION_PER_CELL * growth * dt);
+    else if (before > 0) bins[bin] = Math.max(0, before - MAT_EROSION * dt);
+    if (!banded || bins[bin] === before) continue;
+    if (bins[bin] > before) layDown(habitat, bin, builders[bin], bins[bin] - before, colourOf);
+    else erode(habitat, bin, before - bins[bin]);
   }
+}
+
+/** Banded stromatolites: a new builder's growth becomes its own layer once it is this thick (px). */
+export const MAT_BAND_MIN = 0.5;
+/** At most this many layers per bin; past it the two oldest merge (the deepest record blurs). */
+export const MAT_MAX_BANDS = 16;
+const UNRECORDED = "";
+
+/** Make the band record match the heights (a mat grown before bands were on is one unrecorded layer). */
+export function ensureBands(habitat: HabitatState): void {
+  const bins = habitat.matHeight.length;
+  if (habitat.bands?.length === bins && habitat.pending?.length === bins) return;
+  habitat.bands = habitat.matHeight.map((height) => (height > 0 ? [{ species: UNRECORDED, rgb: -1, thickness: height }] : []));
+  habitat.pending = new Array<MatBand | null>(bins).fill(null);
+}
+
+function layDown(habitat: HabitatState, bin: number, builder: string | undefined, growth: number, colourOf: (species: string) => number): void {
+  const layers = habitat.bands![bin];
+  const pending = habitat.pending!;
+  const top = layers[layers.length - 1];
+  if (builder === undefined || (top && top.species === builder)) {
+    // The established builder (or growth with no builder recorded) thickens the top layer; a
+    // newcomer's unfinished layer is interrupted and joins it.
+    const waiting = pending[bin];
+    if (waiting && top) {
+      top.thickness += waiting.thickness;
+      pending[bin] = null;
+    }
+    if (top) top.thickness += growth;
+    else layers.push({ species: builder ?? UNRECORDED, rgb: builder === undefined ? -1 : colourOf(builder), thickness: growth });
+    return;
+  }
+  if (layers.length === 0) {
+    layers.push({ species: builder, rgb: colourOf(builder), thickness: growth });
+    pending[bin] = null;
+    return;
+  }
+  let waiting = pending[bin];
+  if (waiting && waiting.species === builder) waiting.thickness += growth;
+  else {
+    // A different newcomer: what the last one laid down was too thin to count, so it joins the top layer.
+    if (waiting) top.thickness += waiting.thickness;
+    waiting = pending[bin] = { species: builder, rgb: colourOf(builder), thickness: growth };
+  }
+  if (waiting.thickness < MAT_BAND_MIN) return;
+  layers.push(waiting);
+  pending[bin] = null;
+  if (layers.length > MAT_MAX_BANDS) {
+    const [a, b] = layers;
+    const keep = a.thickness >= b.thickness ? a : b;
+    layers.splice(0, 2, { species: keep.species, rgb: keep.rgb, thickness: a.thickness + b.thickness });
+  }
+}
+
+function erode(habitat: HabitatState, bin: number, loss: number): void {
+  const pending = habitat.pending!;
+  const waiting = pending[bin];
+  if (waiting) {
+    const take = Math.min(waiting.thickness, loss);
+    waiting.thickness -= take;
+    loss -= take;
+    if (waiting.thickness <= 1e-9) pending[bin] = null;
+  }
+  const layers = habitat.bands![bin];
+  while (loss > 0 && layers.length > 0) {
+    const top = layers[layers.length - 1];
+    const take = Math.min(top.thickness, loss);
+    top.thickness -= take;
+    loss -= take;
+    if (top.thickness <= 1e-9) layers.pop();
+  }
+}
+
+/** Load saved bands, dropping anything malformed (they are a record, never a cause). */
+export function normalizeMatBands(raw: unknown, bins: number): Pick<HabitatState, "bands" | "pending"> {
+  if (!isRecord(raw) || !Array.isArray(raw.bands) || raw.bands.length !== bins) return {};
+  const band = (value: unknown): MatBand | null => {
+    if (!isRecord(value)) return null;
+    const thickness = typeof value.thickness === "number" && Number.isFinite(value.thickness) ? Math.max(0, Math.min(MAT_MAX_HEIGHT, value.thickness)) : 0;
+    if (!(thickness > 0)) return null;
+    const rgb = typeof value.rgb === "number" && Number.isFinite(value.rgb) ? Math.max(-1, Math.min(0xffffff, Math.floor(value.rgb))) : -1;
+    return { species: typeof value.species === "string" ? value.species : UNRECORDED, rgb, thickness };
+  };
+  const bands = raw.bands.map((layers) => (Array.isArray(layers) ? layers.map(band).filter((b): b is MatBand => b !== null).slice(-MAT_MAX_BANDS) : []));
+  const pending = Array.isArray(raw.pending) && raw.pending.length === bins ? raw.pending.map(band) : new Array<MatBand | null>(bins).fill(null);
+  return { bands, pending };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Parse a species colour ("#rrggbb") to 0xRRGGBB, or -1. */
+export function parseHexColour(colour: string | undefined): number {
+  if (typeof colour !== "string" || !/^#[0-9a-fA-F]{6}$/.test(colour)) return -1;
+  return parseInt(colour.slice(1), 16);
 }
 
 export type PoreIndex = {

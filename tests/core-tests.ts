@@ -6,7 +6,8 @@ import {
   resetFixedStepClock
 } from "../src/abiogenesis/fixedStepClock";
 import { canPredatorEat, predationSuccessChance } from "../src/abiogenesis/features";
-import { keyDistance, transferGene } from "../src/abiogenesis/bio/genome";
+import { keyDistance } from "../src/abiogenesis/bio/genome";
+import { transferTrait } from "../src/abiogenesis/bio/heredity";
 import { MAT_BIN_WIDTH, matHeightAt, updateMats } from "../src/abiogenesis/env/habitat";
 import { SnapshotEncoder, SnapshotView, getRegisteredSnapshotExtensions } from "../src/runtime/snapshotCodec";
 import "../src/runtime/snapshotExtensions";
@@ -42,6 +43,17 @@ import {
 import { registerCodecTests } from "./codec";
 import { registerGoldenFlowTests } from "./golden-flow";
 import { registerEnvFieldTests } from "./env-fields";
+import { registerTerrariumTests } from "./terrarium";
+import { registerPerfExactnessTests } from "./perf-exactness";
+import { registerHeredityTests } from "./heredity";
+import { registerEcologyTests } from "./ecology";
+import { registerV4OffTests } from "./v4-off";
+import { registerGeneticsV4Tests } from "./genetics-v4";
+import { registerTaxonomyV4Tests } from "./taxonomy-v4";
+import { registerLineageTests } from "./lineage";
+import { registerVirusTests } from "./virus";
+import { registerPlasmidTests } from "./plasmid";
+import { registerStromatoliteTests } from "./stromatolite";
 
 declare const __ABIogenesis_SOAK__: boolean;
 
@@ -118,7 +130,8 @@ test("every environment variant resolves its intended simulation resource pack",
     "basinVentMap",
     "ecologyVentMap",
     "cavernVentMap",
-    "strataVentMap"
+    "strataVentMap",
+    "terrarium"
   ];
 
   for (const variant of variants) {
@@ -140,6 +153,10 @@ test("every environment variant resolves its intended simulation resource pack",
       assert.strictEqual(pack.bottomSeepSpecs, imageDefinition.bottomSeepSpecs);
       assert.strictEqual(pack.habitatZones, imageDefinition.habitatZones);
       assert.strictEqual(pack.imageEnvironment, imageDefinition);
+    } else if (variant === "terrarium") {
+      assert.equal(pack.vents.length, 9);
+      assert.equal(pack.bottomSeepSpecs[0]?.id, "cold_trench_seep");
+      assert.equal(pack.habitatZones[0]?.id, "smoker_core");
     } else {
       assert.equal(pack.vents.length, 8);
       assert.equal(pack.emitterSpecs[0]?.id, "microstack_left_cluster");
@@ -506,10 +523,13 @@ test("interactions: keys, graded predation odds and gene transfer (WP-43)", () =
   prey.features.cellWall = { level: 3, costMultiplier: 1 };
   assert.equal(predationSuccessChance(predator, prey), 0, "a wall three levels beyond the breach is immune");
 
-  const recipient = { genes: [{ k: "body" as const, v: [3.7, 0.5] }] };
-  const donor = { genes: [{ k: "body" as const, v: [5, 0.2] }, { k: "flagellum" as const, v: [1, 0.1] }] };
-  assert.ok(transferGene(recipient, donor, () => 0.1));
-  assert.deepEqual(recipient.genes.map((gene) => gene.k), ["body", "flagellum"], "only non-essential genes transfer");
+  // Gene transfer copies one ability the donor has and the recipient lacks; body traits never move.
+  const recipient = { ...prey, features: {}, pathways: [1, 0, 0, 0, 0], enzymeTemp: [0.5, 0.5, 0.5, 0.5, 0.5] };
+  const donor = { ...prey, baseSize: 6, features: {}, pathways: [1, 0.4, 0, 0, 0], enzymeTemp: [0.5, 0.7, 0.5, 0.5, 0.5] };
+  assert.ok(transferTrait(recipient, donor, () => 0.1));
+  assert.deepEqual(recipient.pathways, [1, 0.4, 0, 0, 0], "the donor's chemosynthesis was copied");
+  assert.equal(recipient.baseSize, prey.baseSize, "body traits do not transfer");
+  assert.ok(!transferTrait(recipient, donor, () => 0.1), "nothing left to copy");
 });
 
 test("controllers: bounded outputs, and a world with brains resumes exactly (WP-41)", () => {
@@ -527,7 +547,7 @@ test("controllers: bounded outputs, and a world with brains resumes exactly (WP-
     sim.applyCommand({ type: "seedProtocells", count: 6, x: 320, y: 150 });
     sim.applyCommand({ type: "dropUpgrade", upgradeType: "movement", x: 320, y: 150 });
     for (const cell of sim.state.protocells) {
-      cell.genome!.genes.push({ k: "controller", v: random.slice() });
+      cell.controller = random.slice();
       cell.features.movement ??= {
         flagella: [{ angle: 1, force: 0.12 }],
         interval: 60,
@@ -543,12 +563,11 @@ test("controllers: bounded outputs, and a world with brains resumes exactly (WP-
         tumbleChance: 0.02,
         tumbleStrength: 0.8
       };
-      cell.controller = cell.genome!.genes[cell.genome!.genes.length - 1].v;
       cell.ctl = createControllerState();
     }
     return sim;
   };
-  // Normalize the hand-edited world through a load so genome-derived fields (upkeep) are consistent.
+  // Normalize the hand-edited world through a load so derived fields (upkeep) are consistent.
   const uninterrupted = new AbiogenesisSim(lightweightSettings({ abiogenesisRate: 0 }), 2);
   uninterrupted.rebuildSimulationFromState(build().getSerializableSnapshot());
   for (let tick = 0; tick < 60; tick += 1) uninterrupted.step(1);
@@ -566,8 +585,8 @@ test("colonies: sticky daughters stay together and a colony is a bigger target (
   const sim = new AbiogenesisSim(lightweightSettings({ abiogenesisRate: 0, baseMutationRate: 0 }), 5);
   sim.applyCommand({ type: "seedProtocells", count: 1, x: 300, y: 120 });
   const founder = sim.state.protocells[0];
-  founder.genome!.genes.push({ k: "adhesion", v: [0, 1] });
-  // Re-attach via a save/load so expression-derived fields are refreshed.
+  founder.adhesionKin = 1;
+  // Through a save/load so derived fields (upkeep) are refreshed.
   const reloaded = new AbiogenesisSim(lightweightSettings({ abiogenesisRate: 0, baseMutationRate: 0 }), 5);
   reloaded.rebuildSimulationFromState(sim.getSerializableSnapshot());
   const cell = reloaded.state.protocells[0];
@@ -621,9 +640,9 @@ test("endosymbiosis: a kept prey gives its host a new metabolism that daughters 
   predator.baseSize = predator.size = 9;
   predator.morphology.captureRadius = 40;
   predator.features.carnivorous = { enabled: true, level: 2, costMultiplier: 1 };
-  predator.genome!.genes.push({ k: "enzyme", v: [3, 0.5, 0.5, 1] });
+  predator.pathways = [1, 0, 0, 0.5, 0];
   prey.baseSize = prey.size = 2.5;
-  prey.genome!.genes.push({ k: "enzyme", v: [2, 0.9, 0.5, 1] });
+  prey.pathways = [1, 0, 0.9, 0, 0];
   const fresh = new AbiogenesisSim(settings, 21);
   fresh.rebuildSimulationFromState(sim.getSerializableSnapshot());
   fresh.step(1);
@@ -883,6 +902,17 @@ test(`${__ABIogenesis_SOAK__ ? "soak" : "normal"} simulation maintains finite-st
 registerGoldenFlowTests(test);
 registerEnvFieldTests(test);
 registerCodecTests(test);
+registerTerrariumTests(test);
+registerPerfExactnessTests(test);
+registerHeredityTests(test);
+registerEcologyTests(test);
+registerV4OffTests(test);
+registerGeneticsV4Tests(test);
+registerTaxonomyV4Tests(test);
+registerLineageTests(test);
+registerVirusTests(test);
+registerPlasmidTests(test);
+registerStromatoliteTests(test);
 
 const suiteStartedAt = performance.now();
 for (const { name, run } of tests) {

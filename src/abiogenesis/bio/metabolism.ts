@@ -25,8 +25,13 @@ import { ENZYME } from "./genome";
 import { ENV_C, ENV_O, ENV_R, ENV_T, type EnvironmentFields } from "../env/fields";
 
 export const METABOLISM = {
-  /** Energy per tick for a perfect chemolithotroph in ideal redox conditions. */
-  chemolithRate: 0.09,
+  /**
+   * Energy per tick for a perfect chemolithotroph in ideal redox conditions. Ecology update:
+   * 0.09 -> 0.25. Oxidant-limited, 0.09 capped a perfect chemolithotroph at about half a
+   * grazer's income even at a vent mouth; now one in a typical plume earns about what a
+   * grazer does, and the first weak step (0.1) is worth ~10%.
+   */
+  chemolithRate: 0.25,
   /** Half-saturation of the redox term R*O/(R+O+k). */
   chemolithHalf: 0.04,
   /** Energy per unit of R mass consumed. */
@@ -51,8 +56,26 @@ export const METABOLISM = {
   osmotrophYield: 15,
   /** C mass per unit of unassimilated grazed energy. */
   grazeLeakCarbon: 0.02,
-  /** Specialisation trade-off: grazing efficiency lost per unit of engulf efficiency. */
+  /**
+   * C mass per unit of food energy that dissolves from drifting particles and clouds
+   * (ecology update). 0.04 = 60% of it reaches the water as usable carbon (osmotrophYield 15).
+   */
+  dissolvedFoodCarbon: 0.04,
+  /**
+   * Specialisation trade-off: grazing lost = this x engulf^2. Quadratic (evolution
+   * v3), so a weak new engulfing pathway costs a grazer little and a lineage can
+   * climb toward predation in small steps; a committed hunter (engulf 0.6+) has
+   * mostly given up grazing.
+   */
   engulfGrazePenalty: 1.5,
+  /**
+   * Ecology update: past `engulfCommitment` grazing falls off by this much per unit of
+   * engulfing. Weak scavengers (up to 0.12) lose at most 2% of their grazing; a level-1 predator
+   * (0.2) keeps 74%, engulfing 0.3 about 42%, 0.4 almost nothing. Without it a level-1 predator
+   * kept ~94% of its grazing, so once one arose its lineage replaced the grazers (runs E-G).
+   */
+  engulfCommitmentFalloff: 2.5,
+  engulfCommitment: 0.12,
   /** Width of an enzyme's thermal optimum (in temperature-field units). */
   thermalWidth: 0.22,
   /** O concentration every cell tolerates without detox genes. */
@@ -75,12 +98,34 @@ export function grazeEfficiency(profile: Pick<MetabolicProfile, "enzymes"> | und
   if (!profile?.enzymes) return 1;
   const graze = profile.enzymes[ENZYME.graze] ?? 0;
   const engulf = profile.enzymes[ENZYME.engulf] ?? 0;
-  return Math.max(0, graze * (1 - METABOLISM.engulfGrazePenalty * engulf));
+  const committed = Math.max(0, engulf - METABOLISM.engulfCommitment);
+  return Math.max(0, graze * (1 - METABOLISM.engulfGrazePenalty * engulf * engulf - METABOLISM.engulfCommitmentFalloff * committed));
 }
 
 function thermalFactor(temperature: number, optimum: number): number {
   const d = temperature - optimum;
   return Math.exp(-(d * d) / (2 * METABOLISM.thermalWidth * METABOLISM.thermalWidth));
+}
+
+/**
+ * Evolution v4, switching on demand: income per tick that pathway `k` would give at full
+ * strength at (x, y) for a cell of this size, from what the cell can sense (reductant, oxidant,
+ * light, dissolved carbon, temperature). Reads the fields only; takes nothing.
+ */
+export function pathwayPotential(k: number, enzymeTemp: number, x: number, y: number, sizeFactor: number, env: EnvironmentFields): number {
+  const temperature = env.sample(ENV_T, x, y);
+  const thermal = thermalFactor(temperature, enzymeTemp);
+  if (k === ENZYME.chemolith) {
+    const r = env.sample(ENV_R, x, y);
+    const oxidant = Math.max(0, env.sample(ENV_O, x, y)) + METABOLISM.chemolithAmbientOxidant;
+    return thermal * METABOLISM.chemolithRate * ((r * oxidant) / (r + oxidant + METABOLISM.chemolithHalf)) * sizeFactor;
+  }
+  if (k === ENZYME.photo) return thermal * METABOLISM.photoRate * env.light(x, y) * sizeFactor;
+  if (k === ENZYME.osmotroph) {
+    const c = env.sample(ENV_C, x, y);
+    return thermal * METABOLISM.osmotrophRate * (c / (c + METABOLISM.osmotrophHalf)) * sizeFactor;
+  }
+  return 0;
 }
 
 export type MetabolismResult = {

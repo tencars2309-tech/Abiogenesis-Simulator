@@ -8,7 +8,9 @@
 // Storage is pooled: arrays grow by doubling and are reused, so steady-state
 // frames allocate nothing.
 import type { AbiogenesisRenderSnapshot } from "../abiogenesis/state";
-import { CLASSIC_VENTS } from "../world/classicGeometry";
+import { geometryTerrain, geometryVentSpecs } from "../world/worldGeometry";
+import { POSE_ATTACHED, POSE_BURIED, cellPose } from "../world/cellPose";
+import type { TerrainProbe } from "../world/terrariumGeometry";
 
 export const MEMBRANE_POINTS = 16;
 export const MAX_FLAGELLA = 8;
@@ -20,7 +22,11 @@ export const CellFlag = {
   carnivore: 4,
   wall: 8,
   breach: 16,
-  parasite: 32
+  parasite: 32,
+  /** Buried in sediment (burrow gene, below the seabed line). */
+  buried: 64,
+  /** Holding on to rock with a holdfast (adhesion gene); normal in cellAnchor. */
+  attached: 128
 } as const;
 
 /** Food flag bits (FrameInputs.foodFlags). */
@@ -44,6 +50,8 @@ export type FrameInputs = {
    * `source.envFields` and per-cell fields such as `protocells[i].enzymes`.
    */
   source: AbiogenesisRenderSnapshot | null;
+  /** Environment variant of the world being drawn ("classic", "terrarium", ...). */
+  variant: string;
   /** Sim time in ticks (60 ticks = 1 s at 1x). */
   simTicks: number;
   /** Render clock in seconds (monotonic, wall time) and the frame delta. */
@@ -76,6 +84,10 @@ export type FrameInputs = {
   cellFlagellaCount: Uint8Array;
   /** MAX_FLAGELLA body-relative attachment angles per cell. */
   cellFlagellaAngles: Float32Array;
+  /** MAX_FLAGELLA evolved forces per cell (0.01..0.4): drawn as length and stiffness. */
+  cellFlagellaForces: Float32Array;
+  /** Evolved pulse interval in ticks (movement cells; drawn as beat speed). */
+  cellBeatInterval: Float32Array;
   cellImpulseFlash: Float32Array;
 
   /**
@@ -96,6 +108,8 @@ export type FrameInputs = {
   /** Endosymbiont count and the first symbiont's guild (UNKNOWN_GUILD = unknown). */
   cellSymbionts: Uint8Array;
   cellSymbiontGuild: Uint8Array;
+  /** Outward rock normal per cell (2 per cell) where CellFlag.attached is set. */
+  cellAnchor: Float32Array;
 
   foodCount: number;
   foodCapacity: number;
@@ -118,7 +132,7 @@ export type FrameInputs = {
   ventBaseActivity: Float32Array;
   /** 0-1 eruption pulse. */
   ventPulse: Float32Array;
-  /** Index into CLASSIC_VENTS (geometry), or -1. */
+  /** Index into the variant's vent specs (geometryVentSpecs), or -1. */
   ventSpecIndex: Int16Array;
 
   flowWidth: number;
@@ -133,6 +147,7 @@ export type FrameInputs = {
 export function createFrameInputs(): FrameInputs {
   return {
     source: null,
+    variant: "classic",
     simTicks: 0,
     timeSeconds: 0,
     dtSeconds: 1 / 60,
@@ -154,6 +169,8 @@ export function createFrameInputs(): FrameInputs {
     cellParasite: new Float32Array(0),
     cellFlagellaCount: new Uint8Array(0),
     cellFlagellaAngles: new Float32Array(0),
+    cellFlagellaForces: new Float32Array(0),
+    cellBeatInterval: new Float32Array(0),
     cellImpulseFlash: new Float32Array(0),
     bioSource: "none",
     cellEnzymes: new Float32Array(0),
@@ -164,6 +181,7 @@ export function createFrameInputs(): FrameInputs {
     cellHasController: new Uint8Array(0),
     cellSymbionts: new Uint8Array(0),
     cellSymbiontGuild: new Uint8Array(0),
+    cellAnchor: new Float32Array(0),
     foodCount: 0,
     foodCapacity: 0,
     foodId: new Uint32Array(0),
@@ -220,6 +238,8 @@ export function ensureCellCapacity(frame: FrameInputs, count: number): void {
   frame.cellParasite = grow(frame.cellParasite, cap);
   frame.cellFlagellaCount = grow(frame.cellFlagellaCount, cap);
   frame.cellFlagellaAngles = grow(frame.cellFlagellaAngles, cap * MAX_FLAGELLA);
+  frame.cellFlagellaForces = grow(frame.cellFlagellaForces, cap * MAX_FLAGELLA);
+  frame.cellBeatInterval = grow(frame.cellBeatInterval, cap);
   frame.cellImpulseFlash = grow(frame.cellImpulseFlash, cap);
   frame.cellEnzymes = grow(frame.cellEnzymes, cap * BIO_PATHWAYS);
   frame.cellGuild = grow(frame.cellGuild, cap);
@@ -229,6 +249,7 @@ export function ensureCellCapacity(frame: FrameInputs, count: number): void {
   frame.cellHasController = grow(frame.cellHasController, cap);
   frame.cellSymbionts = grow(frame.cellSymbionts, cap);
   frame.cellSymbiontGuild = grow(frame.cellSymbiontGuild, cap);
+  frame.cellAnchor = grow(frame.cellAnchor, cap * 2);
   frame.cellCapacity = cap;
 }
 
@@ -284,6 +305,12 @@ export function fromLegacySnapshot(
   dtSeconds: number
 ): FrameInputs {
   out.source = snapshot;
+  // Settings ride on the snapshot meta, which is not in every frame: keep the last known variant.
+  const variant = snapshot.settings?.environmentVariant;
+  if (variant && variant !== out.variant) {
+    out.variant = variant;
+    out.worldVersion += 1;
+  }
   out.simTicks = snapshot.time ?? 0;
   out.timeSeconds = timeSeconds;
   out.dtSeconds = dtSeconds;
@@ -342,7 +369,11 @@ export function fromLegacySnapshot(
     if (movement && movement.flagella) {
       const count = Math.min(MAX_FLAGELLA, movement.flagella.length);
       out.cellFlagellaCount[i] = count;
-      for (let k = 0; k < count; k += 1) out.cellFlagellaAngles[fBase + k] = movement.flagella[k].angle;
+      for (let k = 0; k < count; k += 1) {
+        out.cellFlagellaAngles[fBase + k] = movement.flagella[k].angle;
+        out.cellFlagellaForces[fBase + k] = Number.isFinite(movement.flagella[k].force) ? movement.flagella[k].force : 0.1;
+      }
+      out.cellBeatInterval[i] = Number.isFinite(movement.interval) ? movement.interval : 190;
       out.cellImpulseFlash[i] = movement.impulseFlash ?? 0;
     } else {
       out.cellFlagellaCount[i] = 0;
@@ -372,10 +403,11 @@ export function fromLegacySnapshot(
   // Vents: mouth from the shared classic geometry (vent.x is the base; the mouth leans).
   const vents = snapshot.vents;
   const ventCount = vents.length;
+  const ventSpecs = geometryVentSpecs(out.variant);
   ensureVentCapacity(out, ventCount);
   for (let i = 0; i < ventCount; i += 1) {
     const vent = vents[i];
-    const spec = i < CLASSIC_VENTS.length ? CLASSIC_VENTS[i] : null;
+    const spec = i < ventSpecs.length ? ventSpecs[i] : null;
     out.ventX[i] = vent.x + (spec ? spec.lean * width : 0);
     out.ventY[i] = vent.y;
     out.ventRadius[i] = vent.radius;
@@ -408,12 +440,26 @@ export function fromLegacySnapshot(
 // ---------------------------------------------------------------- biology adapter (WP-53)
 
 type BioCell = {
+  burrow?: number;
+  adhesionSurface?: number;
   enzymes?: number[];
   colonyId?: number;
   colonySize?: number;
   ctl?: number[];
   symbionts?: Array<{ enzymes?: number[]; guild?: number } | null | undefined>;
 };
+
+const poseProbe: TerrainProbe = { d: 0, nx: 0, ny: -1 };
+
+/** Pose (src/world/cellPose.ts) as cell flags, plus the anchor normal for attached cells. */
+function setPose(out: FrameInputs, i: number, pose: number, nx: number, ny: number): void {
+  if (pose === POSE_BURIED) out.cellFlags[i] |= CellFlag.buried;
+  else if (pose === POSE_ATTACHED) {
+    out.cellFlags[i] |= CellFlag.attached;
+    out.cellAnchor[i * 2] = nx;
+    out.cellAnchor[i * 2 + 1] = ny;
+  }
+}
 
 /** Index of the strongest pathway; ties keep the earlier (graze first). */
 function argmaxPathway(values: ArrayLike<number>, base: number): number {
@@ -446,6 +492,9 @@ export function fillBioInputs(snapshot: AbiogenesisRenderSnapshot, out: FrameInp
     const thrust = codec.find("bio.thrust");
     const symbionts = codec.find("bio.symbionts");
     const symbiontGuild = codec.find("bio.symbiontGuild");
+    const pose = codec.find("bio.pose");
+    const anchor = codec.find("bio.anchor");
+    const hasPose = !!pose && pose.length >= n && !!anchor && anchor.length >= n * 2;
     const hasEnzymes = !!enzymes && enzymes.length >= n * BIO_PATHWAYS;
     for (let i = 0; i < n; i += 1) {
       const g = guild[i] < BIO_PATHWAYS ? guild[i] : 0;
@@ -460,15 +509,21 @@ export function fillBioInputs(snapshot: AbiogenesisRenderSnapshot, out: FrameInp
       out.cellSymbionts[i] = symbionts && symbionts.length > i ? symbionts[i] : 0;
       const symGuild = symbiontGuild && symbiontGuild.length > i ? symbiontGuild[i] : 255;
       out.cellSymbiontGuild[i] = symGuild < BIO_PATHWAYS ? symGuild : UNKNOWN_GUILD;
+      if (hasPose) setPose(out, i, pose![i], anchor![i * 2] / 127, anchor![i * 2 + 1] / 127);
     }
     out.bioSource = "codec";
     return;
   }
 
   const cells = snapshot.protocells;
+  const terrain = geometryTerrain(out.variant, out.worldWidth, out.worldHeight);
   let any = false;
   for (let i = 0; i < n; i += 1) {
     const cell = cells[i] as unknown as BioCell;
+    if (terrain) {
+      const p = cellPose(terrain, cells[i].x, cells[i].y, cells[i].size, cell.burrow ?? 0, cell.adhesionSurface ?? 0, poseProbe);
+      setPose(out, i, p, poseProbe.nx, poseProbe.ny);
+    }
     const base = i * BIO_PATHWAYS;
     const enzymes = cell.enzymes;
     if (enzymes && enzymes.length > 0) {

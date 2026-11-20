@@ -87,3 +87,463 @@ body {
   }
 }
 /* --- WP-48 captions + corner readout (end) --- */
+
+/* --- Lab pane (begin) ---
+   Live controls (src/wallpaper/labPane.ts). A dark panel on the left, over the
+   desktop-icon calm zone; only the panel's own box (and the small corner hover
+   zone of its "Lab" button) takes pointer input. */
+.wp-lab,
+.wp-lab-launch-button {
+  font-family: "Segoe UI Variable Text", "Segoe UI", "Helvetica Neue", "Helvetica", Arial, sans-serif;
+  font-weight: 400;
+  letter-spacing: 0.02em;
+  color: rgba(206, 222, 230, 0.82);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+.wp-lab[hidden],
+.wp-lab-launch[hidden] {
+  display: none;
+}
+
+/* Corner hover zone: the button inside is invisible until the pointer comes near. */
+.wp-lab-launch {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 4;
+  width: 128px;
+  height: 80px;
+}
+
+.wp-lab-launch-button {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  padding: 5px 13px 6px;
+  border: 1px solid rgba(140, 190, 200, 0.28);
+  border-radius: 3px;
+  background: rgba(4, 10, 14, 0.72);
+  font-size: 12px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 500ms ease;
+}
+
+.wp-lab-launch:hover .wp-lab-launch-button,
+.wp-lab-launch-button:focus-visible {
+  opacity: 0.9;
+  transition-duration: 160ms;
+}
+
+.wp-lab {
+  position: fixed;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 5;
+  box-sizing: border-box;
+  width: min(340px, 100vw);
+  padding: 0 14px 28px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: rgba(3, 8, 12, 0.9);
+  border-right: 1px solid rgba(120, 165, 180, 0.16);
+  box-shadow: 8px 0 32px rgba(0, 0, 0, 0.45);
+  font-size: 12px;
+  line-height: 1.35;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(120, 165, 180, 0.3) transparent;
+}
+
+.wp-lab-header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin: 0 -14px;
+  padding: 13px 10px 9px 14px;
+  background: rgba(3, 8, 12, 0.96);
+}
+
+.wp-lab-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  color: rgba(222, 236, 242, 0.92);
+}
+
+.wp-lab-keys {
+  flex: 1;
+  font-size: 11px;
+  color: rgba(186, 204, 214, 0.42);
+}
+
+.wp-lab-close {
+  align-self: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: rgba(206, 222, 230, 0.6);
+  font: inherit;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.wp-lab-close:hover {
+  background: rgba(140, 190, 200, 0.12);
+  color: rgba(226, 238, 244, 0.95);
+}
+
+.wp-lab-readout {
+  padding: 2px 0 11px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: rgba(190, 208, 218, 0.55);
+  font-variant-numeric: tabular-nums;
+}
+
+.wp-lab-readout-main {
+  font-size: 15px;
+  font-weight: 300;
+  letter-spacing: 0.04em;
+  color: rgba(214, 230, 236, 0.9);
+}
+
+.wp-lab-section {
+  border-top: 1px solid rgba(120, 165, 180, 0.13);
+}
+
+.wp-lab-section > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 0 8px;
+  list-style: none;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: rgba(150, 205, 200, 0.78);
+  cursor: pointer;
+}
+
+.wp-lab-section > summary::-webkit-details-marker {
+  display: none;
+}
+
+.wp-lab-section > summary::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-right: 1px solid currentColor;
+  border-bottom: 1px solid currentColor;
+  transform: translateY(-1px) rotate(-45deg);
+  transition: transform 120ms ease;
+}
+
+.wp-lab-section[open] > summary::before {
+  transform: translateY(-2px) rotate(45deg);
+}
+
+.wp-lab-section > summary:hover {
+  color: rgba(180, 228, 222, 0.95);
+}
+
+.wp-lab-body {
+  padding: 0 0 10px;
+}
+
+.wp-lab-row {
+  display: grid;
+  grid-template-columns: 122px minmax(0, 1fr) 50px;
+  align-items: center;
+  gap: 8px;
+  min-height: 23px;
+}
+
+.wp-lab-toggle,
+.wp-lab-choice {
+  grid-template-columns: 122px minmax(0, 1fr);
+}
+
+.wp-lab-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wp-lab-value {
+  text-align: right;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: rgba(196, 214, 224, 0.62);
+}
+
+.wp-lab-row.is-locked {
+  opacity: 0.45;
+}
+
+.wp-lab-range {
+  width: 100%;
+  min-width: 0;
+  height: 16px;
+  margin: 0;
+  background: transparent;
+  cursor: pointer;
+  accent-color: #7ccfc8;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.wp-lab-range:disabled {
+  cursor: default;
+}
+
+.wp-lab-range::-webkit-slider-runnable-track {
+  height: 2px;
+  border-radius: 1px;
+  background: rgba(150, 195, 205, 0.24);
+}
+
+.wp-lab-range::-webkit-slider-thumb {
+  width: 10px;
+  height: 10px;
+  margin-top: -4px;
+  border: 0;
+  border-radius: 50%;
+  background: #7ccfc8;
+  box-shadow: 0 0 7px rgba(124, 207, 200, 0.45);
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.wp-lab-range::-moz-range-track {
+  height: 2px;
+  border-radius: 1px;
+  background: rgba(150, 195, 205, 0.24);
+}
+
+.wp-lab-range::-moz-range-thumb {
+  width: 10px;
+  height: 10px;
+  border: 0;
+  border-radius: 50%;
+  background: #7ccfc8;
+}
+
+.wp-lab-range:focus-visible,
+.wp-lab-check:focus-visible,
+.wp-lab-select:focus-visible,
+.wp-lab-button:focus-visible,
+.wp-lab-close:focus-visible,
+.wp-lab-section > summary:focus-visible {
+  outline: 1px solid rgba(124, 207, 200, 0.7);
+  outline-offset: 2px;
+}
+
+.wp-lab-check {
+  justify-self: start;
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  accent-color: #7ccfc8;
+  cursor: pointer;
+}
+
+.wp-lab-select,
+.wp-lab-button {
+  border: 1px solid rgba(140, 190, 200, 0.22);
+  border-radius: 3px;
+  background: rgba(16, 28, 36, 0.85);
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  cursor: pointer;
+}
+
+.wp-lab-select {
+  width: 100%;
+  min-width: 0;
+  padding: 2px 4px;
+  color-scheme: dark;
+}
+
+.wp-lab-buttons {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  padding-top: 6px;
+}
+
+.wp-lab-button.is-wide {
+  grid-column: 1 / -1;
+}
+
+.wp-lab-button {
+  padding: 5px 6px 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wp-lab-select:hover,
+.wp-lab-button:hover {
+  border-color: rgba(150, 205, 205, 0.5);
+  background: rgba(26, 44, 54, 0.9);
+}
+
+.wp-lab-button:active {
+  background: rgba(40, 66, 76, 0.95);
+}
+
+.wp-lab-button.is-active {
+  border-color: rgba(124, 207, 200, 0.75);
+  background: rgba(40, 84, 86, 0.6);
+  color: rgba(226, 244, 240, 0.98);
+}
+
+.wp-lab-button.is-danger {
+  border-color: rgba(230, 140, 80, 0.3);
+  color: rgba(238, 190, 156, 0.9);
+}
+
+.wp-lab-button.is-danger:hover {
+  border-color: rgba(230, 140, 80, 0.6);
+}
+
+.wp-lab-button.is-armed {
+  border-color: rgba(240, 150, 90, 0.9);
+  background: rgba(120, 52, 24, 0.7);
+  color: rgba(255, 226, 204, 0.98);
+}
+/* --- Lab pane (end) --- */
+
+/* --- Magnifier button (begin) ---
+   A small lens icon in the top-right corner: faint until the pointer is on it, lit while
+   the magnifier is on. The corner readout moves left to make room. */
+.wp-lens-button {
+  position: fixed;
+  top: 12px;
+  right: 12px;
+  z-index: 4;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid rgba(140, 190, 200, 0.22);
+  border-radius: 50%;
+  background: rgba(4, 10, 14, 0.55);
+  color: rgba(206, 232, 236, 0.9);
+  cursor: pointer;
+  opacity: 0.32;
+  transition: opacity 400ms ease, border-color 200ms ease, background 200ms ease, color 200ms ease;
+}
+
+.wp-lens-button:hover,
+.wp-lens-button:focus-visible {
+  opacity: 0.95;
+  transition-duration: 140ms;
+}
+
+.wp-lens-button.is-active {
+  opacity: 0.85;
+  border-color: rgba(160, 255, 236, 0.55);
+  background: rgba(10, 40, 44, 0.72);
+  color: rgb(196, 255, 244);
+}
+
+body.has-lens-button .wp-readout {
+  right: calc(max(24px, 2.2vw) + 40px);
+}
+/* --- Magnifier button (end) --- */
+
+/* Lab pane: a one-line readout at the top of a section (Rendering). */
+.wp-lab-note {
+  padding: 0 0 6px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: rgba(190, 208, 218, 0.55);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Lab pane: Species list (evolution v4 taxonomy) */
+.wp-lab-species {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 4px;
+}
+.wp-lab-species-row {
+  display: grid;
+  grid-template-columns: 10px 1fr auto;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.35;
+}
+.wp-lab-species-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  box-shadow: 0 0 6px currentColor;
+}
+.wp-lab-species-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wp-lab-species-common {
+  opacity: 0.65;
+}
+.wp-lab-species-count {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.8;
+}
+
+/* Lab pane: lineage chart (Muller plot) */
+.wp-lab-lineage {
+  position: relative;
+  margin-top: 2px;
+}
+.wp-lab-lineage-canvas {
+  display: block;
+  width: 100%;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.25);
+  cursor: crosshair;
+}
+.wp-lab-lineage-axis {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10.5px;
+  opacity: 0.6;
+  margin-top: 3px;
+}
+.wp-lab-lineage-tip {
+  position: absolute;
+  max-width: 220px;
+  padding: 5px 7px;
+  border-radius: 4px;
+  background: rgba(4, 18, 24, 0.94);
+  border: 1px solid rgba(140, 220, 210, 0.25);
+  font-size: 11px;
+  line-height: 1.35;
+  white-space: pre-line;
+  pointer-events: none;
+  z-index: 2;
+}

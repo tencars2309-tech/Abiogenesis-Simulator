@@ -9,7 +9,8 @@ const ENVIRONMENT_VARIANT_LABELS: Record<EnvironmentVariantId, string> = {
   basinVentMap: "Basin Vent Map",
   ecologyVentMap: "Ecology Vent Map",
   cavernVentMap: "Cavern Vent Map",
-  strataVentMap: "Strata Vent Map"
+  strataVentMap: "Strata Vent Map",
+  terrarium: "Terrarium (vent field)"
 };
 
 export type SavedSimulationSummary = {

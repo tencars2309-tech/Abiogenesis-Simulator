@@ -9,12 +9,21 @@
 //            thrust     i8   controller thrust output, -127..127 (0 without a controller)
 //            symbionts  u8   number of endosymbionts (WP-46)
 //            symbiontGuild u8 pathway of the first symbiont (255 = none)
+//            pose       u8   0 free, 1 buried in sediment, 2 attached to rock (src/world/cellPose.ts)
+//            anchor     i8x2 outward rock normal x127 for attached cells (0, 0 otherwise)
 // "env.*"  chemistry grids as bytes at flow-grid resolution: T, R, O, C
 //          (q = value / scale * 255; scales in snapshot.ext.env.scales).
 
 import type { AbiogenesisSim } from "../../abiogenesis/sim";
+import { MAT_MAX_BANDS } from "../../abiogenesis/env/habitat";
+import type { MatBand } from "../../abiogenesis/state";
 import { ENV_C, ENV_O, ENV_R, ENV_T } from "../../abiogenesis/env/fields";
 import { registerSnapshotExtension, type SectionArray } from "../snapshotCodec";
+import { POSE_ATTACHED, POSE_FREE, cellPose } from "../../world/cellPose";
+import { geometryTerrain } from "../../world/worldGeometry";
+import type { TerrainProbe } from "../../world/terrariumGeometry";
+
+const poseProbe: TerrainProbe = { d: 0, nx: 0, ny: -1 };
 
 export const ENV_BYTE_SCALES = { T: 1.2, R: 1.2, O: 0.6, C: 0.5 } as const;
 
@@ -29,7 +38,9 @@ registerSnapshotExtension({
       { name: "colonySize", type: "u8", count },
       { name: "thrust", type: "i8", count },
       { name: "symbionts", type: "u8", count },
-      { name: "symbiontGuild", type: "u8", count }
+      { name: "symbiontGuild", type: "u8", count },
+      { name: "pose", type: "u8", count },
+      { name: "anchor", type: "i8", count, components: 2 }
     ];
   },
   write(ctx, out) {
@@ -40,6 +51,11 @@ registerSnapshotExtension({
     const thrust = out.thrust as Int8Array;
     const symbionts = out.symbionts as Uint8Array;
     const symbiontGuild = out.symbiontGuild as Uint8Array;
+    const pose = out.pose as Uint8Array;
+    const anchor = out.anchor as Int8Array;
+    const sim = ctx.source as AbiogenesisSim | undefined;
+    const settings = sim?.settings;
+    const terrain = settings ? geometryTerrain(settings.environmentVariant, settings.worldWidth, settings.worldHeight) : null;
     ctx.cells.forEach((cell, index) => {
       const efficiencies = cell.enzymes ?? [1, 0, 0, 0, 0];
       let best = 0;
@@ -55,6 +71,10 @@ registerSnapshotExtension({
       thrust[index] = ctl ? Math.max(-127, Math.min(127, Math.round((ctl[6] ?? 0) * 127))) : 0;
       symbionts[index] = Math.min(255, cell.symbionts?.length ?? 0);
       symbiontGuild[index] = cell.symbionts?.length ? Math.max(0, Math.min(4, Math.floor(cell.symbionts[0].pathway))) : 255;
+      const p = terrain ? cellPose(terrain, cell.x, cell.y, cell.size, cell.burrow ?? 0, cell.adhesionSurface ?? 0, poseProbe) : POSE_FREE;
+      pose[index] = p;
+      anchor[index * 2] = p === POSE_ATTACHED ? Math.round(poseProbe.nx * 127) : 0;
+      anchor[index * 2 + 1] = p === POSE_ATTACHED ? Math.round(poseProbe.ny * 127) : 0;
     });
     return undefined;
   }
@@ -108,7 +128,35 @@ registerSnapshotExtension({
   }
 });
 // "habitat.*" (WP-31): mats (f32 px per 8-px floor bin), pores (f32 x3: x, y, radius)
-// and poreOccupancy (u8: cells sheltering in each pore this tick).
+// and poreOccupancy (u8: cells sheltering in each pore this tick). Evolution v4 banded
+// stromatolites add matBands (u8 x4, MAT_MAX_BANDS per bin, bottom up: the builder's colour and
+// the layer's top as a share of the bin's height, 255 = the surface; 0 alpha ends the bin).
+export function writeMatBands(bands: MatBand[][], pending: (MatBand | null)[] | undefined, out: Uint8Array): void {
+  out.fill(0);
+  for (let bin = 0; bin < bands.length; bin += 1) {
+    const layers = bands[bin];
+    if (layers.length === 0) continue;
+    let total = pending?.[bin]?.thickness ?? 0;
+    for (const layer of layers) total += layer.thickness;
+    if (!(total > 0)) continue;
+    let top = 0;
+    const base = bin * MAT_MAX_BANDS * 4;
+    for (let k = 0; k < layers.length && k < MAT_MAX_BANDS; k += 1) {
+      top += layers[k].thickness;
+      const last = k === layers.length - 1;
+      const rgb = layers[k].rgb;
+      const o = base + k * 4;
+      if (rgb >= 0) {
+        out[o] = (rgb >> 16) & 255;
+        out[o + 1] = (rgb >> 8) & 255;
+        out[o + 2] = rgb & 255;
+      }
+      // Pending growth (a newcomer not yet its own layer) is drawn as part of the top layer.
+      out[o + 3] = last ? 255 : Math.max(1, Math.min(254, Math.round((top / total) * 255)));
+    }
+  }
+}
+
 registerSnapshotExtension({
   name: "habitat",
   layout(ctx) {
@@ -117,6 +165,8 @@ registerSnapshotExtension({
     const pores = sim?.getPoreOccupancy();
     const specs = [];
     if (mats) specs.push({ name: "mats", type: "f32" as const, count: mats.length });
+    const bands = sim?.state.habitat?.bands;
+    if (mats && bands && bands.length === mats.length) specs.push({ name: "matBands", type: "u8" as const, count: mats.length * MAT_MAX_BANDS, components: 4 });
     if (pores) {
       specs.push({ name: "pores", type: "f32" as const, count: pores.sites.length, components: 3 });
       specs.push({ name: "poreOccupancy", type: "u8" as const, count: pores.sites.length });
@@ -127,6 +177,8 @@ registerSnapshotExtension({
     const sim = ctx.source as AbiogenesisSim | undefined;
     const mats = sim?.state.habitat?.matHeight;
     if (mats && out.mats) (out.mats as Float32Array).set(mats);
+    const habitat = sim?.state.habitat;
+    if (habitat?.bands && out.matBands) writeMatBands(habitat.bands, habitat.pending, out.matBands as Uint8Array);
     const pores = sim?.getPoreOccupancy();
     if (pores && out.pores && out.poreOccupancy) {
       const positions = out.pores as Float32Array;

@@ -1,7 +1,10 @@
 // Background and water (WP-50).
-//  - "background": vertical depth gradient (section 5 water tokens) + barely-there god
-//    rays driven by the sim light model L = surfaceLight x dayFactor x exp(-k y / H)
-//    (read from the env snapshot, so they dim at night once WP-32 drives dayFactor).
+//  - "background": vertical depth gradient (section 5 water tokens), then light and volume
+//    driven by the sim light model L = surfaceLight x dayFactor x exp(-k y / H) (read from
+//    the env snapshot, so it all goes at night): soft in-scattered light with drifting
+//    turbidity and slanted shafts, strongest over the sunlit shelf. Where the world has
+//    solid terrain its baked sky map (terrainMaps.ts) darkens the water under ledges and
+//    roofs and stops the light there, so the cave and the roofed trench read as dark water.
 //    Far parallax silhouettes live in structures.ts (they share the chimney mesh code).
 //  - "snowFar" / "snowNear": two depths of marine snow, GPU points advected by the
 //    sim's flow field (uploaded as an RG16F texture) with transform feedback.
@@ -9,7 +12,9 @@ import type { FrameInputs } from "../frameInputs";
 import type { Pass, RenderContext, RenderLayer } from "../frameGraph";
 import {
   FULLSCREEN_VS,
+  GLSL_NOISE,
   GLSL_WORLD_TO_CLIP,
+  bindTexture,
   createBuffer,
   createProgram,
   createVertexArray,
@@ -17,7 +22,8 @@ import {
   type GL,
   type Program
 } from "../gl";
-import { CALM_ZONE, GOD_RAYS, MARINE_SNOW, POST, WATER } from "../tokens";
+import { terrainMapsFor } from "../terrainMaps";
+import { CALM_ZONE, GOD_RAYS, MARINE_SNOW, POST, WATER, WATER_LIGHT } from "../tokens";
 import { readEnvLight, type EnvLight } from "./envSource";
 
 const BACKGROUND_FS = `#version 300 es
@@ -27,14 +33,19 @@ uniform vec3 uTop;
 uniform vec3 uMid;
 uniform vec3 uBottom;
 uniform float uMidStop;
-uniform float uRayAlpha;
 uniform float uTime;
 uniform float uAspect;
 uniform float uLight;
 uniform float uLightK;
-uniform vec3 uRayColor;
-uniform float uCaustic;
+uniform vec3 uRayColor;   // colour x alpha
+uniform vec3 uScatter;    // colour x alpha
+uniform vec4 uShaft;      // slant, bands per world height, drift, share kept away from the lit side
+uniform vec2 uVolume;     // turbidity (+-), water kept under rock
+uniform sampler2D uSky;
+uniform vec3 uSkyGrid;    // cols, rows, cell (world px); cols = 0 without solid terrain
+uniform vec2 uWorld;
 out vec4 outColor;
+${GLSL_NOISE}
 
 vec3 water(float depth) {
   if (depth < uMidStop) return mix(uTop, uMid, smoothstep(0.0, uMidStop, depth));
@@ -44,21 +55,24 @@ vec3 water(float depth) {
 void main() {
   float depth = 1.0 - vUv.y;
   vec3 color = water(depth);
-  // God rays: slanted soft bands from the surface, drifting slowly, fading with depth.
-  float u = vUv.x * uAspect + depth * 0.32;
-  float rays = 0.0;
-  for (int k = 0; k < ${WATER.godRayCount}; k++) {
-    float fk = float(k);
-    float center = fract(0.17 + fk * 0.233 + uTime * ${WATER.godRayDrift.toFixed(4)} * (0.6 + 0.3 * fk)) * (uAspect + 0.6) - 0.3;
-    float width = 0.035 + 0.03 * fract(fk * 0.618);
-    float band = exp(-pow((u - center) / width, 2.0));
-    rays += band * (0.55 + 0.45 * sin(uTime * 0.07 + fk * 1.7));
-  }
-  // Analytic light field, softened so the rays reach a little below L's own e-folding depth.
-  float fade = exp(-uLightK * depth) * clamp(1.0 - depth * 1.1, 0.0, 1.0);
-  // Slow caustic flicker where the rays enter, gone within the top tenth.
-  float caustic = 1.0 + uCaustic * exp(-depth * 9.0) * sin(u * 31.0 + uTime * 0.6) * sin(u * 13.0 - uTime * 0.37);
-  color += uRayColor * rays * fade * caustic * uRayAlpha * uLight;
+  // Sky transmission from the terrain bake: water under ledges and roofs is darker.
+  float sky = 1.0;
+  if (uSkyGrid.x > 0.5) sky = texture(uSky, (vec2(vUv.x, depth) * uWorld / uSkyGrid.z + 0.5) / uSkyGrid.xy).b;
+  color *= mix(uVolume.y, 1.0, sky);
+  // The sim's light model: L = surfaceLight x dayFactor x exp(-k depth).
+  float fall = exp(-uLightK * depth);
+  float open = sky * sky;
+  vec2 q = vec2(vUv.x * uAspect, depth);
+  // In-scattered light: a soft volume, thicker and thinner where particulate drifts.
+  float vol = valueNoise(q * 3.1 + vec2(uTime * 0.011, -uTime * 0.006)) * 0.6 + valueNoise(q * 7.3 + vec2(-uTime * 0.017, uTime * 0.004) + 5.0) * 0.4;
+  color += uScatter * uLight * fall * open * (1.0 + uVolume.x * (vol - 0.5) * 2.0);
+  // Light shafts: slanted soft bands from the surface, drifting slowly, strongest over the lit shelf.
+  float u = q.x + depth * uShaft.x;
+  float bands = valueNoise(vec2(u * uShaft.y + uTime * uShaft.z, uTime * 0.021)) * 0.62
+              + valueNoise(vec2(u * uShaft.y * 2.7 - uTime * uShaft.z * 1.7, 9.0 + uTime * 0.013)) * 0.38;
+  float shaft = smoothstep(0.5, 0.74, bands);
+  float side = mix(uShaft.w, 1.0, 1.0 - smoothstep(0.1, 0.6, vUv.x));
+  color += uRayColor * shaft * uLight * fall * open * side * (0.7 + 0.6 * vol);
   outColor = vec4(color, 1.0);
 }`;
 
@@ -250,6 +264,10 @@ export class BackgroundLayer implements RenderLayer {
   private readonly far = new SnowSet(MARINE_SNOW.far, 0x0f);
   private readonly near = new SnowSet(MARINE_SNOW.near, 0xa7);
   private worldKey = "";
+  /** Sky transmission of the solid terrain (terrainMaps material map), for water shade and shafts. */
+  private skyTexture: WebGLTexture | null = null;
+  private readonly skyFor = { variant: "", width: 0, height: 0 };
+  private readonly skyGrid = { cols: 0, rows: 0, cell: 1 };
   private dpr = 1;
   private readonly light: EnvLight = { surfaceLight: 1, dayFactor: 1, lightAttenuation: 4.5 };
 
@@ -260,6 +278,9 @@ export class BackgroundLayer implements RenderLayer {
     this.far.forget();
     this.near.forget();
     this.worldKey = "";
+    this.skyTexture = null;
+    this.skyFor.width = 0;
+    this.skyGrid.cols = 0;
     this.uploadedFlowVersion = -1;
     this.flowSize = { width: 0, height: 0 };
     this.gradient = createProgram(gl, "background.gradient", FULLSCREEN_VS, BACKGROUND_FS);
@@ -287,6 +308,7 @@ export class BackgroundLayer implements RenderLayer {
       this.far.rebuild(gl, frame.worldWidth, frame.worldHeight);
       this.near.rebuild(gl, frame.worldWidth, frame.worldHeight);
     }
+    this.uploadSky(frame);
     this.uploadFlow(frame);
     const program = this.snowUpdate;
     if (!program) return;
@@ -317,15 +339,22 @@ export class BackgroundLayer implements RenderLayer {
       gl.uniform3fv(program.u("uMid"), WATER.mid);
       gl.uniform3fv(program.u("uBottom"), WATER.bottom);
       gl.uniform1f(program.u("uMidStop"), WATER.midStop);
-      gl.uniform1f(program.u("uRayAlpha"), WATER.godRayAlpha);
       gl.uniform1f(program.u("uTime"), frame.timeSeconds);
       gl.uniform1f(program.u("uAspect"), frame.worldWidth / Math.max(1, frame.worldHeight));
       const light = readEnvLight(frame, this.light);
       gl.uniform1f(program.u("uLight"), Math.max(0, light.surfaceLight * light.dayFactor));
       gl.uniform1f(program.u("uLightK"), light.lightAttenuation * GOD_RAYS.depthSoftening);
-      gl.uniform3fv(program.u("uRayColor"), GOD_RAYS.rgb);
-      gl.uniform1f(program.u("uCaustic"), GOD_RAYS.caustic);
+      const ray = WATER_LIGHT.shaftAlpha;
+      gl.uniform3f(program.u("uRayColor"), GOD_RAYS.rgb[0] * ray, GOD_RAYS.rgb[1] * ray, GOD_RAYS.rgb[2] * ray);
+      const scatter = WATER_LIGHT.scatterAlpha;
+      gl.uniform3f(program.u("uScatter"), WATER_LIGHT.scatterRgb[0] * scatter, WATER_LIGHT.scatterRgb[1] * scatter, WATER_LIGHT.scatterRgb[2] * scatter);
+      gl.uniform4f(program.u("uShaft"), WATER_LIGHT.shaftSlant, WATER_LIGHT.shaftBands, WATER_LIGHT.shaftDrift, WATER_LIGHT.shaftFarSide);
+      gl.uniform2f(program.u("uVolume"), WATER_LIGHT.turbidity, WATER_LIGHT.shade);
+      gl.uniform2f(program.u("uWorld"), frame.worldWidth, frame.worldHeight);
+      gl.uniform3f(program.u("uSkyGrid"), this.skyTexture ? this.skyGrid.cols : 0, this.skyGrid.rows, this.skyGrid.cell);
+      bindTexture(gl, 0, this.skyTexture, program.u("uSky"));
       this.ctx.fullscreen.draw();
+      bindTexture(gl, 0, null, null);
       return;
     }
     const set = pass.id === "snowFar" ? this.far : this.near;
@@ -358,8 +387,40 @@ export class BackgroundLayer implements RenderLayer {
     deleteProgram(gl, this.snowUpdate);
     deleteProgram(gl, this.snowDraw);
     if (this.flowTexture) gl.deleteTexture(this.flowTexture);
+    if (this.skyTexture) gl.deleteTexture(this.skyTexture);
+    this.skyTexture = null;
     this.gradient = this.snowUpdate = this.snowDraw = null;
     this.flowTexture = null;
+  }
+
+  /** Terrain sky map (once per world size and variant); worlds without solid terrain have none. */
+  private uploadSky(frame: FrameInputs): void {
+    const built = this.skyFor;
+    if (built.variant === frame.variant && built.width === frame.worldWidth && built.height === frame.worldHeight) return;
+    built.variant = frame.variant;
+    built.width = frame.worldWidth;
+    built.height = frame.worldHeight;
+    const gl = this.ctx.gl;
+    const maps = terrainMapsFor(frame.variant, frame.worldWidth, frame.worldHeight);
+    if (!maps) {
+      if (this.skyTexture) gl.deleteTexture(this.skyTexture);
+      this.skyTexture = null;
+      this.skyGrid.cols = 0;
+      return;
+    }
+    if (!this.skyTexture) this.skyTexture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.skyTexture);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, maps.cols, maps.rows, 0, gl.RGBA, gl.UNSIGNED_BYTE, maps.material);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    this.skyGrid.cols = maps.cols;
+    this.skyGrid.rows = maps.rows;
+    this.skyGrid.cell = maps.cell;
   }
 
   private uploadFlow(frame: FrameInputs): void {

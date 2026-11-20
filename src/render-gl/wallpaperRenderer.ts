@@ -6,7 +6,7 @@
 // `renderAbiogenesisSnapshot()`), so the wallpaper loop doesn't change.
 import type { AbiogenesisRenderSnapshot } from "../abiogenesis/state";
 import { Renderer } from "../renderer";
-import { GlRenderer, type GlRendererStats } from "./glRenderer";
+import { GlRenderer, type GlRendererStats, type RenderInfo } from "./glRenderer";
 
 export type RendererKind = "gl" | "canvas";
 
@@ -17,6 +17,8 @@ export type WallpaperRenderer = {
   /** The canvas currently on screen (replaced when GL falls back to Canvas2D). */
   readonly canvas: HTMLCanvasElement;
   resize(): void;
+  /** Tier, drawing-buffer size and magnifier counts (WebGL only; null on Canvas2D). */
+  info(): RenderInfo | null;
   renderAbiogenesisSnapshot(snapshot: AbiogenesisRenderSnapshot, options?: SnapshotRenderOptions): void;
 };
 
@@ -87,6 +89,9 @@ export function createWallpaperRenderer(canvasElement: HTMLCanvasElement, option
     resize(): void {
       if (gl) gl.resize();
       else legacy?.resize();
+    },
+    info(): RenderInfo | null {
+      return gl ? gl.info() : null;
     },
     renderAbiogenesisSnapshot(snapshot, renderOptions): void {
       if (gl) {

@@ -6,7 +6,7 @@
 // documentary captions and the deep-time clock's era names.
 
 import type { AbiogenesisState, MilestoneLog, MilestoneRecord } from "./state";
-import { ENZYME } from "./bio/genome";
+import { BURROW_MIN, ENZYME, HOLDFAST_GRIP } from "./bio/genome";
 
 export const MILESTONE_SAMPLE_TICKS = 300;
 /** Deep-time scale shared with the lab clock: 1 Myr per real minute at 60 ticks/s. */
@@ -40,6 +40,8 @@ type Sample = {
   chemolithotrophs: number;
   colonial: number;
   symbiotic: number;
+  holdfasts: number;
+  burrowers: number;
   species: number;
 };
 
@@ -55,6 +57,8 @@ function sample(state: AbiogenesisState): Sample {
     chemolithotrophs: 0,
     colonial: 0,
     symbiotic: 0,
+    holdfasts: 0,
+    burrowers: 0,
     species: 0
   };
   const species = new Set<string>();
@@ -65,15 +69,17 @@ function sample(state: AbiogenesisState): Sample {
     if (cell.features.cellWall) result.walled += 1;
     if (cell.parasiteLevel > 0) result.parasites += 1;
     if (cell.controller) result.brains += 1;
+    if ((cell.adhesionSurface ?? 0) >= HOLDFAST_GRIP) result.holdfasts += 1;
+    if ((cell.burrow ?? 0) >= BURROW_MIN) result.burrowers += 1;
     if ((cell as { colonyId?: number }).colonyId !== undefined) result.colonial += 1;
     if (((cell as { symbionts?: unknown[] }).symbionts?.length ?? 0) > 0) result.symbiotic += 1;
     let best = 0;
     let guild = ENZYME.graze as number;
-    for (const gene of cell.genome?.genes ?? []) {
-      if (gene.k !== "enzyme" || gene.off) continue;
-      if ((gene.v[1] ?? 0) > best) {
-        best = gene.v[1] ?? 0;
-        guild = Math.floor(gene.v[0] ?? 0);
+    const pathways = cell.pathways ?? [1, 0, 0, 0, 0];
+    for (let pathway = 0; pathway < pathways.length; pathway += 1) {
+      if (pathways[pathway] > best) {
+        best = pathways[pathway];
+        guild = pathway;
       }
     }
     if (guild === ENZYME.photo && best >= 0.25) result.phototrophs += 1;
@@ -155,6 +161,8 @@ export function updateMilestones(state: AbiogenesisState, env?: { meanOxygen: ()
   once("first_parasites", s.parasites >= 5, "Parasites", "A lineage has begun to siphon energy from its neighbours.");
   once("chemolithotrophs", fraction(s.chemolithotrophs) >= 0.05, "Chemosynthesis", "Cells now harvest energy where vent chemistry meets oxidant.");
   once("phototrophs", fraction(s.phototrophs) >= 0.05, "Light harvesting", "A lineage has begun to live on sunlight near the surface.");
+  once("first_holdfasts", s.holdfasts >= 5 && fraction(s.holdfasts) >= 0.03, "Holdfasts", "A lineage can now cling to rock instead of drifting.");
+  once("first_burrowers", s.burrowers >= 5 && fraction(s.burrowers) >= 0.03, "Burrowers", "A lineage has begun to dig into the sediment.");
   once("first_colonies", s.colonial >= 8, "First colonies", "Daughter cells are staying together.");
   once("first_symbionts", s.symbiotic >= 1, "Endosymbiosis", "A cell has kept another alive inside it.");
   const oxygen = env ? env.meanOxygen() : 0;

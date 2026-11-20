@@ -119,19 +119,23 @@ export function computeEvolutionMetrics(state: AbiogenesisState): EvolutionMetri
 
   for (let index = 0; index < population; index += 1) {
     const cell = cells[index];
-    const genes = cell.genome?.genes ?? [];
-    genomeLength.add(genes.length);
-    const best = [0, 0, 0, 0, 0];
-    let mutator = 1;
-    for (const gene of genes) {
-      geneKindTotals[gene.k] = (geneKindTotals[gene.k] ?? 0) + 1;
-      if (gene.k === "mutator") mutator = gene.v[0] ?? 1;
-      if (gene.k === "enzyme" && !gene.off) {
-        const pathway = Math.max(0, Math.min(4, Math.floor(gene.v[0] ?? 0)));
-        best[pathway] = Math.max(best[pathway], gene.v[1] ?? 0);
-      }
-    }
-    mutatorTotal += mutator;
+    // Evolution v3: "genome length" is the number of abilities a cell carries, and
+    // "gene kinds" the share of cells carrying each (traits are the heredity now).
+    const best = (cell.pathways ?? [1, 0, 0, 0, 0]).slice(0, 5);
+    const abilities: string[] = [];
+    for (let pathway = 0; pathway < 5; pathway += 1) if (best[pathway] > 0) abilities.push(`enzyme${pathway}`);
+    if (cell.features.movement) abilities.push("flagellum");
+    if (cell.features.cellWall) abilities.push("wall");
+    if (cell.features.lyticBreach) abilities.push("breach");
+    if (cell.parasiteLevel > 0) abilities.push("parasite");
+    if (cell.parasiteResistance > 0) abilities.push("resistance");
+    if ((cell.adhesionSurface ?? 0) > 0 || (cell.adhesionKin ?? 0) > 0) abilities.push("adhesion");
+    if ((cell.burrow ?? 0) > 0) abilities.push("burrow");
+    if ((cell.detox ?? 0) > 0) abilities.push("detox");
+    if (cell.controller) abilities.push("controller");
+    genomeLength.add(abilities.length);
+    for (const kind of abilities) geneKindTotals[kind] = (geneKindTotals[kind] ?? 0) + 1;
+    mutatorTotal += cell.mutator ?? 1;
     if (cell.controller) {
       controllers += 1;
       let wiring = 0;

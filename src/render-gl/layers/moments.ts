@@ -4,6 +4,8 @@
 //  - predation  (2): a short warm flash at the prey plus a small burst of C motes
 //  - speciation (4): a brief soft bloom pulse on the founder
 //  - origin     (7): a faint warm spark at the chimney pore where life arose
+//  - virusBurst (8): evolution v4: a bright lime ring and a spray of virions where an infected cell bursts
+//  - plasmidTransfer (9): evolution v4: a short gold thread of dots from donor to recipient
 //  - milestone  (5): slow global light swell            -> applied by post (composite)
 //  - volcanic   (6): low-frequency shake <= 3 px + brief warmth -> applied by post
 // Lysis (3) is deliberately not drawn (too frequent; detritus already shows it).
@@ -24,11 +26,11 @@ import { DynamicBuffer, GLSL_WORLD_TO_CLIP, createProgram, createVertexArray, de
 import { CALM_ZONE, MOMENTS, trailAdditiveGain } from "../tokens";
 import { CLASSIC_VENTS, generatePoreSites, type PoreSite } from "../../world/classicGeometry";
 
-const EVENT = { division: 1, predation: 2, lysis: 3, speciation: 4, milestone: 5, volcanic: 6, origin: 7 } as const;
+const EVENT = { division: 1, predation: 2, lysis: 3, speciation: 4, milestone: 5, volcanic: 6, origin: 7, virusBurst: 8, plasmidTransfer: 9 } as const;
 
-const KIND = { ripple: 0, flash: 1, mote: 2, bloom: 3, spark: 4 } as const;
+const KIND = { ripple: 0, flash: 1, mote: 2, bloom: 3, spark: 4, virusRing: 5, virion: 6, bridgeDot: 7 } as const;
 type Kind = (typeof KIND)[keyof typeof KIND];
-const KIND_COUNT = 5;
+const KIND_COUNT = 8;
 
 /** Per-instance floats: x, y, half, t | kind, intensity, seed, param. */
 const FLOATS = 8;
@@ -77,8 +79,8 @@ void main() {
   float t = clamp(vT, 0.0, 1.0);
   int kind = int(vB.x + 0.5);
   float a = 0.0;
-  if (kind == 0) {
-    // Ripple: thin ring easing outward, fading as it grows.
+  if (kind == 0 || kind == 5) {
+    // Ripple (and a virus burst's ring): thin ring easing outward, fading as it grows.
     float grow = 1.0 - pow(1.0 - t, 3.0);
     float rr = mix(vB.w, 0.94, grow);
     float w = max(uRippleWidth, 1.1 * vPx);
@@ -89,8 +91,8 @@ void main() {
     float glow = exp(-d * d * 7.0);
     float core = exp(-d * d * 60.0);
     a = (glow * 0.55 + core) * pow(1.0 - t, 2.2) * smoothstep(0.0, 0.05, t);
-  } else if (kind == 2) {
-    // Mote: soft dot.
+  } else if (kind == 2 || kind == 6 || kind == 7) {
+    // Mote (and a virion, and a plasmid thread's dot): soft dot.
     float m = clamp(1.0 - d * d, 0.0, 1.0);
     a = m * m * (1.0 - t) * smoothstep(0.0, 0.1, t);
   } else if (kind == 3) {
@@ -173,7 +175,7 @@ export class MomentsLayer implements RenderLayer {
   private readonly intensity = new Float32Array(MOMENTS.poolSize);
   private readonly seed = new Float32Array(MOMENTS.poolSize);
   private readonly kindLive = new Int32Array(KIND_COUNT);
-  private readonly kindCap = [MOMENTS.maxRipples, MOMENTS.maxFlashes, MOMENTS.maxMotes, MOMENTS.maxBlooms, MOMENTS.maxSparks];
+  private readonly kindCap = [MOMENTS.maxRipples, MOMENTS.maxFlashes, MOMENTS.maxMotes, MOMENTS.maxBlooms, MOMENTS.maxSparks, MOMENTS.maxBurstRings, MOMENTS.maxVirions, MOMENTS.maxBridgeDots];
   private newRipplesThisFrame = 0;
 
   // Event dedupe.
@@ -314,6 +316,12 @@ export class MomentsLayer implements RenderLayer {
       case EVENT.origin:
         this.spawnSpark(x, y);
         return;
+      case EVENT.virusBurst:
+        this.spawnVirusBurst(x, y, value);
+        return;
+      case EVENT.plasmidTransfer:
+        this.spawnPlasmidThread(x, y, value);
+        return;
       case EVENT.milestone:
         this.triggerSwell();
         return;
@@ -347,6 +355,34 @@ export class MomentsLayer implements RenderLayer {
       if (index < 0) break;
       this.vx[index] = Math.cos(angle) * speed;
       this.vy[index] = Math.sin(angle) * speed;
+    }
+  }
+
+  private spawnVirusBurst(x: number, y: number, size: number): void {
+    const ring = MOMENTS.virusRing;
+    const r = Number.isFinite(size) && size > 0 ? size : 3.7;
+    const outer = Math.max(ring.minRadius * 2, r * ring.endScale);
+    this.spawn(KIND.virusRing, x, y, outer, Math.max(ring.minRadius, r * ring.startScale) / outer, ring.life, 1);
+    const virions = MOMENTS.virions;
+    const base = this.random() * Math.PI * 2;
+    for (let k = 0; k < virions.count; k += 1) {
+      const angle = base + (k / virions.count) * Math.PI * 2 + (this.random() - 0.5) * 0.5;
+      const speed = virions.speed * (0.6 + this.random() * 0.8);
+      const index = this.spawn(KIND.virion, x + Math.cos(angle) * r * 0.4, y + Math.sin(angle) * r * 0.4, virions.size, 0, virions.life * (0.7 + this.random() * 0.5), 0.75 + this.random() * 0.25);
+      if (index < 0) break;
+      this.vx[index] = Math.cos(angle) * speed;
+      this.vy[index] = Math.sin(angle) * speed;
+    }
+  }
+
+  private spawnPlasmidThread(x: number, y: number, packed: number): void {
+    const spec = MOMENTS.plasmid;
+    const dx = Math.floor(packed / 256) - 128;
+    const dy = (Math.round(packed) % 256) - 128;
+    for (let k = 0; k < spec.dots; k += 1) {
+      const f = (k + 0.5) / spec.dots;
+      // Dots light up in order from donor to recipient (later ones live a little longer).
+      if (this.spawn(KIND.bridgeDot, x + dx * f, y + dy * f, spec.size, 0, spec.life * (0.75 + 0.35 * f), 1) < 0) break;
     }
   }
 
@@ -416,7 +452,7 @@ export class MomentsLayer implements RenderLayer {
         continue;
       }
       this.age[i] = age;
-      if (this.kind[i] === KIND.mote) {
+      if (this.kind[i] === KIND.mote || this.kind[i] === KIND.virion) {
         this.x[i] += this.vx[i] * dt;
         this.y[i] += this.vy[i] * dt;
         this.vx[i] *= drag;
@@ -577,6 +613,9 @@ const COLORS = new Float32Array([
   ...MOMENTS.flash.rgb,
   ...MOMENTS.motes.rgb,
   ...MOMENTS.bloom.rgb,
-  ...MOMENTS.spark.rgb
+  ...MOMENTS.spark.rgb,
+  ...MOMENTS.virusRing.rgb,
+  ...MOMENTS.virions.rgb,
+  ...MOMENTS.plasmid.rgb
 ]);
-const ALPHAS = new Float32Array([MOMENTS.ripple.alpha, MOMENTS.flash.alpha, MOMENTS.motes.alpha, MOMENTS.bloom.alpha, MOMENTS.spark.alpha]);
+const ALPHAS = new Float32Array([MOMENTS.ripple.alpha, MOMENTS.flash.alpha, MOMENTS.motes.alpha, MOMENTS.bloom.alpha, MOMENTS.spark.alpha, MOMENTS.virusRing.alpha, MOMENTS.virions.alpha, MOMENTS.plasmid.alpha]);
