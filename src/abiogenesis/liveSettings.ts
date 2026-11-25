@@ -34,6 +34,9 @@ export type LiveSettingKey =
   | "baseMetabolicRate"
   | "foodEnergyValue"
   | "predatorDigestionEfficiency"
+  | "lyticBreachLevelUpChance"
+  | "evasionStrength"
+  | "wallDrag"
   | "parasiteSiphonRate";
 
 export type LiveSetting = {
@@ -52,7 +55,7 @@ export const LIVE_SETTINGS: readonly LiveSetting[] = [
   { key: "populationSoftCap", label: "Population cap", group: "Population", min: 100, max: 20000, step: 100, fallback: 2500, hint: "Where crowding stress starts. Higher holds more cells but each tick costs more." },
   { key: "crowdingCostStrength", label: "Crowding stress", group: "Population", min: 0, max: 10, step: 0.1, fallback: 1.5, hint: "How hard upkeep rises once the population passes the cap." },
   { key: "cellSpacingStrength", label: "Cell spacing", group: "Population", min: 0, max: 0.6, step: 0.01, fallback: 0.22, hint: "Push between overlapping cells (terrain worlds). 0 lets cells stack." },
-  { key: "abiogenesisRate", label: "Spontaneous origins", group: "Evolution", min: 0, max: 0.01, step: 0.00005, fallback: 1 / 4000, hint: "Chance per tick that a new protocell arises in a vent pore." },
+  { key: "abiogenesisRate", label: "Spontaneous origins", group: "Evolution", min: 0, max: 0.01, step: 0.0000001, fallback: 1 / 108_000, hint: "How often a new protocell arises on its own in a vent pore, at normal speed (faster sim speeds make it sooner). Default about once every half hour; far right is off." },
   { key: "horizontalTransferRate", label: "Gene transfer", group: "Evolution", min: 0, max: 0.001, step: 0.00001, fallback: 0, hint: "Chance per cell per tick of picking up an ability (a pathway, a flagellum, a holdfast...) from a touching neighbour. Off by default: it short-cuts gradual evolution." },
   { key: "scavengeRate", label: "Weak engulfing", group: "Evolution", min: 0, max: 0.5, step: 0.01, fallback: 0.08, hint: "How often a grazer with a weak engulfing pathway tries to swallow a much smaller neighbour (per tick). This small payoff is what lets a lineage climb toward predation step by step; 0 turns it off." },
   { key: "specialization", label: "Specialist advantage", group: "Evolution", min: 0, max: 1, step: 0.01, fallback: 0.35, hint: "How much each feeding pathway weakens the others a cell carries. Higher favours specialists (pure grazers, light-feeders, chemotrophs, hunters) over mixed feeders; 0 lets one cell do everything at no cost. Applies to cells as they are born." },
@@ -63,6 +66,9 @@ export const LIVE_SETTINGS: readonly LiveSetting[] = [
   { key: "switchingJumpRate", label: "Switching on demand", group: "Evolution", min: 0, max: 0.1, step: 0.0005, fallback: 0.02, hint: "Chance per division that a cell with two or more feeding pathways gains a weak regulator. A regulated cell runs whichever pathway pays best where it is and turns the others down, so it escapes most of the specialist trade-off, but the regulator costs upkeep and always lags behind a change. 0 turns it off." },
   { key: "plasmidJumpRate", label: "New plasmids", group: "Evolution", min: 0, max: 0.05, step: 0.0005, fallback: 0.002, hint: "Chance per division that a cell copies one of its working chemistry pathways (chemosynthesis, light, dissolved carbon) onto a plasmid: a small loop of genes it can pass to touching cells, which then work that pathway too and pay its upkeep. 0 turns new plasmids off." },
   { key: "plasmidSpread", label: "Plasmid spread", group: "Evolution", min: 0, max: 0.02, step: 0.0001, fallback: 0.001, hint: "How readily plasmids cross to touching cells (times each plasmid's own evolving transfer rate). Each crossing costs the donor energy, and a gold thread marks it. Higher values let plasmids spread whether or not they pay; 0 stops spreading." },
+  { key: "lyticBreachLevelUpChance", label: "Wall-breaker evolution", group: "Evolution", min: 0, max: 0.2, step: 0.005, fallback: 0.06, hint: "Chance per division that a predator's wall-breaker (lytic breach) climbs a level; it drops a level at 0.06. Walls climb and drop at 0.06 too, so at the default predators and walled prey race on even terms. Lower lets walls win." },
+  { key: "evasionStrength", label: "Escape by speed", group: "Evolution", min: 0, max: 1, step: 0.05, fallback: 0.6, hint: "How often a prey cell faster than its predator slips away (this share at twice the predator's speed, less when closer, none when slower). Makes speed a defence that rivals a wall; predators answer with stronger flagella. 0 turns it off." },
+  { key: "wallDrag", label: "Wall weight", group: "Evolution", min: 0, max: 0.5, step: 0.01, fallback: 0.15, hint: "How much each wall level slows a cell's swimming. With escape by speed this is the trade-off between armour and speed: walled prey are safe from weak predators but easy to catch. 0 makes walls weightless." },
   { key: "endosymbiosisChance", label: "Endosymbiosis", group: "Evolution", min: 0, max: 0.01, step: 0.0001, fallback: 0.0004, hint: "Chance that an engulfed cell is kept alive as a symbiont." },
   { key: "matGrowth", label: "Mat growth", group: "Environment", min: 0, max: 20, step: 0.5, fallback: 1, hint: "How fast cells that grip the seabed build mats and stromatolites (times the normal rate). In terrain worlds each layer is coloured by the species that laid it down, so faster growth shows those bands sooner. Mats raise the seabed for cells, up to 60 px. 0 stops new growth; old mats still slowly erode." },
   { key: "foodSupply", label: "Vent food", group: "Environment", min: 0, max: 2, step: 0.05, fallback: 1, hint: "Food particles, clouds and haze from vents and seeps, without changing their heat, chemistry or currents. Lower makes chemosynthesis, light and dissolved carbon matter more; too low and the world starves." },

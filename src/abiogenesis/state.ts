@@ -256,6 +256,13 @@ export type AbiogenesisSettings = {
   lyticBreachInitialMutationChance: number;
   lyticBreachLevelUpChance: number;
   lyticBreachLevelDownChance: number;
+  /**
+   * Escape by speed: share of attacks a prey cell twice as fast as its predator (burst speed from
+   * its flagella, sprintOf) slips away from; a slower or equal prey gets none. 0 turns it off.
+   */
+  evasionStrength: number;
+  /** Wall weight: each wall level divides a cell's flagellar thrust by (1 + wallDrag * level). 0 is weightless. */
+  wallDrag: number;
   failedPredationEnergyCost: number;
   maxParasiteLevel: number;
   maxParasiteResistance: number;
@@ -686,6 +693,11 @@ export type Protocell = {
   lineageId: number;
   speciesId: SpeciesId;
   colorGenome: ColorGenome;
+  /**
+   * Ids of this cell's last few ancestors, mother first (up to FAMILY_DEPTH); founders have none.
+   * Predators never eat close family: cells that share any of them (features.ts areFamily).
+   */
+  ancestors?: number[];
   parasiteLevel: number;
   parasiteResistance: number;
   membrane: number[];
@@ -824,7 +836,8 @@ export function shapeProtocell(c: Protocell): Protocell {
     virusTimer: c.virusTimer,
     plasmidPathway: c.plasmidPathway,
     plasmidStrength: c.plasmidStrength,
-    plasmidTransfer: c.plasmidTransfer
+    plasmidTransfer: c.plasmidTransfer,
+    ancestors: c.ancestors
   };
 }
 
@@ -970,7 +983,12 @@ export type AbiogenesisCommand =
   | { type: "setEnvironmentVariant"; value: EnvironmentVariantId }
   | { type: "setBackgroundImagePath"; value: string }
   | { type: "setBackgroundImageScale"; value: number }
-  | { type: "seedProtocells"; count: number; x?: number; y?: number }
+  /**
+   * `spot` (0..1, optional) picks where founders start when no x/y is given: which alkaline
+   * pore in terrain worlds, where along the seabed in classic ones. The wallpaper passes a
+   * random value so each new world starts somewhere new; without it the choice is fixed.
+   */
+  | { type: "seedProtocells"; count: number; x?: number; y?: number; spot?: number }
   | { type: "clearProtocells" }
   | { type: "clearFood" }
   | { type: "dropUpgrade"; upgradeType: UpgradeType; x: number; y: number }

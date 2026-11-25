@@ -5,7 +5,7 @@ import {
   createFixedStepClock,
   resetFixedStepClock
 } from "../src/abiogenesis/fixedStepClock";
-import { canPredatorEat, predationSuccessChance } from "../src/abiogenesis/features";
+import { canPredatorEat, predationSuccessChance, sprintOf, wallThrust } from "../src/abiogenesis/features";
 import { keyDistance } from "../src/abiogenesis/bio/genome";
 import { transferTrait } from "../src/abiogenesis/bio/heredity";
 import { MAT_BIN_WIDTH, matHeightAt, updateMats } from "../src/abiogenesis/env/habitat";
@@ -601,11 +601,73 @@ test("colonies: sticky daughters stay together and a colony is a bigger target (
   const colonyIds = new Set(members.map((member) => member.colonyId));
   assert.ok(colonyIds.size <= 2, "members share a colony id");
 
-  const predator = { ...members[0], id: 999_999, colonyId: undefined, colonySize: 1, size: members[0].size * 1.3 };
+  const predator = { ...members[0], id: 999_999, colonyId: undefined, colonySize: 1, size: members[0].size * 1.3, ancestors: undefined };
   predator.features = { carnivorous: { enabled: true, level: 2, costMultiplier: 1 } };
   const lone = { ...members[1], colonyId: undefined, colonySize: 1 };
   assert.ok(canPredatorEat(predator, lone), "a lone cell is fair game");
   assert.ok(!canPredatorEat(predator, members[1]), "the same cell inside a colony is too big to engulf");
+});
+
+test("predators: no predator eats its sister or a predator of its close family; other cells stay food", () => {
+  const sim = new AbiogenesisSim(lightweightSettings({ abiogenesisRate: 0 }), 3);
+  sim.applyCommand({ type: "seedProtocells", count: 2, x: 300, y: 150 });
+  const [a, b] = sim.state.protocells;
+  const hunter = (cell: typeof a, level: number, ancestors?: number[], speciesId = "species_7") =>
+    ({ ...cell, features: { ...cell.features, carnivorous: { enabled: true, level, costMultiplier: 1 } }, colonyId: undefined, colonySize: 1, ancestors, speciesId });
+  const grazer = (cell: typeof a, ancestors?: number[]) => ({ ...cell, features: {}, colonyId: undefined, colonySize: 1, ancestors });
+  const fed = { ...hunter(a, 2, [100, 50, 20]), size: b.size * 1.4 };
+  // Sisters: whichever fed first is bigger, yet neither eats the other, predator or not, whatever their species label.
+  assert.ok(!canPredatorEat(fed, hunter(b, 2, [100, 50, 20], "species_8")), "an equal-level sister with another species label");
+  assert.ok(!canPredatorEat(fed, grazer(b, [100, 50, 20])), "a sister that lost her carnivory");
+  // Close family among predators (here a cousin: same grandmother).
+  assert.ok(!canPredatorEat(fed, hunter(b, 2, [101, 50, 20], "species_8")), "a predator cousin");
+  assert.ok(canPredatorEat(fed, grazer(b, [101, 50, 20])), "a grazing cousin is still food");
+  assert.ok(!canPredatorEat(fed, hunter(b, 1, [101, 50, 20])), "a lower-level predator cousin is spared too");
+  // Unrelated predators.
+  assert.ok(!canPredatorEat(fed, hunter(b, 2, [300, 200, 90])), "same species, same level: safe");
+  assert.ok(canPredatorEat(fed, hunter(b, 2, [300, 200, 90], "species_8")), "another species at the same level: food");
+  assert.ok(canPredatorEat(fed, hunter(b, 1, [300, 200, 90])), "an unrelated lower-level predator of the same species: food, as before");
+  // Daughters remember their mother first, then her ancestors.
+  sim.state.protocells[0].energy = sim.state.protocells[0].maxEnergy;
+  const mother = sim.state.protocells[0];
+  mother.ancestors = [7, 6, 5, 4, 3, 2, 1, 0];
+  const daughter = (sim as unknown as { createInheritedCell(p: typeof a, e: number, angle: number): typeof a }).createInheritedCell(mother, 1, 0);
+  assert.deepEqual(daughter.ancestors, [mother.id, 7, 6, 5, 4, 3, 2, 1]);
+});
+
+test("arms race: walls weigh a cell down, faster prey escape slower predators, breach climbs like a wall", () => {
+  const sim = new AbiogenesisSim(lightweightSettings({ abiogenesisRate: 0 }), 5);
+  sim.applyCommand({ type: "seedProtocells", count: 2, x: 300, y: 150 });
+  const [a, b] = sim.state.protocells;
+  const swimmer = (cell: typeof a, force: number, wall = 0) => ({
+    ...cell,
+    baseSize: 3.7,
+    morphology: { ...cell.morphology, swimmingEfficiency: 1 },
+    features: {
+      movement: { ...(cell.features.movement ?? a.features.movement!), flagella: [{ angle: 0, force }], interval: 100, rhythmicBeating: undefined, pulseMode: "synchronous" as const },
+      ...(wall > 0 ? { cellWall: { level: wall, costMultiplier: 1 } } : {})
+    }
+  });
+  const settings = sim.settings;
+  assert.equal(settings.lyticBreachLevelUpChance, settings.cellWallLevelUpChance, "a breach climbs as readily as a wall");
+  assert.equal(settings.lyticBreachLevelDownChance, settings.cellWallLevelDownChance);
+  // Wall weight.
+  assert.equal(wallThrust(swimmer(a, 0.2), 0.15), 1);
+  assert.ok(Math.abs(wallThrust(swimmer(a, 0.2, 2), 0.15) - 1 / 1.3) < 1e-9, "level 2 at 0.15: thrust / 1.3");
+  assert.equal(wallThrust(swimmer(a, 0.2, 3), 0), 1, "weightless walls when wall weight is 0");
+  assert.ok(sprintOf(swimmer(a, 0.2, 2), 0.15) < sprintOf(swimmer(a, 0.2), 0.15), "a walled cell is slower");
+  assert.equal(sprintOf({ ...a, features: {} }, 0.15), 0, "no flagella, no burst speed");
+  // Escape: none for prey as slow as the predator, evasionStrength at twice its speed, off at 0.
+  const escape = (predator: typeof a, prey: typeof a) => (sim as unknown as { escapeFactor(p: typeof a, q: typeof a): number }).escapeFactor(predator, prey);
+  const hunter = swimmer(a, 0.2);
+  assert.equal(escape(hunter, swimmer(b, 0.2)), 1, "equal speed: no escape");
+  assert.equal(escape(hunter, swimmer(b, 0.1)), 1, "slower prey: no escape");
+  assert.ok(Math.abs(escape(hunter, swimmer(b, 0.4)) - (1 - settings.evasionStrength)) < 1e-9, "twice as fast: escapes evasionStrength of attacks");
+  assert.ok(Math.abs(escape(hunter, swimmer(b, 0.3)) - (1 - settings.evasionStrength / 2)) < 1e-9, "1.5x as fast: half that");
+  assert.equal(escape(hunter, swimmer(b, 0.3, 5)), 1, "a heavy wall costs a faster cell its escape");
+  assert.equal(escape(hunter, { ...b, features: {} }), 1, "no flagella: no escape");
+  settings.evasionStrength = 0;
+  assert.equal(escape(hunter, swimmer(b, 0.8)), 1, "escape by speed off");
 });
 
 test("codec extensions carry biology and chemistry to the renderer", () => {

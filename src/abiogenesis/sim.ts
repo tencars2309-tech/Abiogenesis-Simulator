@@ -2,6 +2,11 @@ import {
   applyMovementPulse,
   addMovementFlagellum,
   activateRhythmicBeating,
+  FAMILY_DEPTH,
+  areSisters,
+  familyOf,
+  sprintOf,
+  wallThrust,
   canPredatorEat,
   carnivoryLevel,
   createInitialMovementTrait,
@@ -179,7 +184,9 @@ const DEFAULT_SETTINGS: AbiogenesisSettings = {
   baseMutationRate: 0.18,
   metabolicSizeExponent: 2.25,
   divisionSizeExponent: 2,
-  abiogenesisRate: 1 / 4000,
+  // About once every half hour at normal speed (60 ticks/s); the founder cell is the one at the start.
+  // Was 1 / 4000 (about once a minute), which kept new lineages popping up all the time.
+  abiogenesisRate: 1 / 108_000,
   populationSoftCap: 2500,
   crowdingCostStrength: 1.5,
   parasiteKeyTolerance: 4,
@@ -231,8 +238,14 @@ const DEFAULT_SETTINGS: AbiogenesisSettings = {
   cellWallLevelUpChance: 0.06,
   cellWallLevelDownChance: 0.06,
   lyticBreachInitialMutationChance: 0.002,
-  lyticBreachLevelUpChance: 0.02,
+  // Arms race: a breach climbs as readily as a wall (was 0.02, three times likelier to drop a level
+  // than gain one, so predators almost never answered walled prey and walls swept the prey).
+  lyticBreachLevelUpChance: 0.06,
   lyticBreachLevelDownChance: 0.06,
+  // Two ways for prey to survive a predator that cost against each other: armour (a wall, which
+  // also weighs the cell down) and speed (escape from slower predators). See escapeFactor.
+  evasionStrength: 0.6,
+  wallDrag: 0.15,
   failedPredationEnergyCost: 0.5,
   maxParasiteLevel: 3,
   maxParasiteResistance: 3,
@@ -1109,7 +1122,7 @@ export class AbiogenesisSim {
         }
         break;
       case "seedProtocells":
-        this.seedProtocells(command.count, command.x, command.y);
+        this.seedProtocells(command.count, command.x, command.y, command.spot);
         break;
       case "clearProtocells":
         this.state.protocells = [];
@@ -3098,7 +3111,7 @@ export class AbiogenesisSim {
       applyMovementPulse(
         cell,
         dt,
-        MOVEMENT_IMPULSE_SCALE * thrustGate,
+        MOVEMENT_IMPULSE_SCALE * thrustGate * wallThrust(cell, this.settings.wallDrag),
         this.settings.movementImpulseCostMultiplier * thrustGate,
         this.settings.movementMinImpulseCost
       );
@@ -3895,7 +3908,7 @@ export class AbiogenesisSim {
     if (!prey) return;
 
     ensureEnergyFields(prey, this.settings);
-    if (random() > predationSuccessChance(predator, prey)) {
+    if (random() > predationSuccessChance(predator, prey) * this.escapeFactor(predator, prey)) {
       predator.energy -= this.settings.failedPredationEnergyCost;
       const dx = prey.x - predator.x;
       const dy = prey.y - predator.y;
@@ -3943,6 +3956,23 @@ export class AbiogenesisSim {
   }
 
   /**
+   * Share of a successful attack that still lands once the prey's speed is counted. A prey cell
+   * faster than its predator (burst speed from its flagella, slowed by any wall) escapes up to
+   * evasionStrength of attacks, fully at twice the predator's speed; equal or slower prey get no
+   * escape. With walls weighing cells down this makes armour and speed rival defences, and a
+   * predator answers each differently (a breach, or a stronger stroke).
+   */
+  private escapeFactor(predator: Protocell, prey: Protocell): number {
+    const strength = this.settings.evasionStrength;
+    if (!(strength > 0)) return 1;
+    const preySpeed = sprintOf(prey, this.settings.wallDrag);
+    if (preySpeed <= 0) return 1;
+    const predatorSpeed = sprintOf(predator, this.settings.wallDrag);
+    const edge = predatorSpeed > 0 ? preySpeed / predatorSpeed - 1 : 1;
+    return 1 - Math.min(1, strength) * clamp(edge, 0, 1);
+  }
+
+  /**
    * A grazer with weak engulfing (SCAVENGE) swallows a much smaller, unwalled, non-predator
    * neighbour outside its own colony. Weaker than predation in every way: smaller prey, lower
    * odds, a share of the prey's energy that grows with engulfing.
@@ -3959,7 +3989,7 @@ export class AbiogenesisSim {
       if (prey.id === cell.id || deadIds.has(prey.id) || retiredIds.has(prey.id)) return;
       if (prey.features.carnivorous || prey.features.cellWall) return;
       if (cell.colonyId !== undefined && prey.colonyId === cell.colonyId) return;
-      if (effectivePreySize(prey) >= maxPreySize) return;
+      if (effectivePreySize(prey) >= maxPreySize || areSisters(cell, prey)) return;
       const dx = prey.x - cell.x;
       const dy = prey.y - cell.y;
       const distanceSq = dx * dx + dy * dy;
@@ -4364,6 +4394,7 @@ export class AbiogenesisSim {
       plasmidPathway: traits.plasmidPathway,
       plasmidStrength: traits.plasmidStrength,
       plasmidTransfer: traits.plasmidTransfer,
+      ancestors: familyOf(parent),
       // A daughter starts in its parent's regulatory state (cytoplasm is inherited).
       expression: traits.switching && parent.expression ? parent.expression.slice() : undefined,
       grazeRate: traits.switching ? parent.grazeRate : undefined,
@@ -4484,14 +4515,15 @@ export class AbiogenesisSim {
     return this.terrain;
   }
 
-  private seedProtocells(count: number, x?: number, y?: number): void {
+  private seedProtocells(count: number, x?: number, y?: number, spot?: number): void {
+    const where = typeof spot === "number" && Number.isFinite(spot) ? clamp(spot, 0, 0.999999) : undefined;
     for (let index = 0; index < count; index += 1) {
-      const { x: spawnX, y: spawnY } = this.protocellSpawnPoint(index, count, x, y);
+      const { x: spawnX, y: spawnY } = this.protocellSpawnPoint(index, count, x, y, where);
       this.state.protocells.push(createFounderCell(this.state, this.settings, spawnX, spawnY));
     }
   }
 
-  private protocellSpawnPoint(index: number, count: number, x?: number, y?: number): { x: number; y: number } {
+  private protocellSpawnPoint(index: number, count: number, x?: number, y?: number, spot?: number): { x: number; y: number } {
     if (x === undefined && y === undefined && usesImageMappedEnvironment(this.settings)) {
       const candidates = this.state.habitatZones.filter((zone) =>
         zone.kind === "basin" || zone.kind === "plumeEdge" || zone.kind === "ventCore" || zone.kind === "channel"
@@ -4513,11 +4545,13 @@ export class AbiogenesisSim {
     if (x === undefined && y === undefined && this.terrainFor()) {
       // Seeded founders start where life starts: at the mouths of the alkaline pores.
       this.poreSitesForWorld();
-      const pore = this.originPores[(index * 7 + 3) % Math.max(1, this.originPores.length)];
+      const pores = Math.max(1, this.originPores.length);
+      const first = spot === undefined ? 3 : Math.floor(spot * pores);
+      const pore = this.originPores[(index * 7 + first) % pores];
       if (pore) return { x: pore.x + pore.nx * (FOUNDER_SIZE + 2), y: pore.y + pore.ny * (FOUNDER_SIZE + 2) };
     }
 
-    const slot = count === 1 ? 0.5 : (index + 0.5) / count;
+    const slot = spot !== undefined ? (spot + index / Math.max(1, count)) % 1 : count === 1 ? 0.5 : (index + 0.5) / count;
     const spawnX = x ?? this.settings.worldWidth * (0.2 + slot * 0.6 + randomBetween(-0.02, 0.02));
     const floorY = substrateSurfaceY(spawnX, this.settings.worldWidth, this.settings.worldHeight, this.settings);
     const spawnY = y ?? Math.min(floorY - FOUNDER_SIZE - 8, this.settings.worldHeight * (0.42 + random() * 0.12));
@@ -5083,6 +5117,10 @@ function normalizeLoadedSettings(input: unknown): AbiogenesisSettings {
   settings.metabolicSizeExponent = finiteNumber(settings.metabolicSizeExponent, DEFAULT_SETTINGS.metabolicSizeExponent, 0, 4);
   settings.divisionSizeExponent = finiteNumber(settings.divisionSizeExponent, DEFAULT_SETTINGS.divisionSizeExponent, 0, 4);
   settings.abiogenesisRate = finiteNumber(settings.abiogenesisRate, DEFAULT_SETTINGS.abiogenesisRate, 0, 1);
+  // A save made at the old default (1/4000, about once a minute) takes the new one; a chosen rate stays.
+  if (settings.abiogenesisRate === 1 / 4000) settings.abiogenesisRate = DEFAULT_SETTINGS.abiogenesisRate;
+  // Likewise the old breach odds (0.02), under which predators could not answer walls.
+  if (settings.lyticBreachLevelUpChance === 0.02) settings.lyticBreachLevelUpChance = DEFAULT_SETTINGS.lyticBreachLevelUpChance;
   settings.populationSoftCap = finiteNumber(settings.populationSoftCap, DEFAULT_SETTINGS.populationSoftCap, 50, 100_000);
   settings.crowdingCostStrength = finiteNumber(settings.crowdingCostStrength, DEFAULT_SETTINGS.crowdingCostStrength, 0, 20);
   settings.parasiteKeyTolerance = Math.round(finiteNumber(settings.parasiteKeyTolerance, DEFAULT_SETTINGS.parasiteKeyTolerance, 0, 16));
@@ -5830,6 +5868,9 @@ function restoreHeritableTraits(cell: Protocell, input: Record<string, unknown>,
       cell.plasmidPathway = cell.plasmidStrength = cell.plasmidTransfer = undefined;
     }
     cell.virusStrain = cell.virusTimer === undefined ? undefined : Math.floor(finiteNumber(input.virusStrain, 0, 0, Number.MAX_SAFE_INTEGER));
+    cell.ancestors = Array.isArray(input.ancestors) && input.ancestors.length > 0
+      ? input.ancestors.slice(0, FAMILY_DEPTH).map((id) => Math.floor(finiteNumber(id, 0, 0, Number.MAX_SAFE_INTEGER)))
+      : undefined;
     // Before genomes, a carnivore's level lived only on features.carnivorous: carry it into engulfing.
     if (!Array.isArray(input.pathways) && cell.features.carnivorous && !savedEnzymes) {
       cell.pathways[ENZYME.engulf] = Math.min(1, (cell.features.carnivorous.level + 0.5) / Math.max(1, Math.floor(settings.maxPredatorLevel)));

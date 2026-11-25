@@ -57,7 +57,7 @@
   },
   "readout": {
     "type": "checkbox",
-    "value": false,
+    "value": true,
     "text": "Deep-time readout"
   },
   "lowPower": {

@@ -241,16 +241,60 @@ export function effectivePreySize(prey: Protocell): number {
   return prey.size * Math.sqrt(Math.max(1, prey.colonySize ?? 1));
 }
 
+/** How many generations back a cell remembers its ancestors (8). */
+export const FAMILY_DEPTH = 8;
+
+/** A daughter's ancestors: her mother, then her mother's own, newest first. */
+export function familyOf(mother: Protocell): number[] {
+  const up = mother.ancestors;
+  const family = [mother.id];
+  if (up) for (let k = 0; k < up.length && family.length < FAMILY_DEPTH; k += 1) family.push(up[k]);
+  return family;
+}
+
+/**
+ * Close family: the two cells share an ancestor within FAMILY_DEPTH generations (sisters,
+ * cousins, aunts and nieces, and further). A predator never eats a predator of its close
+ * family, nor its own sister (canPredatorEat; scavengers spare sisters too). Daughters are new
+ * cells of slightly different sizes (each mutated on its own), so whichever fed first could
+ * otherwise swallow the other, and a small predator family ate itself and could not grow past a
+ * cell or two. Species labels cannot tell kin: a family of near-identical predators is often
+ * split across several species, and a daughter can lose her carnivory. In 10k-tick checks every
+ * predator killed by an equal-level predator had been close family. Grazing relatives stay food:
+ * a new predator arises among them, and they are what lets it get started.
+ */
+export function areFamily(a: Protocell, b: Protocell): boolean {
+  const fa = a.ancestors;
+  const fb = b.ancestors;
+  if (!fa || !fb) return false;
+  for (let i = 0; i < fa.length; i += 1) {
+    const id = fa[i];
+    for (let j = 0; j < fb.length; j += 1) if (fb[j] === id) return true;
+  }
+  return false;
+}
+
+/** Daughters of the same division. */
+export function areSisters(a: Protocell, b: Protocell): boolean {
+  const ma = a.ancestors?.[0];
+  return ma !== undefined && ma === b.ancestors?.[0];
+}
+
 export function canPredatorEat(predator: Protocell, prey: Protocell): boolean {
   if (predator.id === prey.id) return false;
   if (!isCarnivorous(predator)) return false;
   // WP-45: a colony is effectively a bigger target than any one of its members.
   if (effectivePreySize(prey) >= predator.size) return false;
+  if (isCarnivorous(prey) ? areFamily(predator, prey) : areSisters(predator, prey)) return false;
 
   if (isCarnivorous(prey)) {
     // Ecology update: equal levels too (the size rule above still applies). With only lower levels
     // edible, becoming a level-1 predator was a shield: in long runs nearly every cell crossed the
     // threshold for protection, not food (prey 1% of income), and the grazers vanished.
+    // Not within a species, though: there it takes a higher level, as before. Two sisters are at
+    // the same level, and whichever fed first had grown big enough to eat the other, so predator
+    // lineages ate their own daughters and could not grow past a cell or two.
+    if (predator.speciesId === prey.speciesId) return carnivoryLevel(predator) > carnivoryLevel(prey);
     return carnivoryLevel(predator) >= carnivoryLevel(prey);
   }
 
@@ -261,6 +305,28 @@ export function canPredatorEat(predator: Protocell, prey: Protocell): boolean {
 
   const breachLevel = Math.max(0, Math.floor(predator.features.lyticBreach?.level ?? 0));
   return wallLevel - breachLevel <= 2;
+}
+
+/** Thrust left to a cell under its wall: 1 / (1 + wallDrag * wall level). */
+export function wallThrust(cell: Protocell, wallDrag: number): number {
+  const wall = cell.features.cellWall?.level ?? 0;
+  return wall > 0 && wallDrag > 0 ? 1 / (1 + wallDrag * Math.floor(wall)) : 1;
+}
+
+/**
+ * Burst speed from a cell's own flagella: the thrust of one beat (one flagellum at a time when
+ * beating in a pattern) against its size, per tick of its beat interval, slowed by any wall.
+ * Comparable between cells, not a velocity. 0 without flagella.
+ */
+export function sprintOf(cell: Protocell, wallDrag: number): number {
+  const movement = cell.features.movement;
+  if (!movement?.flagella.length) return 0;
+  let force = 0;
+  for (const flagellum of movement.flagella) force += flagellum.force;
+  if (movement.rhythmicBeating?.enabled && movement.pulseMode === "pattern" && movement.flagella.length > 1) force /= movement.flagella.length;
+  const swimEfficiency = clamp(cell.morphology?.swimmingEfficiency ?? 1, 0.6, 1.4);
+  const sizePenalty = clamp(3.7 / Math.max(1, cell.baseSize), 0.58, 1.25) * swimEfficiency;
+  return (1000 * force * sizePenalty * wallThrust(cell, wallDrag)) / Math.max(40, movement.interval);
 }
 
 function getActiveFlagella(movement: MovementTrait): Flagellum[] {

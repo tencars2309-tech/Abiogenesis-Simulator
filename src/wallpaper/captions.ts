@@ -3,8 +3,10 @@
 // Captions: a small, low-contrast DOM overlay in the lower left, just right of the
 // desktop-icon calm zone. Each milestone the sim detects fades in, holds ~8 s and
 // fades out; several queue. e.g. "First predators · 3.21 Ga" over a one-line detail.
-// Readout (off by default): deep time ("3.21 Ga"), the era name from the milestones
-// this world has reached (currentEra) and the population, in the top-right corner.
+// Readout (on by default): deep time ("3.21 Ga"), the era name from the milestones
+// this world has reached (currentEra) and the population, bottom right, level with the
+// captions. Above it, now and then, the wallpaper's name fades in beside a softly pulsing
+// protocell, in the same faint style.
 //
 // Cheap by construction: observe() is called every rendered frame but returns
 // immediately except every CAPTIONS.pollMs (<= 2 Hz); the DOM is touched only when
@@ -15,8 +17,8 @@
 // src/runtime/extensions/milestonesSnapshot.ts). Records that predate the first
 // observed frame (a restored save) are never captioned.
 //
-// URL params (read in main.ts): captions=0 disables captions, readout=1 enables the
-// readout, demoMoments=1 (dev only) queues two sample captions for review.
+// URL params (read in main.ts): captions=0 disables captions, readout=0 hides the
+// readout, title=0 hides the name, demoMoments=1 (dev only) queues two sample captions.
 import type { AbiogenesisRenderSnapshot, MilestoneLog, MilestoneRecord } from "../abiogenesis/state";
 import { currentEra, formatDeepTime } from "../abiogenesis/milestones";
 import type { MilestonesSnapshotExt } from "../runtime/extensions/milestonesSnapshot";
@@ -25,6 +27,8 @@ import { CAPTIONS } from "../render-gl/tokens";
 export type CaptionOptions = {
   captions: boolean;
   readout: boolean;
+  /** The wallpaper's name with a pulsing protocell, shown now and then. */
+  title: boolean;
   /** Dev only: queue sample captions at fixed times after start. */
   demo: boolean;
 };
@@ -43,7 +47,7 @@ const DEMO_CAPTIONS: Array<{ atMs: number; title: string; detail: string }> = [
 ];
 
 export function createCaptionOverlay(options: CaptionOptions): CaptionOverlay | null {
-  if (!options.captions && !options.readout) return null;
+  if (!options.captions && !options.readout && !options.title) return null;
   const timers = new Set<number>();
   const later = (fn: () => void, ms: number): void => {
     const id = window.setTimeout(() => {
@@ -107,10 +111,39 @@ export function createCaptionOverlay(options: CaptionOptions): CaptionOverlay | 
 
   // ---------------------------------------------------------------- readout
 
+  // Bottom-right corner: the name (now and then) over the readout. The name keeps its line while
+  // faded out, so the readout never jumps.
+  let cornerRoot: HTMLDivElement | null = null;
   let readoutRoot: HTMLDivElement | null = null;
   let timeEl: HTMLDivElement | null = null;
   let eraEl: HTMLDivElement | null = null;
-  if (options.readout) {
+  if (options.readout || options.title) {
+    cornerRoot = document.createElement("div");
+    cornerRoot.className = "wp-corner";
+    document.body.append(cornerRoot);
+  }
+  if (cornerRoot && options.title) {
+    const title = document.createElement("div");
+    title.className = "wp-title";
+    title.style.setProperty("--wp-caption-in", `${CAPTIONS.fadeInMs}ms`);
+    title.style.setProperty("--wp-caption-out", `${CAPTIONS.fadeOutMs}ms`);
+    const cell = document.createElement("span");
+    cell.className = "wp-title-cell";
+    cell.setAttribute("aria-hidden", "true");
+    const name = document.createElement("span");
+    name.className = "wp-title-name";
+    name.textContent = CAPTIONS.titleText;
+    title.append(cell, name);
+    cornerRoot.append(title);
+    const showTitle = (): void => {
+      void title.offsetWidth;
+      title.classList.add("is-visible");
+      later(() => title.classList.remove("is-visible"), CAPTIONS.fadeInMs + CAPTIONS.titleHoldMs);
+      later(showTitle, CAPTIONS.titleEveryMs);
+    };
+    later(showTitle, CAPTIONS.titleFirstMs);
+  }
+  if (cornerRoot && options.readout) {
     readoutRoot = document.createElement("div");
     readoutRoot.className = "wp-readout";
     timeEl = document.createElement("div");
@@ -118,7 +151,7 @@ export function createCaptionOverlay(options: CaptionOptions): CaptionOverlay | 
     eraEl = document.createElement("div");
     eraEl.className = "wp-readout-era";
     readoutRoot.append(timeEl, eraEl);
-    document.body.append(readoutRoot);
+    cornerRoot.append(readoutRoot);
   }
 
   // ---------------------------------------------------------------- polling
@@ -176,7 +209,7 @@ export function createCaptionOverlay(options: CaptionOptions): CaptionOverlay | 
       for (const id of timers) window.clearTimeout(id);
       timers.clear();
       captionRoot?.remove();
-      readoutRoot?.remove();
+      cornerRoot?.remove();
     }
   };
 }

@@ -36,7 +36,11 @@ const PINNED: Partial<AbiogenesisSettings> = {
   foodDissolveRate: 0.0012,
   scavengeRate: 0.08,
   specialization: 0.35,
-  evolutionaryJumpRate: 0.05
+  evolutionaryJumpRate: 0.05,
+  abiogenesisRate: 1 / 4000,
+  lyticBreachLevelUpChance: 0.02,
+  evasionStrength: 0,
+  wallDrag: 0
 };
 
 export const V4_OFF_TICKS = 1500;

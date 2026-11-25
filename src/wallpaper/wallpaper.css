@@ -20,7 +20,7 @@ body {
    Minimal documentary overlay: thin, small, low contrast. Captions sit just right
    of the left calm zone (desktop icons, 18% + feather) and above the taskbar. */
 .wp-caption,
-.wp-readout {
+.wp-corner {
   position: fixed;
   z-index: 2;
   pointer-events: none;
@@ -65,14 +65,76 @@ body {
   letter-spacing: 0.04em;
 }
 
-.wp-readout {
-  top: max(20px, 2.8vh);
+/* Bottom right, level with the captions on the left, over the empty dark rock: the name now and then, then the readout. */
+.wp-corner {
   right: max(24px, 2.2vw);
+  bottom: max(72px, 9vh);
   text-align: right;
+}
+
+.wp-readout {
   font-size: clamp(11px, 0.62vw, 16px);
   line-height: 1.5;
   color: rgba(196, 214, 224, 0.42);
   font-variant-numeric: tabular-nums;
+}
+
+.wp-title {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.7em;
+  margin-bottom: 0.55em;
+  font-size: clamp(13px, 0.86vw, 22px);
+  letter-spacing: 0.42em;
+  text-transform: uppercase;
+  color: rgba(206, 222, 230, 0.55);
+  opacity: 0;
+  transform: translateY(4px);
+  transition:
+    opacity var(--wp-caption-out, 2400ms) ease-in-out,
+    transform var(--wp-caption-out, 2400ms) ease-in-out;
+}
+
+.wp-title.is-visible {
+  opacity: 1;
+  transform: translateY(0);
+  transition:
+    opacity var(--wp-caption-in, 1600ms) ease-out,
+    transform var(--wp-caption-in, 1600ms) ease-out;
+}
+
+/* A small protocell: a translucent membrane round a faint core, breathing, with a soft ring now and then. */
+.wp-title-cell {
+  position: relative;
+  flex: none;
+  width: 0.95em;
+  height: 0.95em;
+  border-radius: 50%;
+  border: 1px solid rgba(160, 255, 236, 0.5);
+  background: radial-gradient(circle at 42% 40%, rgba(196, 255, 244, 0.55) 0 18%, rgba(110, 210, 200, 0.18) 46%, rgba(60, 140, 150, 0.06) 72%);
+  box-shadow: 0 0 10px rgba(120, 240, 220, 0.25);
+  animation: wp-cell-breathe 3.6s ease-in-out infinite;
+}
+
+.wp-title-cell::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: 50%;
+  border: 1px solid rgba(160, 255, 236, 0.45);
+  animation: wp-cell-ring 3.6s ease-out infinite;
+}
+
+@keyframes wp-cell-breathe {
+  0%, 100% { transform: scale(0.9); box-shadow: 0 0 6px rgba(120, 240, 220, 0.16); }
+  50% { transform: scale(1.06); box-shadow: 0 0 14px rgba(120, 240, 220, 0.38); }
+}
+
+@keyframes wp-cell-ring {
+  0%, 45% { transform: scale(1); opacity: 0; }
+  50% { opacity: 0.8; }
+  100% { transform: scale(2.3); opacity: 0; }
 }
 
 .wp-readout-time {
@@ -82,8 +144,14 @@ body {
 
 @media (prefers-reduced-motion: reduce) {
   .wp-caption,
-  .wp-caption.is-visible {
+  .wp-caption.is-visible,
+  .wp-title,
+  .wp-title.is-visible {
     transform: none;
+  }
+  .wp-title-cell,
+  .wp-title-cell::after {
+    animation: none;
   }
 }
 /* --- WP-48 captions + corner readout (end) --- */
@@ -467,10 +535,59 @@ body {
   color: rgb(196, 255, 244);
 }
 
-body.has-lens-button .wp-readout {
-  right: calc(max(24px, 2.2vw) + 40px);
-}
 /* --- Magnifier button (end) --- */
+
+/* --- Watch mode (src/wallpaper/watchButton.ts) --- */
+.wp-watch-button {
+  position: fixed;
+  top: 12px;
+  right: 12px;
+  z-index: 4;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid rgba(140, 190, 200, 0.22);
+  border-radius: 50%;
+  background: rgba(4, 10, 14, 0.55);
+  color: rgba(206, 232, 236, 0.9);
+  cursor: pointer;
+  opacity: 0.32;
+  transition: opacity 400ms ease, border-color 200ms ease, background 200ms ease;
+}
+body.has-lens-button .wp-watch-button {
+  right: 52px;
+}
+.wp-watch-button:hover,
+.wp-watch-button:focus-visible {
+  opacity: 0.95;
+  transition-duration: 140ms;
+}
+/* Watching: only the world (and its captions). The exit icon sits in the corner while the pointer moves. */
+body.watching .wp-lab,
+body.watching .wp-lab-launch,
+body.watching .wp-lens-button {
+  display: none;
+}
+body.watching .wp-watch-button,
+body.watching.has-lens-button .wp-watch-button {
+  right: 12px;
+  opacity: 0.5;
+}
+body.watching .wp-watch-button:hover {
+  opacity: 0.95;
+}
+body.watching.watch-idle .wp-watch-button {
+  opacity: 0;
+  pointer-events: none;
+  transition-duration: 900ms;
+}
+body.watching.watch-idle,
+body.watching.watch-idle * {
+  cursor: none;
+}
+/* --- Watch mode (end) --- */
 
 /* Lab pane: a one-line readout at the top of a section (Rendering). */
 .wp-lab-note {

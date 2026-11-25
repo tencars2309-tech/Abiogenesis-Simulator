@@ -788,7 +788,12 @@ export const CAPTIONS = {
   maxQueue: 6,
   /** DOM refresh cadence for the readout and milestone polling (<= 2 Hz). */
   pollMs: 500,
-  readoutMs: 1000
+  readoutMs: 1000,
+  /** The wallpaper's name in the top-left corner: first shown this long after start, held, then again every titleEveryMs. */
+  titleText: "Abyss",
+  titleFirstMs: 2500,
+  titleHoldMs: 14000,
+  titleEveryMs: 20 * 60_000
 } as const;
 // --- end post & moments (WP-55/56) ---
 

@@ -17,6 +17,7 @@ import { createWallpaperRenderer, parseRendererKind } from "../render-gl/wallpap
 import { installLivelyBridge } from "./lively";
 import { applyLook } from "../render-gl/tokens";
 import { createLensButton } from "./lensButton";
+import { createWatchButton } from "./watchButton";
 // --- WP-48 captions hook (begin) ---
 import { createCaptionOverlay } from "./captions";
 // --- WP-48 captions hook (end) ---
@@ -89,13 +90,17 @@ const canvas = renderer.canvas;
 // --- WP-20 renderer selection hook (end) ---
 // Magnifier: lens icon in the top-right corner, M toggles (WebGL renderer only).
 if (renderer.kind === "gl") createLensButton(canvas);
+// Watch mode: fullscreen with the controls hidden; corner icon or F, Escape leaves.
+createWatchButton();
 // --- WP-48 captions hook (begin) ---
-// Documentary captions (default on; ?captions=0 disables), deep-time corner readout
-// (default off; ?readout=1 enables), ?demoMoments=1 (dev) queues sample captions.
+// Documentary captions (default on; ?captions=0 disables), deep-time readout bottom right
+// (default on; ?readout=0 hides), the name now and then (?title=0 hides),
+// ?demoMoments=1 (dev) queues sample captions.
 const overlayParams = new URLSearchParams(window.location.search);
 const overlayOptions = {
   captions: parseBoolean(overlayParams.get("captions"), true),
-  readout: parseBoolean(overlayParams.get("readout"), false),
+  readout: parseBoolean(overlayParams.get("readout"), true),
+  title: parseBoolean(overlayParams.get("title"), true),
   demo: parseBoolean(overlayParams.get("demoMoments"), false)
 };
 let captionOverlay = createCaptionOverlay(overlayOptions);
@@ -124,7 +129,8 @@ async function start(): Promise<void> {
   sim.applyCommand({ type: "setEnvironmentVariant", value: config.environment });
   applyWorldSize(sim);
   if (sim.protocellCount === 0 && config.seedCells > 0) {
-    sim.applyCommand({ type: "seedProtocells", count: config.seedCells });
+    // A random spot, so each new world starts at a different alkaline pore.
+    sim.applyCommand({ type: "seedProtocells", count: config.seedCells, spot: Math.random() });
   }
 
   const saver = createSaver(sim, persistence);

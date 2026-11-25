@@ -90,6 +90,28 @@ const percent = (value: number): string => `${Math.round(value * 100)}%`;
 const percent1 = (value: number): string => `${(value * 100).toFixed(1)}%`;
 const whole = (value: number): string => Math.round(value).toLocaleString("en-US");
 
+/** Spontaneous origins in minutes between origins at normal speed (60 ticks/s); the far right is off. */
+const ORIGIN_TICKS_PER_MINUTE = 3600;
+const ORIGIN_MINUTES_MAX = 240;
+const ORIGIN_OFF = ORIGIN_MINUTES_MAX + 1;
+function originsRange(setting: LiveSetting, send: (command: AbiogenesisCommand) => void): RangeSpec {
+  return {
+    label: setting.label,
+    min: 1,
+    max: ORIGIN_OFF,
+    step: 1,
+    hint: setting.hint,
+    read: (settings) => {
+      const raw = (settings as Record<string, unknown>).abiogenesisRate;
+      const rate = typeof raw === "number" && Number.isFinite(raw) ? raw : setting.fallback;
+      if (!(rate > 0)) return ORIGIN_OFF;
+      return Math.max(1, Math.min(ORIGIN_MINUTES_MAX, Math.round(1 / (rate * ORIGIN_TICKS_PER_MINUTE))));
+    },
+    apply: (minutes) => send({ type: "setSetting", key: "abiogenesisRate", value: minutes >= ORIGIN_OFF ? 0 : 1 / (minutes * ORIGIN_TICKS_PER_MINUTE) }),
+    format: (minutes) => (minutes >= ORIGIN_OFF ? "off" : minutes < 60 ? `every ${minutes} min` : `every ${(minutes / 60).toFixed(minutes % 60 ? 1 : 0)} h`)
+  };
+}
+
 export function createLabPane(options: LabPaneOptions): LabPane {
   const { sim } = options;
   const stored = readStored();
@@ -316,6 +338,7 @@ export function createLabPane(options: LabPaneOptions): LabPane {
   };
 
   const liveRange = (setting: LiveSetting): RangeSpec => {
+    if (setting.key === "abiogenesisRate") return originsRange(setting, send);
     const decimals = decimalsOf(setting.step);
     return {
       label: setting.label,
@@ -463,8 +486,8 @@ export function createLabPane(options: LabPaneOptions): LabPane {
     const action = (label: string, hint: string, type: ActionCommand): void => {
       addButton(actions, label, hint, () => send({ type }));
     };
-    addButton(actions, "Seed 1", "Add one founder cell.", () => send({ type: "seedProtocells", count: 1 }));
-    addButton(actions, "Seed 5", "Add five founder cells.", () => send({ type: "seedProtocells", count: 5 }));
+    addButton(actions, "Seed 1", "Add one founder cell.", () => send({ type: "seedProtocells", count: 1, spot: Math.random() }));
+    addButton(actions, "Seed 5", "Add five founder cells.", () => send({ type: "seedProtocells", count: 5, spot: Math.random() }));
     action("Pulse vents", "A short burst from every vent.", "pulseVents");
     action("Volcanic event", "A large eruption: a food surge and strong currents.", "triggerVolcanicEvent");
     action("Seed predator", "Give some cells the ability to engulf others.", "seedCarnivory");
