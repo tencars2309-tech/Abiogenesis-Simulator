@@ -1,10 +1,10 @@
 # Handoff: terrarium, restored foundations, burrowing, visuals, sim speed, evolution v3 and v4
 
-Updated 2026-11-20 (fourth session: evolution v4, `docs/EVOLUTION_V4_PLAN.md`; see the PROGRESS entries dated 2026-11-19 and 2026-11-20). Read this first, then `docs/PROGRESS.md` (the last five entries are this branch, with measurements). `docs/REVIEW_HANDOFF.md` is an older review brief for the work before this branch; its invariants still apply.
+Updated 2026-11-20 (fourth session: evolution v4, `docs/EVOLUTION_V4_PLAN.md`; see the PROGRESS entries dated 2026-11-19 and 2026-11-20). **Next task: `docs/FOOD_WEB_HANDOFF.md`** (why chemistry and light specialists never arise: the food web is upside down; the owner wants an overhaul). Read this first, then `docs/PROGRESS.md` (the last five entries are this branch, with measurements). `docs/REVIEW_HANDOFF.md` is an older review brief for the work before this branch; its invariants still apply.
 
 ## State of the tree
 
-- Branch `feat/terrarium-terrain`, cut from `main` at `190d0c0`. **Nothing is committed.** Do not commit or push without being asked; the owner has been offered a commit and has not asked for one.
+- Branch `feat/terrarium-terrain`, cut from `main` at `190d0c0`, pushed to `origin` (2026-11-25, `c640cf0`). Do not commit or push without being asked. The next-round brief (`docs/NEXT_ROUND_BRIEF.md`) and its outcomes are in the last PROGRESS entry.
 - `dist-lively/abyss-lively.zip` and `dist-wallpaper/index.html` are **current** (rebuilt 2026-11-20 after the plasmid retune). The wallpaper the owner runs in Lively is still an old build. `.claude/launch.json` has a "wallpaper" config that serves `dist-wallpaper` on port 8791 for the browser pane (a `file://` URL does not load there).
 
 ## What the owner asked for, in order

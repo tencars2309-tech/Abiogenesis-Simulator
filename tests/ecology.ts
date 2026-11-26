@@ -133,6 +133,31 @@ export function registerEcologyTests(test: (name: string, run: () => void) => vo
     assert.deepEqual(effective([1, 0, 1, 0, 0], 0), [1, 0, 1, 0, 0], "0 turns the trade-off off");
   });
 
+  test("ecology: pathway budget (NR-1) spares a weak newcomer and favours specialists above 1", () => {
+    const { sim, cell } = world();
+    const effective = (pathways: number[], pathwayBudget: number) => {
+      cell.pathways = pathways.slice();
+      deriveTraits(cell, { ...sim.settings, pathwayBudget }, LIMITS);
+      return cell.enzymes!;
+    };
+    const near = (a: number, b: number) => Math.abs(a - b) < 1e-9;
+    assert.deepEqual(effective([1, 0, 0, 0, 0], 1.3), [1, 0, 0, 0, 0], "a pure grazer is untouched");
+    assert.deepEqual(effective([0.6, 0, 0.3, 0, 0], 1.3), [0.6, 0, 0.3, 0, 0], "under one full pathway nothing is shared");
+    const weak = effective([1, 0, 0.1, 0, 0], 1);
+    assert.ok(near(weak[2], 0.1 / 1.1) && near(weak[0], 1 / 1.1), `a weak light enzyme works at nearly full value (${weak[2]})`);
+    const even = effective([1, 0, 1, 0, 0], 1);
+    assert.ok(near(even[0] + even[2], 1), "at 1 a full generalist earns what one specialist earns");
+    const harsh = effective([1, 0, 1, 0, 0], 1.3);
+    assert.ok(near(harsh[0] + harsh[2], 2 * Math.pow(2, -1.3)) && harsh[0] + harsh[2] < 0.85, `above 1 it earns less (${harsh[0] + harsh[2]})`);
+    const less = effective([0.8, 0, 1, 0, 0], 1.3)[2];
+    assert.ok(less > harsh[2], "giving up grazing raises the other pathways' share");
+    const hunter = effective([1, 0, 0.5, 0.3, 0], 1);
+    assert.ok(near(hunter[0], 1 / 1.5) && near(hunter[2], 0.5 / 1.8), "engulfing takes budget from the chemistries, not from grazing");
+    // The old rule is used at 0.
+    const old = effective([1, 0, 1, 0, 0], 0);
+    assert.ok(near(old[0] + old[2], 2 * (1 - (sim.settings.specialization ?? 0.35))), "0 keeps the specialist-advantage rule");
+  });
+
   test("ecology: weak engulfing barely costs grazing; a committed predator mostly lives on prey", () => {
     const eff = (engulf: number) => grazeEfficiency({ enzymes: [1, 0, 0, engulf, 0] });
     assert.ok(eff(0.1) > 0.98 && eff(0.12) > 0.97, "a weak engulfer still grazes");

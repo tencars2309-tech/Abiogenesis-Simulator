@@ -36,6 +36,7 @@ const PINNED: Partial<AbiogenesisSettings> = {
   foodDissolveRate: 0.0012,
   scavengeRate: 0.08,
   specialization: 0.35,
+  pathwayBudget: 0,
   evolutionaryJumpRate: 0.05,
   abiogenesisRate: 1 / 4000,
   lyticBreachLevelUpChance: 0.02,

@@ -6,6 +6,7 @@ import {
   areSisters,
   familyOf,
   sprintOf,
+  REFERENCE_SPRINT,
   wallThrust,
   canPredatorEat,
   carnivoryLevel,
@@ -704,6 +705,18 @@ export class AbiogenesisSim {
   private grazeScale = 1;
   /** Energy income by source (INCOME), cumulative; diagnostics only. */
   readonly income = new Float64Array(INCOME.count);
+  /**
+   * Diagnostics only (probes set it; never saved, never read by the sim): when set, each cell's
+   * income is added here by cell id, [grazing (particles, clouds, haze, deposit), chemolith,
+   * photo, osmotroph, prey]. Adds nothing to cells, so runs are unchanged.
+   */
+  incomeByCell: Map<number, Float64Array> | undefined = undefined;
+  private cellIncome(id: number): Float64Array {
+    const byCell = this.incomeByCell!;
+    let row = byCell.get(id);
+    if (!row) byCell.set(id, (row = new Float64Array(5)));
+    return row;
+  }
   /** WP-56: render events since the last snapshot, flat [type, x, y, value] records (see SIM_EVENT). */
   private readonly eventBuffer: number[] = [];
 
@@ -3260,6 +3273,7 @@ export class AbiogenesisSim {
           income[INCOME.deposit] += cell.energy - before;
         }
         if (cell.grazeAccum !== undefined) cell.grazeAccum += cell.energy - grazeStart;
+        if (this.incomeByCell) this.cellIncome(cell.id)[0] += cell.energy - grazeStart;
       }
       // WP-42: chemistry-driven metabolism (chemosynthesis, light, dissolved carbon, oxygen stress).
       if (cell.enzymes && this.settings.environmentFieldsEnabled !== false) {
@@ -3276,6 +3290,12 @@ export class AbiogenesisSim {
         this.income[INCOME.photo] += metabolic.photo;
         this.income[INCOME.osmotroph] += metabolic.osmotroph;
         this.income[INCOME.oxygen] += metabolic.oxygenDamage;
+        if (this.incomeByCell) {
+          const row = this.cellIncome(cell.id);
+          row[1] += metabolic.chemolith;
+          row[2] += metabolic.photo;
+          row[3] += metabolic.osmotroph;
+        }
         if (metabolic.oxygenDamage > 0 && cell.energy <= 0) {
           this.recordCellDeath(cell.id, deadIds, "oxygen");
           this.releaseDetritus(cell.x, cell.y, bodyBiomass(cell));
@@ -3944,6 +3964,7 @@ export class AbiogenesisSim {
     );
     predator.energy = clamp(predator.energy + gained, 0, predator.maxEnergy);
     this.income[INCOME.prey] += gained;
+    if (this.incomeByCell) this.cellIncome(predator.id)[4] += gained;
     predator.energyUnitsConsumed += gained;
     predator.foodEatenSinceDivision += 1;
     predator.foodCount = predator.foodEatenSinceDivision;
@@ -3960,7 +3981,9 @@ export class AbiogenesisSim {
    * faster than its predator (burst speed from its flagella, slowed by any wall) escapes up to
    * evasionStrength of attacks, fully at twice the predator's speed; equal or slower prey get no
    * escape. With walls weighing cells down this makes armour and speed rival defences, and a
-   * predator answers each differently (a breach, or a stronger stroke).
+   * predator answers each differently (a breach, or a stronger stroke). The predator's speed counts
+   * as at least REFERENCE_SPRINT (a typical first swimmer), so against a predator that cannot swim
+   * a first weak flagellum earns a weak escape, not the full one.
    */
   private escapeFactor(predator: Protocell, prey: Protocell): number {
     const strength = this.settings.evasionStrength;
@@ -3968,7 +3991,7 @@ export class AbiogenesisSim {
     const preySpeed = sprintOf(prey, this.settings.wallDrag);
     if (preySpeed <= 0) return 1;
     const predatorSpeed = sprintOf(predator, this.settings.wallDrag);
-    const edge = predatorSpeed > 0 ? preySpeed / predatorSpeed - 1 : 1;
+    const edge = preySpeed / Math.max(predatorSpeed, REFERENCE_SPRINT) - 1;
     return 1 - Math.min(1, strength) * clamp(edge, 0, 1);
   }
 
@@ -4008,6 +4031,7 @@ export class AbiogenesisSim {
     const gained = Math.max(0, prey.energy) * share;
     cell.energy = clamp(cell.energy + gained, 0, cell.maxEnergy);
     this.income[INCOME.prey] += gained;
+    if (this.incomeByCell) this.cellIncome(cell.id)[4] += gained;
     cell.energyUnitsConsumed += gained;
     recordSpeciesPredation(this.state, this.settings, cell, prey);
     this.recordCellDeath(prey.id, deadIds, "predation");
@@ -4669,7 +4693,7 @@ export class AbiogenesisSim {
         level: nextLevel,
         costMultiplier: armsRaceTraitCostMultiplier(cell.features.cellWall, this.settings)
       };
-      delete cell.features.lyticBreach;
+      cell.features.lyticBreach = undefined;
       return finishUpgrade(true);
     }
 
@@ -4686,7 +4710,7 @@ export class AbiogenesisSim {
       level: nextLevel,
       costMultiplier: armsRaceTraitCostMultiplier(cell.features.lyticBreach, this.settings)
     };
-    delete cell.features.cellWall;
+    cell.features.cellWall = undefined;
     return finishUpgrade(true);
   }
 

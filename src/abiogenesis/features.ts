@@ -329,6 +329,14 @@ export function sprintOf(cell: Protocell, wallDrag: number): number {
   return (1000 * force * sizePenalty * wallThrust(cell, wallDrag)) / Math.max(40, movement.interval);
 }
 
+/**
+ * Burst speed of a typical first swimmer: one flagellum of mid starting force (0.105) at a mid
+ * starting interval (190 ticks) on a founder-size cell (3.7), as createInitialMovementTrait makes
+ * it. Escape by speed is measured against at least this, so a weak filopodium gets only a weak
+ * escape from a predator that cannot swim (NR-3: measured against 0 it got the full escape).
+ */
+export const REFERENCE_SPRINT = (1000 * 0.105) / 190;
+
 function getActiveFlagella(movement: MovementTrait): Flagellum[] {
   if (!movement.rhythmicBeating?.enabled || movement.pulseMode !== "pattern" || movement.flagella.length <= 1) {
     return movement.flagella;

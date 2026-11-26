@@ -319,6 +319,12 @@ export type AbiogenesisSettings = {
   /** Ecology update: specialist advantage, efficiency a feeding pathway loses per unit of the cell's other pathways (DEFAULT_SPECIALIZATION). 0 = no trade-off. */
   specialization?: number;
   /**
+   * NR-1: shared pathway budget. Above 0, a cell's feeding pathways share one pool: past a total
+   * strength of 1 each works at total^-pathwayBudget of its strength, and `specialization` is not
+   * used. 0 (or missing) = the old cross-penalty. DEFAULT_PATHWAY_BUDGET.
+   */
+  pathwayBudget?: number;
+  /**
    * Ecology update: food supply from vents, emitters and seeps (particles, clouds and haze),
    * separate from their chemistry (heat, reductant) and flow, which `ventOutput` drives.
    * Below 1, chemistry has to carry more of the food web. Missing = 1.

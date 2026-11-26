@@ -44,6 +44,24 @@ function plasmidLine(cells) {
 const pct = (a, n) => `${((100 * a) / Math.max(1, n)).toFixed(0)}%`;
 const mean = (xs) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0);
 let lastIncome = Array.from(sim.income);
+// NR-1 success test: per-cell income over each interval (sim.incomeByCell, diagnostics only).
+sim.incomeByCell = new Map();
+// A true specialist: grazing strength below 0.5 and more than half its own income over the last
+// interval from one chemistry (chemosynthesis, light or dissolved carbon). Only cells with income.
+function trueSpecialists(cells, byCell) {
+  const out = { chemo: 0, photo: 0, osmo: 0 };
+  for (const c of cells) {
+    if (((c.pathways ?? [1])[0] ?? 0) >= 0.5) continue;
+    const row = byCell.get(c.id);
+    if (!row) continue;
+    const total = row[0] + row[1] + row[2] + row[3] + row[4];
+    if (!(total > 0)) continue;
+    if (row[1] > 0.5 * total) out.chemo += 1;
+    else if (row[2] > 0.5 * total) out.photo += 1;
+    else if (row[3] > 0.5 * total) out.osmo += 1;
+  }
+  return out;
+}
 const t0 = performance.now();
 for (let t = 1; t <= ticks; t += 1) {
   sim.step(1);
@@ -81,6 +99,9 @@ for (let t = 1; t <= ticks; t += 1) {
     else bottom += 1;
     if ((c.burrow ?? 0) >= 0.2) buried += 1;
   }
+  const truly = trueSpecialists(cells, sim.incomeByCell);
+  sim.incomeByCell = new Map();
+  const lowGraze = cells.filter((c) => ((c.pathways ?? [1])[0] ?? 0) < 0.5).length;
   const income = Array.from(sim.income);
   const delta = income.map((v, i) => v - lastIncome[i]);
   lastIncome = income;
@@ -107,6 +128,8 @@ for (let t = 1; t <= ticks; t += 1) {
     `         specialists graze ${spec.graze} chemo ${spec.chemo} photo ${spec.photo} osmo ${spec.osmo} hunt ${spec.hunt} | mixed ${mixed} | dormant graze ${dormantCount[0]} chemo ${dormantCount[1]} photo ${dormantCount[2]} osmo ${dormantCount[4]} | step ${medianScale.toFixed(2)} | switchers ${cells.filter((c) => (c.switching ?? 0) > 0).length} | viruses ${(sim.state.viruses?.strains ?? []).filter(Boolean).length} infected ${cells.filter((c) => c.virusTimer !== undefined).length} killed ${sim.state.deathsByCause?.virus ?? 0} receptors ${new Set(cells.map((c) => c.receptor)).size} | plasmids ${plasmidLine(cells)} (transfers ${sim.state.plasmidTransfers ?? 0})`
   );
   console.log(
+    `         true specialists (graze < 0.5, > half own income from one chemistry) chemo ${truly.chemo} photo ${truly.photo} osmo ${truly.osmo} = ${pct(truly.chemo + truly.photo + truly.osmo, n)} | graze < 0.5: ${lowGraze}
+` +
     `         income ${gained.toFixed(0)}: ${incomeText} | x ${tenths.join(" ")} | top ${top} mid ${middle} bottom ${bottom} burrowers ${buried} | O ${meanO.toFixed(4)} C ${meanC.toFixed(4)} | food ${food} clouds ${cloudEnergy.toFixed(0)} deposit ${depositAmount.toFixed(0)}`
   );
 }

@@ -5,7 +5,7 @@ import {
   createFixedStepClock,
   resetFixedStepClock
 } from "../src/abiogenesis/fixedStepClock";
-import { canPredatorEat, predationSuccessChance, sprintOf, wallThrust } from "../src/abiogenesis/features";
+import { canPredatorEat, predationSuccessChance, REFERENCE_SPRINT, sprintOf, wallThrust } from "../src/abiogenesis/features";
 import { keyDistance } from "../src/abiogenesis/bio/genome";
 import { transferTrait } from "../src/abiogenesis/bio/heredity";
 import { MAT_BIN_WIDTH, matHeightAt, updateMats } from "../src/abiogenesis/env/habitat";
@@ -666,6 +666,16 @@ test("arms race: walls weigh a cell down, faster prey escape slower predators, b
   assert.ok(Math.abs(escape(hunter, swimmer(b, 0.3)) - (1 - settings.evasionStrength / 2)) < 1e-9, "1.5x as fast: half that");
   assert.equal(escape(hunter, swimmer(b, 0.3, 5)), 1, "a heavy wall costs a faster cell its escape");
   assert.equal(escape(hunter, { ...b, features: {} }), 1, "no flagella: no escape");
+  // A predator that cannot swim counts as a typical first swimmer (REFERENCE_SPRINT), so a first
+  // weak flagellum earns only a weak escape (NR-3: it used to earn the full escape at once).
+  const founderSwimmer = { ...swimmer(b, 0.105), features: { movement: { ...swimmer(b, 0.105).features.movement, interval: 190 } } };
+  assert.ok(Math.abs(sprintOf(founderSwimmer, 0.15) - REFERENCE_SPRINT) < 1e-9, "REFERENCE_SPRINT is a mid first flagellum on a founder-size cell");
+  const sessile = { ...a, features: {} };
+  assert.equal(escape(sessile, founderSwimmer), 1, "a typical first flagellum: no escape from a sessile predator");
+  const weakStub = { ...founderSwimmer, features: { movement: { ...founderSwimmer.features.movement, flagella: [{ angle: 0, force: 0.16 }] } } };
+  const stubEscape = 1 - escape(sessile, weakStub);
+  assert.ok(stubEscape > 0 && stubEscape < settings.evasionStrength * 0.6, `a strong first stub at the mid interval escapes only weakly (${stubEscape.toFixed(3)})`);
+  assert.ok(Math.abs(escape(sessile, hunter) - (1 - settings.evasionStrength)) < 1e-9, "a strong swimmer still escapes a sessile predator fully");
   settings.evasionStrength = 0;
   assert.equal(escape(hunter, swimmer(b, 0.8)), 1, "escape by speed off");
 });

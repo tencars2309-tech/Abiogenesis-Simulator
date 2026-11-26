@@ -177,6 +177,11 @@ const DEFAULT_BASE_MUTATION_RATE = 0.18;
 
 /** Specialist advantage (settings.specialization): loss of a pathway's efficiency per unit of the others. */
 export const DEFAULT_SPECIALIZATION = 0.35;
+/**
+ * Shared pathway budget (settings.pathwayBudget, NR-1): exponent of the share each feeding pathway
+ * works at once the cell's total strength passes 1. 0 = the old cross-penalty (`specialization`).
+ */
+export const DEFAULT_PATHWAY_BUDGET = 0;
 
 /** Weight of engulfing, relative to each chemistry, when a new pathway is picked (ecology update). */
 const ENGULF_PICK_WEIGHT = 0.2;
@@ -520,10 +525,10 @@ function mutateMembrane(membrane: number[], rng: Rng): number[] {
 /** The original wall / breach ladders: a wall only on prey, a breach only on predators. */
 function mutateArmsRace(features: CellFeatures, carnivore: boolean, p: number, settings: AbiogenesisSettings, rng: Rng): void {
   if (carnivore) {
-    delete features.cellWall;
+    features.cellWall = undefined;
     mutateLevel(features, "lyticBreach", settings.maxLyticBreachLevel, p, settings.lyticBreachInitialMutationChance, settings.lyticBreachLevelUpChance, settings.lyticBreachLevelDownChance, settings, rng);
   } else {
-    delete features.lyticBreach;
+    features.lyticBreach = undefined;
     mutateLevel(features, "cellWall", settings.maxCellWallLevel, p, settings.cellWallInitialMutationChance, settings.cellWallLevelUpChance, settings.cellWallLevelDownChance, settings, rng);
   }
 }
@@ -551,7 +556,7 @@ function mutateLevel(
   if (rng() < upChance) level += 1;
   if (rng() < downChance) level -= 1;
   if (level <= 0) {
-    delete features[trait];
+    features[trait] = undefined;
     return;
   }
   if (rng() < p) cost = clamp(cost + (rng() * 2 - 1) * settings.armsRaceCostEfficiencyMutationStep, minCost, 1);
@@ -723,8 +728,27 @@ export function deriveTraits(cell: Protocell, settings: AbiogenesisSettings, lim
     cell.grazeAccum = undefined;
     cell.grazeRate = undefined;
   }
+  const budget = clamp(finite(settings.pathwayBudget, DEFAULT_PATHWAY_BUDGET), 0, 3);
   const lambda = clamp(finite(settings.specialization, DEFAULT_SPECIALIZATION), 0, 2);
-  if (lambda > 0) {
+  if (budget > 0) {
+    // NR-1, shared budget: the feeding machinery is one pool. Past a total strength of 1 every
+    // pathway works at its share, total^-budget. A weak newcomer on a grazer works at nearly full
+    // value (0.1 -> 0.091 at 1) and the cost is spread over everything the cell does; at 1 adding
+    // a pathway is neutral where both resources pay the same, above 1 a full generalist earns less
+    // than a specialist; and losing grazing strength raises every other pathway's share, so grazing
+    // can be traded away by small steps. Expressed strengths count, so a regulator that turns a
+    // pathway down frees budget for the others. Engulfing takes budget from the chemistries, but
+    // not from grazing, which already pays for it through grazeEfficiency.
+    const g = enzymes[ENZYME.graze], c = enzymes[ENZYME.chemolith], p = enzymes[ENZYME.photo], o = enzymes[ENZYME.osmotroph], e = pathways[ENZYME.engulf];
+    const feeding = g + c + p + o;
+    const share = (total: number) => (total <= 1 ? 1 : Math.pow(total, -budget));
+    const grazeShare = share(feeding);
+    const chemShare = share(feeding + e);
+    enzymes[ENZYME.graze] = g * grazeShare;
+    enzymes[ENZYME.chemolith] = c * chemShare;
+    enzymes[ENZYME.photo] = p * chemShare;
+    enzymes[ENZYME.osmotroph] = o * chemShare;
+  } else if (lambda > 0) {
     const g = enzymes[ENZYME.graze], c = enzymes[ENZYME.chemolith], p = enzymes[ENZYME.photo], o = enzymes[ENZYME.osmotroph], e = pathways[ENZYME.engulf];
     const chem = c + p + o;
     enzymes[ENZYME.graze] = g * Math.max(0, 1 - lambda * chem);
@@ -747,11 +771,11 @@ export function deriveTraits(cell: Protocell, settings: AbiogenesisSettings, lim
       settings.predatorMinCostMultiplier,
       settings.maxPredatorLevel
     );
-    delete cell.features.cellWall;
+    cell.features.cellWall = undefined;
     cell.parasiteLevel = 0;
   } else {
-    delete cell.features.carnivorous;
-    delete cell.features.lyticBreach;
+    cell.features.carnivorous = undefined;
+    cell.features.lyticBreach = undefined;
   }
 
   const detox = clamp(finite(cell.detox, 0), 0, 1);
