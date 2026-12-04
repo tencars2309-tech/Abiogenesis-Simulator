@@ -6,12 +6,12 @@ The plan is split into packages that one worker can finish and prove. Each packa
 
 ## Starting state
 
-- Branch `feat/terrarium-terrain`. The first round of the food-web overhaul is in the working tree, **uncommitted** (10 modified files, plus `scripts/founder-probe.mjs`). It adds two lab settings, both off by default and pinned off in `tests/v4-off.ts`:
+- Branch `feat/terrarium-terrain`. The first round of the food-web overhaul is committed and pushed (`db95604`). It adds two lab settings, both off by default and pinned off in `tests/v4-off.ts`:
   - `producerFirst`: founders are weak chemical feeders that cannot graze; vent and snow food drop to a twentieth; chemosynthesis is reductant-limited (`PRODUCER` in `sim.ts`); cells against rock read the water they touch (`sampleWater`, `uptakeWater` in `env/fields.ts`).
   - `carbonCurrency`: a cell needs carbon as well as energy to divide (`CARBON` in `sim.ts`, `Protocell.carbon`).
 - 93 core tests pass, including the golden flow and the v4-off hash.
-- Measured so far (one founder, logs in `runs/fw/`): worlds now run on chemistry alone. Producer-first without carbon reached 1,789 cells by 50k ticks with 98.7% of income from chemosynthesis. With carbon, seed 1 reached 579 cells by 60k ticks; seeds 2 and 3 start at a pore that only gets reductant in pulses and grow slowly (15 and 81 cells by 70-80k ticks).
-- Not yet shown: grazers, predators or light-feeders holding 5% in a producer-first world. Mean chemosynthesis strength stays near the founder's 0.3 after 18-25 generations, which suggests reductant supply, not enzyme strength, limits income. Package A1 picks this up.
+- Measured (one founder, 150k ticks, logs and final worlds in `runs/fw/`; full numbers in the 2026-12-04 PROGRESS entry): worlds now run on chemistry alone. Without carbon, seed 1 ended at 2,207 cells with 87.1% of income from chemosynthesis and 10.6% from prey (13 predators arose in the last 10k ticks). With carbon, seed 1 ended at 1,389 cells, 99.0% chemosynthesis; seeds 2 and 3 start at a pore that only gets reductant in pulses and ended at 39 and 156 cells.
+- Not yet shown: grazers, predators or light-feeders holding 5% in a producer-first world. Mean chemosynthesis strength rose only from 0.30 to 0.35-0.40 over 44-72 generations, which suggests reductant supply, more than enzyme strength, limits income. Package A1 picks this up.
 - `src/abiogenesis/sim.ts` is 7,780 lines and almost every package below would touch it. Phase 0 exists to fix that.
 
 ## Rules for every package
@@ -29,8 +29,7 @@ The plan is split into packages that one worker can finish and prove. Each packa
 ## Phase 0: foundations (one worker, in order, before anything else)
 
 ### F1. Land food-web round 1
-- Finish the 150k-tick runs in `runs/fw/`, record them in PROGRESS, and commit the working tree once the owner agrees.
-- Done when: the tree is clean and the runs are written up.
+- Done 2026-12-04: runs recorded in PROGRESS, committed and pushed (`db95604`).
 
 ### F2. Trajectory hashes for worlds with everything on
 - Today only two trajectories are pinned (classic flow; terrarium with v4 off). A refactor could change a default terrarium world and no test would notice.
@@ -198,7 +197,7 @@ Merge order when several finish together: C before D (D1 reads C2's records), A 
 
 ## Decisions the owner must make
 
-1. Commit the food-web working tree (F1).
+1. (Settled: the food-web round 1 is committed.)
 2. Producer-first as the terrain default, once A1 passes.
 3. A new terrain variant with a separate sunlit habitat (A4).
 4. CPU budget for idle catch-up (D4).
