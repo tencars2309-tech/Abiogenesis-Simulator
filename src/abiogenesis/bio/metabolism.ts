@@ -112,13 +112,13 @@ function thermalFactor(temperature: number, optimum: number): number {
  * strength at (x, y) for a cell of this size, from what the cell can sense (reductant, oxidant,
  * light, dissolved carbon, temperature). Reads the fields only; takes nothing.
  */
-export function pathwayPotential(k: number, enzymeTemp: number, x: number, y: number, sizeFactor: number, env: EnvironmentFields): number {
+export function pathwayPotential(k: number, enzymeTemp: number, x: number, y: number, sizeFactor: number, env: EnvironmentFields, ambientOxidant: number = METABOLISM.chemolithAmbientOxidant, chemolithRate: number = METABOLISM.chemolithRate): number {
   const temperature = env.sample(ENV_T, x, y);
   const thermal = thermalFactor(temperature, enzymeTemp);
   if (k === ENZYME.chemolith) {
     const r = env.sample(ENV_R, x, y);
-    const oxidant = Math.max(0, env.sample(ENV_O, x, y)) + METABOLISM.chemolithAmbientOxidant;
-    return thermal * METABOLISM.chemolithRate * ((r * oxidant) / (r + oxidant + METABOLISM.chemolithHalf)) * sizeFactor;
+    const oxidant = Math.max(0, env.sample(ENV_O, x, y)) + ambientOxidant;
+    return thermal * chemolithRate * ((r * oxidant) / (r + oxidant + METABOLISM.chemolithHalf)) * sizeFactor;
   }
   if (k === ENZYME.photo) return thermal * METABOLISM.photoRate * env.light(x, y) * sizeFactor;
   if (k === ENZYME.osmotroph) {
@@ -149,7 +149,10 @@ export function metabolize(
   y: number,
   sizeFactor: number,
   dt: number,
-  env: EnvironmentFields
+  env: EnvironmentFields,
+  ambientOxidant: number = METABOLISM.chemolithAmbientOxidant,
+  chemolithRate: number = METABOLISM.chemolithRate,
+  waterOnly = false
 ): MetabolismResult {
   result.energy = 0;
   result.chemolith = 0;
@@ -161,14 +164,15 @@ export function metabolize(
 
   const chem = enzymes[ENZYME.chemolith] ?? 0;
   if (chem > 0.02) {
-    const r = env.sample(ENV_R, x, y);
+    // Producer-first worlds: a cell against rock reads (and draws on) the water it touches.
+    const r = waterOnly ? env.sampleWater(ENV_R, x, y) : env.sample(ENV_R, x, y);
     const o = env.sample(ENV_O, x, y);
-    const oxidant = Math.max(0, o) + METABOLISM.chemolithAmbientOxidant;
+    const oxidant = Math.max(0, o) + ambientOxidant;
     const redox = (r * oxidant) / (r + oxidant + METABOLISM.chemolithHalf);
-    const wanted = chem * thermalFactor(temperature, profile.enzymeTemp[ENZYME.chemolith] ?? 0.5) * METABOLISM.chemolithRate * redox * sizeFactor * dt;
+    const wanted = chem * thermalFactor(temperature, profile.enzymeTemp[ENZYME.chemolith] ?? 0.5) * chemolithRate * redox * sizeFactor * dt;
     if (wanted > 0) {
       const mass = wanted / METABOLISM.chemolithYield;
-      const takenR = env.uptake(ENV_R, x, y, mass);
+      const takenR = waterOnly ? env.uptakeWater(ENV_R, x, y, mass) : env.uptake(ENV_R, x, y, mass);
       // Free O supplies its share of the oxidant; the ambient pool covers the rest.
       if (o > 0) env.uptake(ENV_O, x, y, takenR * (o / oxidant));
       result.chemolith = takenR * METABOLISM.chemolithYield;
@@ -188,10 +192,10 @@ export function metabolize(
 
   const osmo = enzymes[ENZYME.osmotroph] ?? 0;
   if (osmo > 0.02) {
-    const c = env.sample(ENV_C, x, y);
+    const c = waterOnly ? env.sampleWater(ENV_C, x, y) : env.sample(ENV_C, x, y);
     const wanted = osmo * thermalFactor(temperature, profile.enzymeTemp[ENZYME.osmotroph] ?? 0.5) * METABOLISM.osmotrophRate * (c / (c + METABOLISM.osmotrophHalf)) * sizeFactor * dt;
     if (wanted > 0) {
-      const taken = env.uptake(ENV_C, x, y, wanted / METABOLISM.osmotrophYield);
+      const taken = waterOnly ? env.uptakeWater(ENV_C, x, y, wanted / METABOLISM.osmotrophYield) : env.uptake(ENV_C, x, y, wanted / METABOLISM.osmotrophYield);
       result.osmotroph = taken * METABOLISM.osmotrophYield;
     }
   }

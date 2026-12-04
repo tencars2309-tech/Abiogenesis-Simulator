@@ -333,6 +333,20 @@ export type AbiogenesisSettings = {
   /** Mat and stromatolite growth, times the normal rate (1 = as before). */
   matGrowth?: number;
   /**
+   * Food web overhaul (docs/FOOD_WEB_HANDOFF.md, direction A). Above 0: founders and spontaneous
+   * origins are weak chemical feeders (no grazing; it has to arise through the jump menu), vent,
+   * seep and snow food shrink to a trickle of abiotic organics (PRODUCER.abioticFood x `foodSupply`),
+   * and producers leak part of what they make into the water as dissolved carbon. 0 or missing = off.
+   */
+  producerFirst?: number;
+  /**
+   * Food web overhaul, direction B. Above 0: a cell needs biomass carbon as well as full energy to
+   * divide (CARBON.quota x its size factor). Food, prey and dissolved carbon bring carbon with their
+   * energy; chemistry and light bring none, so those cells fix carbon from CO2 at an energy cost.
+   * 0 or missing = off.
+   */
+  carbonCurrency?: number;
+  /**
    * Evolution v4 (docs/EVOLUTION_V4_PLAN.md). Each is on by default in terrain worlds and off
    * in classic; 0 turns it off. All v4 random draws come from state.evolution's own stream.
    * Gene duplication: share of new chemistry pathways (chemosynthesis, light, dissolved carbon)
@@ -774,6 +788,8 @@ export type Protocell = {
   oxygenTolerance?: number;
   /** WP-46: endosymbionts kept alive inside the cell; inherited by both daughters. */
   symbionts?: Symbiont[];
+  /** Food web overhaul (settings.carbonCurrency): biomass carbon gathered toward the next division, in food-energy units. */
+  carbon?: number;
 };
 
 /**
@@ -843,7 +859,8 @@ export function shapeProtocell(c: Protocell): Protocell {
     plasmidPathway: c.plasmidPathway,
     plasmidStrength: c.plasmidStrength,
     plasmidTransfer: c.plasmidTransfer,
-    ancestors: c.ancestors
+    ancestors: c.ancestors,
+    carbon: c.carbon
   };
 }
 

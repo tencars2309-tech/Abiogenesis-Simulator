@@ -216,11 +216,17 @@ function step(value: number, size: number, rng: Rng): number {
 
 // ---------------------------------------------------------------- founders
 
-/** Heritable traits of a founder: a plain grazer with no extra abilities. */
-export function founderTraits(cell: Protocell, rng: Rng): void {
+/** Strength of a producer-first founder's chemosynthesis (settings.producerFirst): weak, and its only way to feed. */
+export const PRODUCER_FOUNDER_CHEMOLITH = 0.3;
+
+/**
+ * Heritable traits of a founder: a plain grazer with no extra abilities, or, in a producer-first
+ * world, a weak chemical feeder that cannot graze (same random draws either way).
+ */
+export function founderTraits(cell: Protocell, rng: Rng, producer = false): void {
   // Founders differ in buoyancy, so some lineages start in the water column.
   cell.buoyancy = 0.4 + rng() * 0.55;
-  cell.pathways = [1, 0, 0, 0, 0];
+  cell.pathways = producer ? [0, PRODUCER_FOUNDER_CHEMOLITH, 0, 0, 0] : [1, 0, 0, 0, 0];
   cell.enzymeTemp = [0.5, 0.5, 0.5, 0.5, 0.5];
   cell.receptor = Math.floor(rng() * 65536);
   cell.parasiteKey = 0;

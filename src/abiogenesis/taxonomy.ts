@@ -9,7 +9,7 @@ import type {
   TraitVector
 } from "./state";
 import { recordLineage } from "./lineage";
-import { FAMILIES, addTraits, familyShift, followPrototypes, promoteGenera, rankNewSpecies, ranksOn, speciesLabel, type FamilyKey } from "./taxonomyV4";
+import { FAMILIES, addTraits, familyOf, familyShift, followPrototypes, promoteGenera, rankNewSpecies, ranksOn, speciesLabel, type FamilyKey } from "./taxonomyV4";
 
 const FOUNDER_SPECIES_ID = "species_0";
 const DOMINANT_FRACTION_THRESHOLD = 0.25;
@@ -144,6 +144,15 @@ export function assignFounderSpecies(cell: Protocell, state: AbiogenesisState, s
     founder.prototypeTraits = extractTraitVector(cell);
     founder.features = featureList(cell);
     founder.name = createSpeciesName(founder.prototypeTraits, founder.features, founder.id);
+    // Producer-first worlds: the first species (and its genus) lives the way its founder does.
+    // Left as "graze", every daughter of a chemical-feeding founder counted as a shift in way of
+    // life and was split off as a new species.
+    const family = familyOf(cell);
+    if (founder.family !== undefined && founder.family !== family) {
+      founder.family = family;
+      const genus = founder.genusId ? state.genera?.[founder.genusId] : undefined;
+      if (genus) genus.family = family;
+    }
   }
 }
 

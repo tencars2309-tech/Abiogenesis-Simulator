@@ -198,4 +198,42 @@ export function registerEcologyTests(test: (name: string, run: () => void) => vo
     assert.equal(dead2.size, 0, "an equal-sized neighbour is safe");
     assert.ok(ENZYME.engulf === 3);
   });
+
+  test("food web: producer-first founders are weak chemical feeders that cannot graze; off, they are grazers", () => {
+    const { cell: grazer } = world(7);
+    assert.deepEqual(grazer.pathways, [1, 0, 0, 0, 0]);
+    const { cell: producer } = world(7, { producerFirst: 1 });
+    assert.equal(producer.pathways![ENZYME.graze], 0);
+    assert.ok(producer.pathways![ENZYME.chemolith] > 0 && producer.pathways![ENZYME.chemolith] <= 0.3);
+    assert.equal(grazeEfficiency({ enzymes: producer.enzymes! }), 0, "it cannot graze");
+    // Same random draws either way: everything but the pathways matches.
+    assert.equal(producer.buoyancy, grazer.buoyancy);
+    assert.equal(producer.receptor, grazer.receptor);
+  });
+
+  test("food web: carbon currency: a full cell without carbon cannot divide; food brings carbon", () => {
+    type Carbon = { canDivide(cell: Protocell): boolean; gainCarbon(cell: Protocell, energy: number): void; carbonQuota(cell: Protocell): number };
+    const { sim, cell } = world(8, { carbonCurrency: 1 });
+    const carbon = sim as unknown as Carbon;
+    cell.energy = cell.maxEnergy;
+    assert.equal(carbon.canDivide(cell), false, "energy alone is not enough");
+    carbon.gainCarbon(cell, carbon.carbonQuota(cell));
+    assert.equal(carbon.canDivide(cell), true);
+    const { sim: off, cell: plain } = world(8);
+    plain.energy = plain.maxEnergy;
+    assert.equal((off as unknown as Carbon).canDivide(plain), true, "off: energy alone divides, as before");
+    assert.equal(plain.carbon, undefined);
+  });
+
+  test("food web: carbon survives a save and daughters share the surplus", () => {
+    const { sim, cell } = world(9, { carbonCurrency: 1 });
+    cell.carbon = 100;
+    cell.energy = cell.maxEnergy;
+    const loaded = new AbiogenesisSim(sim.settings, 9);
+    loaded.rebuildSimulationFromState(JSON.parse(JSON.stringify(sim.getSerializableSnapshot())));
+    assert.equal(loaded.state.protocells[0].carbon, 100);
+    const daughters = (sim as unknown as { splitCell(cell: Protocell): Protocell[] }).splitCell(cell);
+    assert.equal(daughters[0].carbon, 30);
+    assert.equal(daughters[1].carbon, 30);
+  });
 }

@@ -718,6 +718,48 @@ export class EnvironmentFields implements EnvironmentFieldsView {
     return taken;
   }
 
+  /**
+   * Concentration in the water at world (x, y): like `sample`, but rock nodes (which hold nothing)
+   * are left out and the water nodes' weights rescaled. A cell resting against rock reads the water
+   * it touches, not an average with the rock. (Food web overhaul: used in producer-first worlds.)
+   */
+  sampleWater(field: EnvFieldId, x: number, y: number): number {
+    const grid = this.grids[field];
+    const solid = this.solid;
+    this.locateCorners(x, y);
+    let sum = 0;
+    let total = 0;
+    for (let k = 0; k < 4; k += 1) {
+      const index = this.cornerIndex[k];
+      if (solid[index]) continue;
+      sum += grid[index] * this.cornerWeight[k];
+      total += this.cornerWeight[k];
+    }
+    return total > 0 ? sum / total : 0;
+  }
+
+  /** Like `uptake`, but the request is shared among the water nodes only (see `sampleWater`). */
+  uptakeWater(field: EnvFieldId, x: number, y: number, amount: number): number {
+    if (!(amount > 0)) return 0;
+    const grid = this.grids[field];
+    const solid = this.solid;
+    this.locateCorners(x, y);
+    let total = 0;
+    for (let k = 0; k < 4; k += 1) if (!solid[this.cornerIndex[k]]) total += this.cornerWeight[k];
+    if (!(total > 0)) return 0;
+    let taken = 0;
+    for (let k = 0; k < 4; k += 1) {
+      const index = this.cornerIndex[k];
+      const before = grid[index];
+      if (solid[index] || this.cornerWeight[k] <= 0 || before <= 0) continue;
+      const after = Math.fround(Math.max(0, before - (this.cornerWeight[k] / total) * amount));
+      grid[index] = after;
+      taken += before - after;
+    }
+    this.budgets[field].consumed += taken;
+    return taken;
+  }
+
   /** Light at world (x, y), 0..1. */
   light(x: number, y: number): number {
     const p = this.params;

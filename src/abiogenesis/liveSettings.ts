@@ -21,6 +21,8 @@ export type LiveSettingKey =
   | "scavengeRate"
   | "specialization"
   | "pathwayBudget"
+  | "producerFirst"
+  | "carbonCurrency"
   | "geneDuplication"
   | "dormantWakeRate"
   | "geneSilenceRate"
@@ -73,6 +75,8 @@ export const LIVE_SETTINGS: readonly LiveSetting[] = [
   { key: "wallDrag", label: "Wall weight", group: "Evolution", min: 0, max: 0.5, step: 0.01, fallback: 0.15, hint: "How much each wall level slows a cell's swimming. With escape by speed this is the trade-off between armour and speed: walled prey are safe from weak predators but easy to catch. 0 makes walls weightless." },
   { key: "endosymbiosisChance", label: "Endosymbiosis", group: "Evolution", min: 0, max: 0.01, step: 0.0001, fallback: 0.0004, hint: "Chance that an engulfed cell is kept alive as a symbiont." },
   { key: "matGrowth", label: "Mat growth", group: "Environment", min: 0, max: 20, step: 0.5, fallback: 1, hint: "How fast cells that grip the seabed build mats and stromatolites (times the normal rate). In terrain worlds each layer is coloured by the species that laid it down, so faster growth shows those bands sooner. Mats raise the seabed for cells, up to 60 px. 0 stops new growth; old mats still slowly erode." },
+  { key: "producerFirst", label: "Producer-first world", group: "Environment", min: 0, max: 1, step: 1, fallback: 0, hint: "1: new founders and spontaneous origins are weak chemical feeders that cannot graze, vent and snow food shrink to a twentieth (scarce abiotic organics; Vent food still scales it), and producers leak dissolved carbon. Grazing then has to evolve, on what producers make. Existing cells are not changed: use New world." },
+  { key: "carbonCurrency", label: "Carbon needed to divide", group: "Environment", min: 0, max: 1, step: 1, fallback: 0, hint: "1: a cell needs biomass carbon as well as energy to divide. Food, prey and dissolved carbon bring it; chemistry and light do not, so those cells fix their own at an energy cost and leak some. Meant to be used with Producer-first world." },
   { key: "foodSupply", label: "Vent food", group: "Environment", min: 0, max: 2, step: 0.05, fallback: 1, hint: "Food particles, clouds and haze from vents and seeps, without changing their heat, chemistry or currents. Lower makes chemosynthesis, light and dissolved carbon matter more; too low and the world starves." },
   { key: "foodDissolveRate", label: "Food dissolving", group: "Environment", min: 0, max: 0.01, step: 0.0001, fallback: 0.0012, hint: "Share of drifting food that dissolves into the water as organic carbon each tick. Higher keeps food near the vents and feeds carbon absorbers; 0 is the old world, where food drifts everywhere until eaten." },
   { key: "virusInfectivity", label: "Virus infectiousness", group: "Viruses", min: 0, max: 0.1, step: 0.001, fallback: 0.02, hint: "How readily a virus infects a cell whose surface it matches. Viruses hit the commonest surfaces hardest, so no lineage stays on top for long; cells escape by changing their surface. 0 turns infection off. On by default in terrain worlds." },

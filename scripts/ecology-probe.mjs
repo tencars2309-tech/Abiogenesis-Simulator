@@ -44,6 +44,7 @@ function plasmidLine(cells) {
 const pct = (a, n) => `${((100 * a) / Math.max(1, n)).toFixed(0)}%`;
 const mean = (xs) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0);
 let lastIncome = Array.from(sim.income);
+let lastFixed = 0;
 // NR-1 success test: per-cell income over each interval (sim.incomeByCell, diagnostics only).
 sim.incomeByCell = new Map();
 // A true specialist: grazing strength below 0.5 and more than half its own income over the last
@@ -132,6 +133,13 @@ for (let t = 1; t <= ticks; t += 1) {
 ` +
     `         income ${gained.toFixed(0)}: ${incomeText} | x ${tenths.join(" ")} | top ${top} mid ${middle} bottom ${bottom} burrowers ${buried} | O ${meanO.toFixed(4)} C ${meanC.toFixed(4)} | food ${food} clouds ${cloudEnergy.toFixed(0)} deposit ${depositAmount.toFixed(0)}`
   );
+  // Food web overhaul: carbon currency (only printed when cells carry carbon).
+  if (cells.some((c) => c.carbon !== undefined)) {
+    const short = cells.filter((c) => c.energy >= c.maxEnergy * 0.98).length;
+    const noGraze = cells.filter((c) => pw(c, 0) <= 0).length;
+    console.log(`         carbon: fixed ${(sim.carbonFixed - lastFixed).toFixed(0)} | full of energy, waiting for carbon ${short} | cells that cannot graze ${noGraze} (${pct(noGraze, n)})`);
+    lastFixed = sim.carbonFixed;
+  }
 }
 if (process.env.EP_SAVE) writeFileSync(process.env.EP_SAVE, JSON.stringify(sim.getSerializableSnapshot()));
 try {

@@ -435,6 +435,45 @@ export const FOOD_DISSOLVE_RATE = 0.0012;
  * world, light-feeders still spread, and the population stays stable (runs K and inv2, 2026-11-19).
  */
 export const TERRAIN_FOOD_SUPPLY = 0.35;
+/** Food web overhaul, direction A (settings.producerFirst; docs/FOOD_WEB_HANDOFF.md). */
+export const PRODUCER = {
+  /** Vent, seep and snow food in a producer-first world, times `foodSupply`: scarce abiotic organics. */
+  abioticFood: 0.05,
+  /**
+   * Ambient oxidant for chemosynthesis in a producer-first world (METABOLISM.chemolithAmbientOxidant
+   * is 0.08). The first chemical feeders ran H2 against CO2, which Archean seawater held in excess,
+   * so the reaction is limited by reductant: it pays at the pores and fades with the plume, and the
+   * world's primary production is the vents' reductant flux.
+   */
+  ambientOxidant: 0.5,
+  /**
+   * Energy per tick for a perfect chemical feeder in ideal water in a producer-first world
+   * (METABOLISM.chemolithRate is 0.25). On the terrace a cell sits in reductant of about 0.2, so at
+   * 0.25 a founder (strength 0.3) doubled once per 10,000 ticks and one seed in three died out
+   * (runs/fw/AB-s*, 2026-12-04). Each unit of reductant still yields the same energy, so the vents'
+   * reductant flux caps the world's production.
+   */
+  chemolithRate: 1,
+  /** Share of a producer's chemistry and light income leaked as dissolved carbon (when carbon is not a currency). */
+  exudate: 0.15
+} as const;
+/** Food web overhaul, direction B (settings.carbonCurrency). Carbon is counted in food-energy units. */
+export const CARBON = {
+  /** Carbon a founder-sized cell must gather to divide (times its size factor). */
+  quota: 40,
+  /**
+   * Carbon fixed per tick by a full-strength chemistry or light pathway (founder size). At 0.03 a
+   * founder (strength 0.3) in good water filled its energy in 3,000 ticks and then waited 2,000
+   * more for carbon; at 0.06 the two take about as long, and stronger producers are energy-limited.
+   */
+  fixRate: 0.06,
+  /** Energy spent per unit of carbon fixed from CO2. */
+  fixCost: 0.75,
+  /** A cell only fixes carbon with energy above this share of its maximum. */
+  reserve: 0.25,
+  /** Share of fixed carbon that leaks into the water as dissolved organics. */
+  exudate: 0.15
+} as const;
 /** Evolution v4 genetics defaults in terrain worlds (classic: all 0). See docs/EVOLUTION_V4_PLAN.md. */
 /** Evolution v4 virus defaults in terrain worlds (classic: off). See src/abiogenesis/bio/virus.ts. */
 export const VIRUS_DEFAULTS = {
@@ -1953,8 +1992,32 @@ export class AbiogenesisSim {
    */
   private foodSupply(): number {
     const value = this.settings.foodSupply;
-    if (typeof value === "number" && Number.isFinite(value)) return Math.max(0, value);
-    return this.terrainFor() ? TERRAIN_FOOD_SUPPLY : 1;
+    const scale = this.producerFirst() ? PRODUCER.abioticFood : 1;
+    if (typeof value === "number" && Number.isFinite(value)) return Math.max(0, value) * scale;
+    return (this.terrainFor() ? TERRAIN_FOOD_SUPPLY : 1) * scale;
+  }
+
+  /** Food web overhaul, direction A: producer-first world (settings.producerFirst). */
+  private producerFirst(): boolean {
+    const value = this.settings.producerFirst;
+    return typeof value === "number" && value > 0;
+  }
+
+  /** Food web overhaul, direction B: carbon as a second currency (settings.carbonCurrency). */
+  private carbonOn(): boolean {
+    const value = this.settings.carbonCurrency;
+    return typeof value === "number" && value > 0;
+  }
+
+  /** Carbon a cell must hold to divide. */
+  private carbonQuota(cell: Protocell): number {
+    const scale = cell.baseSize / FOUNDER_SIZE;
+    return CARBON.quota * scale * scale;
+  }
+
+  /** Carbon that comes with organic food, prey or dissolved organics worth `energy` (carbon currency only). */
+  private gainCarbon(cell: Protocell, energy: number): void {
+    if (energy > 0) cell.carbon = Math.min(this.carbonQuota(cell) * 2, (cell.carbon ?? 0) + energy);
   }
 
   private spawnFood(dt: number): void {
@@ -3008,6 +3071,8 @@ export class AbiogenesisSim {
   private updateProtocells(dt: number): void {
     const width = this.settings.worldWidth;
     const scavengeRate = finiteNumber(this.settings.scavengeRate, SCAVENGE.attemptRate, 0, 1);
+    const carbonOn = this.carbonOn();
+    const producerFirst = this.producerFirst();
     // Evolution v4: viruses (terrain worlds by default; null when off).
     const virusSettings = this.virusSettings();
     const viruses = virusSettings ? this.virusState() : null;
@@ -3274,6 +3339,7 @@ export class AbiogenesisSim {
         }
         if (cell.grazeAccum !== undefined) cell.grazeAccum += cell.energy - grazeStart;
         if (this.incomeByCell) this.cellIncome(cell.id)[0] += cell.energy - grazeStart;
+        if (carbonOn) this.gainCarbon(cell, cell.energy - grazeStart);
       }
       // WP-42: chemistry-driven metabolism (chemosynthesis, light, dissolved carbon, oxygen stress).
       if (cell.enzymes && this.settings.environmentFieldsEnabled !== false) {
@@ -3283,7 +3349,10 @@ export class AbiogenesisSim {
           cell.y,
           (cell.baseSize / FOUNDER_SIZE) ** 2,
           dt,
-          this.envFields
+          this.envFields,
+          producerFirst ? PRODUCER.ambientOxidant : METABOLISM.chemolithAmbientOxidant,
+          producerFirst ? PRODUCER.chemolithRate : METABOLISM.chemolithRate,
+          producerFirst
         );
         if (metabolic.energy !== 0) cell.energy = clamp(cell.energy + metabolic.energy, 0, cell.maxEnergy);
         this.income[INCOME.chemolith] += metabolic.chemolith;
@@ -3295,6 +3364,28 @@ export class AbiogenesisSim {
           row[1] += metabolic.chemolith;
           row[2] += metabolic.photo;
           row[3] += metabolic.osmotroph;
+        }
+        if (carbonOn) {
+          // Dissolved organics carry carbon; chemistry and light do not, so those cells build
+          // biomass from CO2, paying energy for it and leaking a share into the water.
+          this.gainCarbon(cell, metabolic.osmotroph);
+          const quota = this.carbonQuota(cell);
+          const held = cell.carbon ?? 0;
+          const spare = cell.energy - cell.maxEnergy * CARBON.reserve;
+          if (held < quota && spare > 0) {
+            const scale = cell.baseSize / FOUNDER_SIZE;
+            const capacity = ((cell.enzymes[ENZYME.chemolith] ?? 0) + (cell.enzymes[ENZYME.photo] ?? 0)) * CARBON.fixRate * scale * scale * dt;
+            const fixed = Math.min(capacity, (quota - held) / (1 - CARBON.exudate), spare / CARBON.fixCost);
+            if (fixed > 0) {
+              cell.energy -= fixed * CARBON.fixCost;
+              cell.carbon = held + fixed * (1 - CARBON.exudate);
+              this.envFields.deposit(ENV_C, cell.x, cell.y, (fixed * CARBON.exudate) / METABOLISM.osmotrophYield);
+              this.carbonFixed += fixed;
+            }
+          }
+        } else if (producerFirst) {
+          const made = metabolic.chemolith + metabolic.photo;
+          if (made > 0) this.envFields.deposit(ENV_C, cell.x, cell.y, (made * PRODUCER.exudate) / METABOLISM.osmotrophYield);
         }
         if (metabolic.oxygenDamage > 0 && cell.energy <= 0) {
           this.recordCellDeath(cell.id, deadIds, "oxygen");
@@ -3443,7 +3534,7 @@ export class AbiogenesisSim {
         vx: 0,
         vy: 0.08,
         age: 0,
-        energy: spawn.energy,
+        energy: this.producerFirst() ? spawn.energy * PRODUCER.abioticFood : spawn.energy,
         size: 1.6,
         kind: "dense",
         buoyancy: 0.12,
@@ -3660,7 +3751,7 @@ export class AbiogenesisSim {
     let bestYield = 0;
     for (let k = 0; k < pathways.length; k += 1) {
       if (!(pathways[k] > 0) || k === ENZYME.engulf) continue;
-      const pays = k === ENZYME.graze ? cell.grazeRate : fields ? pathwayPotential(k, temps[k] ?? 0.5, cell.x, cell.y, sizeFactor, this.envFields) : 0;
+      const pays = k === ENZYME.graze ? cell.grazeRate : fields ? pathwayPotential(k, temps[k] ?? 0.5, cell.x, cell.y, sizeFactor, this.envFields, this.producerFirst() ? PRODUCER.ambientOxidant : METABOLISM.chemolithAmbientOxidant, this.producerFirst() ? PRODUCER.chemolithRate : METABOLISM.chemolithRate) : 0;
       if (pays > bestYield) {
         bestYield = pays;
         best = k;
@@ -3840,8 +3931,13 @@ export class AbiogenesisSim {
 
   private canDivide(cell: Protocell): boolean {
     // Evolution v4: an infected cell is making virions, not daughters.
-    return cell.energy >= cell.maxEnergy - 0.0001 && cell.virusTimer === undefined;
+    if (!(cell.energy >= cell.maxEnergy - 0.0001 && cell.virusTimer === undefined)) return false;
+    // Food web overhaul: with carbon as a currency, a new cell's biomass has to be gathered first.
+    return !this.carbonOn() || (cell.carbon ?? 0) >= this.carbonQuota(cell) - 0.0001;
   }
+
+  /** Diagnostics: carbon fixed from CO2 since the world was loaded (carbon currency only; not saved). */
+  carbonFixed = 0;
 
   /** Evolution v4 virus settings, or null when viruses are off (classic by default). */
   private virusSettings(): { infectivity: number; originRate: number; latentTicks: number } | null {
@@ -3965,6 +4061,7 @@ export class AbiogenesisSim {
     predator.energy = clamp(predator.energy + gained, 0, predator.maxEnergy);
     this.income[INCOME.prey] += gained;
     if (this.incomeByCell) this.cellIncome(predator.id)[4] += gained;
+    if (this.carbonOn()) this.gainCarbon(predator, gained + ((prey.carbon ?? 0) + this.carbonQuota(prey)) * this.settings.predatorDigestionEfficiency);
     predator.energyUnitsConsumed += gained;
     predator.foodEatenSinceDivision += 1;
     predator.foodCount = predator.foodEatenSinceDivision;
@@ -4032,6 +4129,7 @@ export class AbiogenesisSim {
     cell.energy = clamp(cell.energy + gained, 0, cell.maxEnergy);
     this.income[INCOME.prey] += gained;
     if (this.incomeByCell) this.cellIncome(cell.id)[4] += gained;
+    if (this.carbonOn()) this.gainCarbon(cell, gained + ((prey.carbon ?? 0) + this.carbonQuota(prey)) * share);
     cell.energyUnitsConsumed += gained;
     recordSpeciesPredation(this.state, this.settings, cell, prey);
     this.recordCellDeath(prey.id, deadIds, "predation");
@@ -4102,6 +4200,7 @@ export class AbiogenesisSim {
     targetHost.energy = Math.max(0, targetHost.energy - drained);
     parasite.energy = clamp(parasite.energy + drained * this.settings.parasiteSiphonEfficiency, 0, parasite.maxEnergy);
     this.income[INCOME.parasite] += drained * this.settings.parasiteSiphonEfficiency;
+    if (this.carbonOn()) this.gainCarbon(parasite, drained * this.settings.parasiteSiphonEfficiency);
     parasite.energyUnitsConsumed += drained / Math.max(0.001, this.settings.foodEnergyValue);
 
     const dx = targetHost.x - parasite.x;
@@ -4419,6 +4518,8 @@ export class AbiogenesisSim {
       plasmidStrength: traits.plasmidStrength,
       plasmidTransfer: traits.plasmidTransfer,
       ancestors: familyOf(parent),
+      // Carbon currency: one quota became the second body; any surplus is shared.
+      carbon: this.carbonOn() ? Math.max(0, ((parent.carbon ?? 0) - this.carbonQuota(parent)) / 2) : undefined,
       // A daughter starts in its parent's regulatory state (cytoplasm is inherited).
       expression: traits.switching && parent.expression ? parent.expression.slice() : undefined,
       grazeRate: traits.switching ? parent.grazeRate : undefined,
@@ -4501,6 +4602,7 @@ export class AbiogenesisSim {
         : this.protocellSpawnPoint(0, 1);
     }
     const founder = createFounderCell(this.state, this.settings, spawn.x, spawn.y);
+    this.tuneProducerFounder(founder);
     // Each origin is chemically distinct: a strongly varied copy of the minimal founder.
     const traits = copyHeritable(founder);
     mutateHeritable(traits, this.settings, GENOME_LIMITS, random, 6, this.localTemperature(spawn.x, spawn.y), this.v4Genetics());
@@ -4543,8 +4645,17 @@ export class AbiogenesisSim {
     const where = typeof spot === "number" && Number.isFinite(spot) ? clamp(spot, 0, 0.999999) : undefined;
     for (let index = 0; index < count; index += 1) {
       const { x: spawnX, y: spawnY } = this.protocellSpawnPoint(index, count, x, y, where);
-      this.state.protocells.push(createFounderCell(this.state, this.settings, spawnX, spawnY));
+      const founder = createFounderCell(this.state, this.settings, spawnX, spawnY);
+      this.tuneProducerFounder(founder);
+      this.state.protocells.push(founder);
     }
+  }
+
+  /** Producer-first: a founder's chemistry works best at the temperature of the water it arose in. */
+  private tuneProducerFounder(cell: Protocell): void {
+    if (!this.producerFirst() || !cell.enzymeTemp) return;
+    const temperature = this.localTemperature(cell.x, cell.y);
+    if (temperature !== undefined && Number.isFinite(temperature)) cell.enzymeTemp[ENZYME.chemolith] = clamp(temperature, 0, 1);
   }
 
   private protocellSpawnPoint(index: number, count: number, x?: number, y?: number, spot?: number): { x: number; y: number } {
@@ -5747,6 +5858,7 @@ function normalizeProtocell(input: unknown, settings: AbiogenesisSettings): Prot
   // WP-41: controller state persists so a resumed world continues exactly.
   if (Array.isArray(input.ctl)) cell.ctl = input.ctl.map((value) => finiteNumber(value, 0, -1, 1));
   restoreHeritableTraits(cell, input, settings);
+  if (typeof input.carbon === "number" && Number.isFinite(input.carbon)) cell.carbon = Math.max(0, input.carbon);
   ensureEnergyFields(cell, settings);
   updateVisualGrowthSize(cell, settings);
   return shapeProtocell(cell);
@@ -6376,7 +6488,7 @@ function createFounderCell(
     morphology: computeMorphology(membrane, baseSize),
     features: {}
   };
-  founderTraits(cell, random);
+  founderTraits(cell, random, typeof settings.producerFirst === "number" && settings.producerFirst > 0);
   deriveTraits(cell, settings, GENOME_LIMITS);
   assignFounderSpecies(cell, state, settings);
   return shapeProtocell(cell);
